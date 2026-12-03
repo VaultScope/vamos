@@ -325,9 +325,8 @@ pub async fn terminate(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
 ) -> Result<axum::Json<Service>, ApiError> {
-    if crate::middleware::rbac::check_permission(&auth, &state, "services.manage").await.is_err() {
-        crate::require_permission!(auth, state, "services.power");
-    }
+    // Permanent termination is destructive: require explicit `services.terminate` (or `*`), never `services.power`.
+    crate::require_permission!(auth, state, "services.terminate");
     let service: Service = sqlx::query_as(
         r#"UPDATE services
            SET status = 'terminated', cancel_at_period_end = false, updated_at = now()
@@ -345,6 +344,27 @@ pub async fn terminate(
     .bind(id)
     .execute(&state.db)
     .await;
+
+    let deleted_domains: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "DELETE FROM ocd_domains WHERE service_id = $1 RETURNING domain, domain_type, cloudflare_record_id",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    if !deleted_domains.is_empty() {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            for (fqdn, dtype, rec_id) in deleted_domains {
+                if dtype == "vaultscope_subdomain" {
+                    let _ = engine
+                        .delete_cloudflare_subdomain_record(&fqdn, rec_id.as_deref())
+                        .await;
+                }
+            }
+        });
+    }
 
     if !service.provider_resource_id.is_empty() {
         let provider: Option<String> =

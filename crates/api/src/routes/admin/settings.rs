@@ -23,6 +23,8 @@ const EXPLICIT_SECRET_KEYS: &[&str] = &[
     "stripe_secret_key",
     "stripe_webhook_secret",
     "stripe_sandbox_secret_key",
+    "pelican_app_api_key",
+    "pelican_client_api_key",
 ];
 
 /// Returns `true` if `key` holds a sensitive secret or credential.

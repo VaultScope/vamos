@@ -30,6 +30,49 @@ pub fn ensure_role_assignable(
     Ok(())
 }
 
+/// Reserved role names that `check_permission` treats as implicit superusers.
+/// Only callers holding the `"*"` wildcard may create, rename to, or modify such roles.
+fn ensure_role_name_allowed(caller_perms: &[String], name: &str) -> Result<(), ApiError> {
+    let n = name.trim();
+    let reserved = n.eq_ignore_ascii_case("Owner") || n.eq_ignore_ascii_case("Super Admin");
+    if reserved && !caller_perms.iter().any(|p| p == "*") {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Ensures an updated staff email does not collide with any existing customer or other staff member,
+/// preventing identity linking via email change.
+async fn ensure_unique_staff_email(
+    db: &sqlx::PgPool,
+    staff_id: Uuid,
+    trimmed_email: &str,
+) -> Result<(), ApiError> {
+    let current_email: Option<String> = sqlx::query_scalar("SELECT email FROM staff WHERE id = $1")
+        .bind(staff_id)
+        .fetch_optional(db)
+        .await?;
+    let changed = current_email
+        .as_deref()
+        .map(|c| !c.eq_ignore_ascii_case(trimmed_email))
+        .unwrap_or(true);
+    if changed {
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM customers WHERE LOWER(email) = LOWER($1)) OR EXISTS(SELECT 1 FROM staff WHERE LOWER(email) = LOWER($1) AND id <> $2)",
+        )
+        .bind(trimmed_email)
+        .bind(staff_id)
+        .fetch_one(db)
+        .await?;
+        if taken {
+            return Err(ApiError::BadRequest(
+                "This email address is already in use by another account".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_caller_permissions(
     db: &sqlx::PgPool,
     staff_id: Uuid,
@@ -265,6 +308,7 @@ pub(crate) async fn create_role(
     validate_required_string(&payload.name, "Role name")?;
     let caller_perms = fetch_caller_permissions(&state.db, auth.0.sub).await?;
     ensure_role_assignable(&caller_perms, &payload.permissions)?;
+    ensure_role_name_allowed(&caller_perms, &payload.name)?;
     let mapped_group = derive_role_slug(&payload.name, payload.mapped_group.as_deref());
 
     let role: Role = sqlx::query_as(
@@ -315,6 +359,10 @@ pub(crate) async fn update_role(
         .await?
         .ok_or(ApiError::NotFound("role not found".into()))?;
     ensure_role_assignable(&caller_perms, &existing_role.permissions)?;
+    ensure_role_name_allowed(&caller_perms, &existing_role.name)?;
+    if let Some(ref new_name) = payload.name {
+        ensure_role_name_allowed(&caller_perms, new_name)?;
+    }
 
     if let Some(ref new_perms) = payload.permissions {
         ensure_role_assignable(&caller_perms, new_perms)?;
@@ -566,6 +614,7 @@ pub(crate) async fn update_staff(
         Some(ref e) => {
             let trimmed = e.trim().to_string();
             validate_email(&trimmed)?;
+            ensure_unique_staff_email(&state.db, id, &trimmed).await?;
             Some(trimmed)
         }
         None => None,
@@ -734,6 +783,7 @@ pub(crate) async fn update_me(
         Some(ref e) => {
             let trimmed = e.trim().to_string();
             validate_email(&trimmed)?;
+            ensure_unique_staff_email(&state.db, id, &trimmed).await?;
             Some(trimmed)
         }
         None => None,

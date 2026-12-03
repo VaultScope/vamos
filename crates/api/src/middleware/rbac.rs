@@ -52,7 +52,7 @@ pub fn permission_satisfies(held_permissions: &[String], required_perm: &str) ->
         "email_logs.view" | "mail.view" => {
             has("email_logs.manage") || has("mail.manage") || has("email_logs.view") || has("mail.view")
         }
-        "blog.view" | "blog.create" | "blog.edit" | "blog.delete" => {
+        "blog.view" | "blog.create" | "blog.edit" | "blog.delete" | "blog.read" | "blog.write" => {
             has("blog.manage") || has("templates.manage")
         }
         _ => false,

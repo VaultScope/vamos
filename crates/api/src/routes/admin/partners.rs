@@ -41,6 +41,8 @@ pub struct PartnerWithProduct {
     pub commission_type: Option<String>,
     pub commission_rate: Option<rust_decimal::Decimal>,
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
+    pub ocd_egg_uuid: Option<String>,
+    pub ocd_template_slug: Option<String>,
     pub per_sale_commission_eur: rust_decimal::Decimal,
     pub earned_commission_eur: rust_decimal::Decimal,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -70,6 +72,7 @@ pub(crate) async fn list(
             prod.trial_quota_gb as product_trial_quota_gb, prod.quota_gb as product_quota_gb,
             p.limit_one_per_user, p.active, p.clicks, p.conversions,
             p.commission_type, p.commission_rate, p.commission_fixed_eur,
+            p.ocd_egg_uuid, p.ocd_template_slug,
             CASE 
                 WHEN p.commission_type = 'percent' AND p.commission_rate IS NOT NULL THEN
                     ROUND(prod.price * (p.commission_rate / 100.0), 2)
@@ -137,6 +140,8 @@ pub struct CreatePartner {
     pub commission_type: Option<String>,
     pub commission_rate: Option<rust_decimal::Decimal>,
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
+    pub ocd_egg_uuid: Option<String>,
+    pub ocd_template_slug: Option<String>,
 }
 
 fn validate_partner_payload(payload: &CreatePartner) -> Result<String, ApiError> {
@@ -179,6 +184,18 @@ fn validate_partner_payload(payload: &CreatePartner) -> Result<String, ApiError>
             return Err(ApiError::BadRequest("commission_fixed_eur cannot be negative".into()));
         }
     }
+    if let Some(ref egg_uuid) = payload.ocd_egg_uuid {
+        let u = egg_uuid.trim();
+        if !u.is_empty() && (u.len() > 64 || !u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')) {
+            return Err(ApiError::BadRequest("Invalid ocd_egg_uuid format".into()));
+        }
+    }
+    if let Some(ref tpl_slug) = payload.ocd_template_slug {
+        let t = tpl_slug.trim();
+        if !t.is_empty() && (t.len() > 100 || !t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) {
+            return Err(ApiError::BadRequest("Invalid ocd_template_slug format".into()));
+        }
+    }
     Ok(slug)
 }
 
@@ -200,15 +217,29 @@ pub(crate) async fn create(
     let slug = validate_partner_payload(&payload)?;
     let id = Uuid::now_v7();
 
+    let ocd_egg_uuid = payload
+        .ocd_egg_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ocd_template_slug = payload
+        .ocd_template_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let partner: Partner = sqlx::query_as(
         r#"
         INSERT INTO partners (
             id, slug, name, headline, description, badge_text, product_id,
             trial_days_override, trial_quota_gb_override, quota_gb_override,
             limit_one_per_user, active,
-            commission_type, commission_rate, commission_fixed_eur
+            commission_type, commission_rate, commission_fixed_eur,
+            ocd_egg_uuid, ocd_template_slug
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         RETURNING *
         "#
     )
@@ -227,6 +258,8 @@ pub(crate) async fn create(
     .bind(payload.commission_type.as_deref().unwrap_or("none"))
     .bind(payload.commission_rate)
     .bind(payload.commission_fixed_eur)
+    .bind(ocd_egg_uuid)
+    .bind(ocd_template_slug)
     .fetch_one(&state.db)
     .await?;
 
@@ -255,6 +288,19 @@ pub(crate) async fn update(
 
     let slug = validate_partner_payload(&payload)?;
 
+    let ocd_egg_uuid = payload
+        .ocd_egg_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ocd_template_slug = payload
+        .ocd_template_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let partner: Partner = sqlx::query_as(
         r#"
         UPDATE partners
@@ -262,8 +308,9 @@ pub(crate) async fn update(
             product_id = $6, trial_days_override = $7, trial_quota_gb_override = $8,
             quota_gb_override = $9, limit_one_per_user = $10, active = $11,
             commission_type = $12, commission_rate = $13, commission_fixed_eur = $14,
+            ocd_egg_uuid = $15, ocd_template_slug = $16,
             updated_at = now()
-        WHERE id = $15
+        WHERE id = $17
         RETURNING *
         "#
     )
@@ -281,6 +328,8 @@ pub(crate) async fn update(
     .bind(payload.commission_type.as_deref().unwrap_or("none"))
     .bind(payload.commission_rate)
     .bind(payload.commission_fixed_eur)
+    .bind(ocd_egg_uuid)
+    .bind(ocd_template_slug)
     .bind(id)
     .fetch_optional(&state.db)
     .await?

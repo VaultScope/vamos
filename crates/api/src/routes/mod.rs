@@ -167,6 +167,9 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             csrf_middleware,
+        ))
+        .layer(axum::extract::Extension(
+            crate::middleware::csrf::CsrfJwtSecret(state.config.jwt_secret.clone()),
         ));
 
     let (router, api) = OpenApiRouter::with_openapi(crate::openapi::ApiDoc::openapi())

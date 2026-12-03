@@ -286,6 +286,11 @@ impl BillingRunner {
                     .execute(&mut *tx)
                     .await?;
 
+                sqlx::query("DELETE FROM ocd_domains WHERE service_id = $1")
+                    .bind(row.id)
+                    .execute(&mut *tx)
+                    .await?;
+
                 if !row.provider_resource_id.is_empty() {
                     let job_id = Uuid::now_v7();
                     let payload = serde_json::json!({
@@ -513,6 +518,169 @@ impl BillingRunner {
             info!("successfully renewed service {}", row.id);
 
             if let (Some(invoice_id), Some(ref notifier)) = (created_invoice_id, &self.notifier) {
+                notifier.on_invoice_created(invoice_id).await;
+            }
+        }
+
+        // Process Account-Level OCD Domain Add-On (€1.99/mo per Account) renewals & period-end cancellations
+        self.process_ocd_domain_addon_renewals().await?;
+
+        Ok(())
+    }
+
+    async fn process_ocd_domain_addon_renewals(&self) -> Result<(), sqlx::Error> {
+        #[derive(sqlx::FromRow)]
+        struct AddonRenewalRow {
+            id: Uuid,
+            customer_id: Uuid,
+            price_eur: rust_decimal::Decimal,
+            cancel_at_period_end: bool,
+        }
+
+        loop {
+            let mut tx = self.pool.begin().await?;
+            let next_addon: Option<AddonRenewalRow> = sqlx::query_as(
+                r#"SELECT id, customer_id, price_eur, cancel_at_period_end
+                   FROM ocd_domain_addons
+                   WHERE status = 'active' AND next_due <= now()
+                   ORDER BY next_due ASC
+                   LIMIT 1
+                   FOR UPDATE SKIP LOCKED"#,
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(addon) = next_addon else {
+                break;
+            };
+
+            if addon.cancel_at_period_end {
+                sqlx::query(
+                    "UPDATE ocd_domain_addons SET status = 'canceled', cancel_at_period_end = false, updated_at = now() WHERE id = $1",
+                )
+                .bind(addon.id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                continue;
+            }
+
+            // Suspend add-on if customer has an overdue unpaid add-on invoice instead of extending next_due
+            let has_overdue_addon_invoice: bool = sqlx::query_scalar(
+                r#"SELECT EXISTS(
+                       SELECT 1 FROM invoices
+                       WHERE customer_id = $1
+                         AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)
+                         AND due_date < CURRENT_DATE
+                         AND notes LIKE '%OCD Domain & Subdomain Add-On%'
+                   )"#,
+            )
+            .bind(addon.customer_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            if has_overdue_addon_invoice {
+                sqlx::query(
+                    "UPDATE ocd_domain_addons SET status = 'suspended', updated_at = now() WHERE id = $1",
+                )
+                .bind(addon.id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                continue;
+            }
+
+            let setting_rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+                "SELECT key, value FROM settings WHERE key IN ('taxMode', 'defaultTaxRate', 'tax_rate_percent')",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+
+            let mut tax_mode: Option<String> = None;
+            let mut tax_rate_override: Option<rust_decimal::Decimal> = None;
+            for (k, v) in setting_rows {
+                match k.as_str() {
+                    "taxMode" => {
+                        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            tax_mode = Some(s.to_string());
+                        }
+                    }
+                    "defaultTaxRate" | "tax_rate_percent" => {
+                        let parsed = if let Some(s) = v.as_str() {
+                            s.trim().parse::<rust_decimal::Decimal>().ok()
+                        } else if let Some(n) = v.as_f64() {
+                            rust_decimal::Decimal::try_from(n).ok()
+                        } else {
+                            v.as_i64().map(rust_decimal::Decimal::from)
+                        };
+                        if let Some(d) = parsed.filter(|d| {
+                            *d >= rust_decimal::Decimal::ZERO && *d <= rust_decimal::Decimal::from(100)
+                        }) {
+                            tax_rate_override = Some(d.round_dp(2));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let tax_rate = if tax_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("small_business"))
+            {
+                rust_decimal::Decimal::ZERO
+            } else {
+                tax_rate_override.unwrap_or(rust_decimal::Decimal::ZERO)
+            };
+
+            let invoice_id = Uuid::now_v7();
+            let seq_num: i64 = sqlx::query_scalar("SELECT nextval('invoice_number_seq')")
+                .fetch_one(&mut *tx)
+                .await?;
+            let inv_num = format!("INV-{}-{:06}", Utc::now().format("%Y%m"), seq_num);
+            let today = Utc::now().date_naive();
+            let due_date = today + chrono::Duration::days(7);
+            let subtotal = addon.price_eur;
+            let tax_amount = (subtotal * (tax_rate / rust_decimal::Decimal::from(100))).round_dp(2);
+            let total = (subtotal + tax_amount).round_dp(2);
+
+            sqlx::query(
+                r#"INSERT INTO invoices (
+                       id, invoice_number, customer_id, status, subtotal, tax_rate, tax_amount, total,
+                       issue_date, due_date, notes
+                   )
+                   VALUES ($1, $2, $3, 'pending'::invoice_status, $4, $5, $6, $7, $8, $9, 'Monthly Renewal: Account-Level OCD Domain & Subdomain Add-On (€1.99/mo)')"#,
+            )
+            .bind(invoice_id)
+            .bind(&inv_num)
+            .bind(addon.customer_id)
+            .bind(subtotal)
+            .bind(tax_rate)
+            .bind(tax_amount)
+            .bind(total)
+            .bind(today)
+            .bind(due_date)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
+                   VALUES ($1, $2, 'OCD Account Domain Add-On (Unlimited Custom Domains + 5 Additional VaultScope Subdomains)', 1, $3, $3, NULL, 0)"#,
+            )
+            .bind(Uuid::now_v7())
+            .bind(invoice_id)
+            .bind(subtotal)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE ocd_domain_addons SET next_due = now() + interval '1 month', updated_at = now() WHERE id = $1",
+            )
+            .bind(addon.id)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            if let Some(ref notifier) = self.notifier {
                 notifier.on_invoice_created(invoice_id).await;
             }
         }

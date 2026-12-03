@@ -32,6 +32,7 @@ use state::AppState;
 
 struct EnvConnectorRegistry {
     config: Arc<Config>,
+    db: sqlx::PgPool,
 }
 
 #[async_trait::async_trait]
@@ -49,6 +50,10 @@ impl ConnectorRegistry for EnvConnectorRegistry {
                 Some(Arc::new(SftpGo::new(base_url, admin_user, admin_pass)))
             }
             "reliablesite" => Some(Arc::new(self.config.reliablesite_connector())),
+            "ocd_engine" | "odp" | "ocd" | "pelican" => {
+                let engine = self.config.ocd_engine_connector(Some(&self.db)).await;
+                Some(Arc::new(engine))
+            }
             _ => None,
         }
     }
@@ -126,6 +131,16 @@ async fn main() {
         .await
         .expect("failed to run migrations");
 
+    if let Some(ref pelican_key) = config.pelican_app_api_key {
+        let _ = sqlx::query(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('pelican_url', $1, now()), ('pelican_app_api_key', $2, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+        )
+        .bind(serde_json::Value::String(config.pelican_url.clone()))
+        .bind(serde_json::Value::String(pelican_key.clone()))
+        .execute(&pool)
+        .await;
+    }
+
     info!("database connected and migrations applied");
 
     // SEC-001: Connect to Redis for OIDC state storage (non-blocking fallback with fast 500ms timeout)
@@ -184,6 +199,7 @@ async fn main() {
 
     let registry = EnvConnectorRegistry {
         config: Arc::new(config.clone()),
+        db: pool.clone(),
     };
     let runner = JobRunner::new(
         pool.clone(),

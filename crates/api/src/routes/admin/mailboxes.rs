@@ -288,6 +288,15 @@ pub(crate) async fn create(
     let port = validate_smtp_port(payload.port as i64)?;
     validate_smtp_host(&payload.host, port, state.config.dev_mode).await?;
     let is_default = payload.is_default.unwrap_or(false);
+    let encrypted_password = if payload.password.is_empty() {
+        String::new()
+    } else {
+        vaultscope_common::crypto::encrypt_secret_string(
+            &state.config.encryption_key_bytes(),
+            &payload.password,
+        )
+        .map_err(|e| ApiError::Internal(format!("Failed to encrypt mailbox password: {e}")))?
+    };
 
     // If this is set to default, maybe we should unset other defaults, but simple implementation is fine for now
     let mailbox: Mailbox = sqlx::query_as(
@@ -298,7 +307,7 @@ pub(crate) async fn create(
     .bind(payload.host)
     .bind(payload.port)
     .bind(payload.user_name)
-    .bind(payload.password)
+    .bind(encrypted_password)
     .bind(is_default)
     .fetch_one(&state.db)
     .await?;
@@ -373,6 +382,17 @@ pub(crate) async fn update(
         ));
     }
 
+    let encrypted_password = match password {
+        Some(pw) => Some(
+            vaultscope_common::crypto::encrypt_secret_string(
+                &state.config.encryption_key_bytes(),
+                pw,
+            )
+            .map_err(|e| ApiError::Internal(format!("Failed to encrypt mailbox password: {e}")))?,
+        ),
+        None => None,
+    };
+
     let res = sqlx::query(
         r#"UPDATE mailboxes
            SET name = COALESCE($1, name),
@@ -387,7 +407,7 @@ pub(crate) async fn update(
     .bind(payload.host.as_deref())
     .bind(payload.port)
     .bind(payload.user_name.as_deref())
-    .bind(password)
+    .bind(encrypted_password.as_deref())
     .bind(payload.is_default)
     .bind(id)
     .execute(&state.db)
@@ -533,12 +553,25 @@ pub(crate) async fn test_mailbox(
         .await?
         .ok_or(ApiError::NotFound("mailbox not found".into()))?;
 
+    let decrypted_password = if mailbox
+        .password
+        .starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX)
+    {
+        vaultscope_common::crypto::decrypt_secret_string(
+            &state.config.encryption_key_bytes(),
+            &mailbox.password,
+        )
+        .map_err(|_| ApiError::Internal("Failed to decrypt mailbox password".into()))?
+    } else {
+        mailbox.password.clone()
+    };
+
     execute_smtp_test(
         &state,
         &mailbox.host,
         mailbox.port as i64,
         &mailbox.user_name,
-        &mailbox.password,
+        &decrypted_password,
         &mailbox.user_name,
         payload.send_test_email.as_deref(),
         "This is a test email to verify mailbox settings.",

@@ -31,6 +31,8 @@ pub struct PartnerInfo {
     pub trial_quota_gb: Option<i32>,
     pub quota_gb: Option<i32>,
     pub limit_one_per_user: bool,
+    pub ocd_egg_uuid: Option<String>,
+    pub ocd_template_slug: Option<String>,
 }
 
 #[utoipa::path(
@@ -101,6 +103,8 @@ pub(crate) async fn get_by_slug(
             trial_quota_gb: effective_trial_quota,
             quota_gb: effective_quota,
             limit_one_per_user: partner.limit_one_per_user,
+            ocd_egg_uuid: partner.ocd_egg_uuid,
+            ocd_template_slug: partner.ocd_template_slug,
         },
         product,
     }))

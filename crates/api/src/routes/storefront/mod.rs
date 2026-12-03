@@ -6,6 +6,7 @@ pub mod config;
 pub mod dedicated;
 pub mod invoices;
 pub mod meta;
+pub mod ocd;
 pub mod options;
 pub mod orders;
 pub mod partners;
@@ -27,6 +28,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/dedicated", dedicated::routes())
         .nest("/invoices", invoices::routes())
         .nest("/meta", meta::routes())
+        .nest("/ocd", ocd::routes())
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())
         .nest("/partners", partners::routes())

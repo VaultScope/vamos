@@ -195,6 +195,19 @@ pub(crate) async fn create_customer(
         ));
     }
 
+    let staff_collision: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM staff WHERE LOWER(email) = LOWER($1))",
+    )
+    .bind(&email)
+    .fetch_one(&state.db)
+    .await?;
+
+    if staff_collision {
+        return Err(ApiError::BadRequest(
+            "This email address belongs to an existing staff account".into(),
+        ));
+    }
+
     let customer_id = Uuid::now_v7();
     let external_id = format!("local_{customer_id}");
     let country = payload
@@ -279,7 +292,20 @@ pub(crate) async fn update(
 ) -> Result<Json<Customer>, ApiError> {
     crate::require_permission!(auth, state, "customers.edit");
     if let Some(ref email) = payload.email {
-        crate::validation::validate_email(email.trim())?;
+        let trimmed = email.trim();
+        crate::validation::validate_email(trimmed)?;
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM customers WHERE LOWER(email) = LOWER($1) AND id <> $2) OR EXISTS(SELECT 1 FROM staff WHERE LOWER(email) = LOWER($1))",
+        )
+        .bind(trimmed)
+        .bind(id)
+        .fetch_one(&state.db)
+        .await?;
+        if taken {
+            return Err(ApiError::BadRequest(
+                "This email address is already in use by another account".into(),
+            ));
+        }
     }
     let customer: Customer = sqlx::query_as(
         r#"UPDATE customers
@@ -296,7 +322,11 @@ pub(crate) async fn update(
                vat_verified = COALESCE($11, vat_verified),
                status = COALESCE($12::customer_status, status),
                notes = COALESCE($13, notes),
-               email_verified = COALESCE($14, email_verified),
+               email_verified = CASE
+                   WHEN $2 IS NOT NULL AND NULLIF(btrim($2), '') IS NOT NULL AND LOWER(btrim($2)) IS DISTINCT FROM LOWER(email)
+                       THEN COALESCE($14, false)
+                   ELSE COALESCE($14, email_verified)
+               END,
                updated_at = now()
            WHERE id = $15
            RETURNING *"#,
@@ -331,6 +361,26 @@ pub(crate) async fn update(
         format!("Updated customer profile for {}", customer.name),
     );
 
+    // Sync updated username/email to externally-managed Pelican OCD account
+    {
+        let state_bg = state.clone();
+        let cid_str = customer.id.to_string();
+        let email_bg = customer.email.clone();
+        let user_bg = if customer.username.trim().is_empty() {
+            customer.email.split('@').next().unwrap_or("vsuser").to_string()
+        } else {
+            customer.username.clone()
+        };
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            if engine.is_live_pelican() {
+                let _ = engine
+                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, None, Some("en"))
+                    .await;
+            }
+        });
+    }
+
     Ok(Json(customer))
 }
 
@@ -360,6 +410,11 @@ pub(crate) async fn impersonate_customer(
         .map(|c| (c, 1));
 
     let (customer, _) = row.ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+    if customer.status != CustomerStatus::Active {
+        return Err(ApiError::BadRequest(
+            "Cannot impersonate a customer whose account is not active".into(),
+        ));
+    }
     let auth_version: i64 = sqlx::query_scalar("SELECT auth_version FROM customers WHERE id = $1")
         .bind(customer.id)
         .fetch_one(&state.db)

@@ -1,226 +1,91 @@
-# Getting Started with VAMOS
+# Getting Started with VAMOS (VaultScope API)
 
-This guide will help you set up the VAMOS API from scratch.
+This guide walks through setting up, configuring, and running **VAMOS** locally and in production.
 
-## Prerequisites
+---
 
-### Required Software
+## 1. Prerequisites
 
-1. **Rust 1.75+**
+1. **Rust 1.75+ (2021 Edition)**
    ```bash
-   # Install via rustup
-   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-   
-   # Verify installation
    rustc --version
    cargo --version
    ```
-
 2. **PostgreSQL 14+**
-   ```bash
-   # macOS
-   brew install postgresql@14
-   
-   # Ubuntu/Debian
-   sudo apt install postgresql-14
-   
-   # Start service
-   sudo systemctl start postgresql
-   ```
+   - Active database (`vaultscope`) reachable via `DATABASE_URL`.
+3. **Redis 6+** (optional in local auth mode; used for OIDC state caching and rate limiting).
 
-3. **Redis 6+**
-   ```bash
-   # macOS
-   brew install redis
-   
-   # Ubuntu/Debian
-   sudo apt install redis-server
-   
-   # Start service
-   redis-server
-   ```
+---
 
-4. **SQLx CLI** (for migrations)
-   ```bash
-   cargo install sqlx-cli --no-default-features --features postgres
-   ```
+## 2. Environment Configuration (`.env`)
 
-### Required Services
+Copy `.env.example` to `.env` in `VaultScope-API/` and configure:
 
-- **Authentik**: OIDC provider (see Authentik setup guide)
-
-## Installation
-
-### 1. Clone Repository
-
-```bash
-git clone https://github.com/VaultScope/vamos.git
-cd vamos
-```
-
-### 2. Configure Environment
-
-```bash
-cp .env.example .env
-```
-
-Edit `.env` and configure:
-
-```bash
+```dotenv
 # Database
-DATABASE_URL=postgres://vaultscope:password@localhost:5432/vaultscope
+DATABASE_URL=postgres://vaultscope:vaultscope_dev@localhost:5432/vaultscope
+DB_MAX_CONNECTIONS=10
 
-# Generate secrets
-JWT_SECRET=$(openssl rand -base64 64)
-ENCRYPTION_KEY=$(openssl rand -base64 32)
+# HTTP Server
+HOST=0.0.0.0
+PORT=3000
+DEV_MODE=true
+AUTH_MODE=local
 
-# Authentik (configure in your Authentik instance first)
-AUTHENTIK_ISSUER=https://auth.vaultscope.de
-AUTHENTIK_CLIENT_ID_ADMIN=vaultscope-admin
-AUTHENTIK_CLIENT_SECRET_ADMIN=<from-authentik>
-AUTHENTIK_CLIENT_ID_STOREFRONT=vaultscope-storefront
-AUTHENTIK_CLIENT_SECRET_STOREFRONT=<from-authentik>
+# Security Secrets
+JWT_SECRET=<64+ character random secret>
+ENCRYPTION_KEY=<64 hex character (32-byte) AES-256-GCM key>
 
-# CORS
-CORS_ORIGINS=http://localhost:5173,http://localhost:5174
+# CORS (Storefront on 5173, CAMOS Admin on 5174)
+CORS_ORIGINS=http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174
 
-# Redis
-REDIS_URL=redis://localhost:6379
+# Pelican Panel v1.0 Integration (OCD Container Engine)
+PELICAN_URL=https://ocd.vaultscope.de
+PELICAN_APP_API_KEY=papp_<your_pelican_application_api_token>
+PELICAN_DEFAULT_EGG_ID=1
+PELICAN_DEFAULT_NODE_ID=1
+
+# Cloudflare DNS v4 Integration (Auto-Subdomains for *.ocd.vaultscope.de)
+CLOUDFLARE_API_TOKEN=<your_cloudflare_zone_dns_edit_token>
+CLOUDFLARE_ZONE_ID=<optional_auto_detected_if_omitted>
+CLOUDFLARE_TARGET_IP=176.9.0.167
+
+# SFTPGo Cloud Storage Integration
+SFTPGO_URL=http://10.20.10.60:8080
+SFTPGO_USER=semi
+SFTPGO_PASS=<sftpgo_admin_password>
 ```
 
-### 3. Setup Database
+> [!TIP]
+> All Pelican and Cloudflare settings can also be updated live at runtime via **CAMOS Admin → Global Settings** (`PUT /api/admin/settings`), which persists them in the PostgreSQL `settings` table.
+
+---
+
+## 3. Database Migrations & Startup
+
+VAMOS automatically runs all embedded SQLx migrations (`crates/db/migrations/0001..0049`) on startup:
 
 ```bash
-# Create database
-createdb vaultscope
-
-# Or via SQL
-psql -U postgres -c "CREATE DATABASE vaultscope;"
-
-# Run migrations
-cd crates/db
-sqlx database create
-sqlx migrate run
-cd ../..
-```
-
-### 4. Build and Run
-
-```bash
-# Development mode
-cargo run
-
-# With auto-reload (install cargo-watch first)
-cargo install cargo-watch
-cargo watch -x run
-
-# With debug logging
-RUST_LOG=debug cargo run
-```
-
-Server starts at `http://localhost:3000`
-
-## Verify Installation
-
-```bash
-# Health check
-curl http://localhost:3000/api/health
-
-# Should return: {"status":"ok"}
-```
-
-## Development Workflow
-
-### Running Tests
-
-```bash
-# All tests
-cargo test
-
-# Specific crate
-cargo test -p vaultscope-api
-
-# With output
-cargo test -- --nocapture
-
-# Integration tests
-cargo test --test '*'
-```
-
-### Code Quality
-
-```bash
-# Linting
-cargo clippy
-
-# Format check
-cargo fmt --check
-
-# Format code
-cargo fmt
-
-# Check compilation
+# Verify compilation
 cargo check
+
+# Run VAMOS API server
+cargo run --bin vaultscope-api
 ```
 
-### Database Migrations
+When startup completes, VAMOS logs:
+- `starting VaultScope API on 0.0.0.0:3000`
+- `job runner started`
+- `billing runner started`
 
+Verify health:
 ```bash
-# Create new migration
-sqlx migrate add <migration_name>
-
-# Run migrations
-sqlx migrate run
-
-# Revert last migration
-sqlx migrate revert
+curl http://localhost:3000/api/health
 ```
 
-## Common Issues
+---
 
-### Port Already in Use
+## 4. Next Steps
 
-```bash
-# Find process
-lsof -i :3000
-
-# Kill process
-kill -9 <PID>
-
-# Or change port in .env
-PORT=3001
-```
-
-### Database Connection Failed
-
-1. Verify PostgreSQL is running:
-   ```bash
-   psql -U postgres -c "SELECT version();"
-   ```
-
-2. Check DATABASE_URL format
-3. Ensure database exists: `psql -l`
-
-### Redis Connection Failed
-
-```bash
-# Check Redis is running
-redis-cli ping
-
-# Should return: PONG
-```
-
-### Compilation Errors
-
-```bash
-# Clean and rebuild
-cargo clean
-cargo build
-```
-
-## Next Steps
-
-- Read [ARCHITECTURE.md](ARCHITECTURE.md) to understand the system
-- Review [API_REFERENCE.md](API_REFERENCE.md) for endpoint documentation
-- See [DATABASE.md](DATABASE.md) for schema details
-- Check [SECURITY.md](SECURITY.md) for security practices
+- **[Pelican Panel & Cloudflare DNS Integration](PELICAN_AND_CLOUDFLARE_INTEGRATION.md)** — Configure Pelican Eggs, Wings daemon, Cloudflare Auto-DNS subdomains, and custom domain verification.
+- **[Product Creation & Provisioning Lifecycle](PRODUCTS_AND_PROVISIONING.md)** — Create OCD and Storage products and test the provisioning queue.

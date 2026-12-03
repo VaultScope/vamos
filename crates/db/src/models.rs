@@ -253,6 +253,15 @@ pub struct Service {
     pub order_state_note: Option<String>,
     #[serde(default)]
     pub order_state_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub ocd_group_id: Option<Uuid>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub ocd_template_slug: Option<String>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub ocd_target_node_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
@@ -543,6 +552,8 @@ pub struct Partner {
     pub commission_type: Option<String>,
     pub commission_rate: Option<rust_decimal::Decimal>,
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
+    pub ocd_egg_uuid: Option<String>,
+    pub ocd_template_slug: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -602,5 +613,128 @@ pub struct ReliableSiteAddon {
     pub recurring_12_month: rust_decimal::Decimal,
     pub recurring_24_month: rust_decimal::Decimal,
     pub recurring_36_month: rust_decimal::Decimal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdAppTemplate {
+    pub id: Uuid,
+    pub slug: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub description_de: String,
+    pub image_repo: String,
+    pub default_tag: String,
+    pub default_port: i32,
+    pub spdx_license: String,
+    pub license_tier: String,
+    pub source_code_url: String,
+    pub is_first_party: bool,
+    pub allow_managed_commercial: bool,
+    pub allow_byo_vps: bool,
+    pub min_cpu_cores: rust_decimal::Decimal,
+    pub min_ram_mb: i32,
+    pub min_disk_gb: i32,
+    pub env_schema: serde_json::Value,
+    pub volumes_schema: serde_json::Value,
+    pub compose_template: serde_json::Value,
+    pub featured: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdTargetNode {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub name: String,
+    pub node_type: String,
+    pub linked_service_id: Option<Uuid>,
+    pub host_ip: String,
+    pub ssh_port: i32,
+    pub ssh_user: String,
+    #[serde(default, skip_serializing)]
+    pub encrypted_ssh_key: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub bootstrap_token_hash: Option<String>,
+    pub status: String,
+    pub docker_version: String,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdGroup {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub description: String,
+    pub network_name: String,
+    pub target_type: String,
+    pub target_node_id: Option<Uuid>,
+    pub shared_env: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdMigration {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub scope: String,
+    pub service_ids: Vec<Uuid>,
+    pub group_ids: Vec<Uuid>,
+    pub source_target: String,
+    pub destination_type: String,
+    pub destination_node_id: Option<Uuid>,
+    pub include_volumes: bool,
+    pub cutover_ingress: bool,
+    pub status: String,
+    pub progress_pct: i32,
+    pub logs: String,
+    pub bundle_manifest: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdDomainAddon {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub status: String,
+    pub price_eur: rust_decimal::Decimal,
+    pub extra_subdomains: i32,
+    pub unlimited_custom_domains: bool,
+    pub cancel_at_period_end: bool,
+    pub next_due: DateTime<Utc>,
+    pub stripe_payment_intent_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct OcdDomain {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub service_id: Uuid,
+    pub domain: String,
+    pub domain_type: String,
+    pub target_port: i32,
+    pub verification_token: String,
+    pub verification_record_type: String,
+    pub verification_record_name: String,
+    pub verification_record_value: String,
+    pub routing_target: String,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub cloudflare_record_id: Option<String>,
+    pub dns_verified: bool,
+    pub tls_status: String,
+    pub verified_at: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 

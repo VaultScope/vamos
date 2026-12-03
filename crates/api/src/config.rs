@@ -33,6 +33,11 @@ pub struct Config {
     pub sftpgo_url: Option<String>,
     pub sftpgo_user: Option<String>,
     pub sftpgo_pass: Option<String>,
+    pub pelican_url: String,
+    pub pelican_app_api_key: Option<String>,
+    pub pelican_client_api_key: Option<String>,
+    pub pelican_default_egg_id: i64,
+    pub pelican_default_node_id: Option<i64>,
     pub stripe_webhook_secret: Option<String>,
     pub smtp_host: Option<String>,
     pub smtp_username: Option<String>,
@@ -82,6 +87,11 @@ impl fmt::Debug for Config {
             .field("sftpgo_url", &self.sftpgo_url)
             .field("sftpgo_user", &self.sftpgo_user)
             .field("sftpgo_pass", &redact_opt(&self.sftpgo_pass))
+            .field("pelican_url", &self.pelican_url)
+            .field("pelican_app_api_key", &redact_opt(&self.pelican_app_api_key))
+            .field("pelican_client_api_key", &redact_opt(&self.pelican_client_api_key))
+            .field("pelican_default_egg_id", &self.pelican_default_egg_id)
+            .field("pelican_default_node_id", &self.pelican_default_node_id)
             .field("stripe_webhook_secret", &redact_opt(&self.stripe_webhook_secret))
             .field("smtp_host", &self.smtp_host)
             .field("smtp_username", &self.smtp_username)
@@ -203,6 +213,27 @@ impl Config {
             sftpgo_url: env::var("SFTPGO_URL").ok(),
             sftpgo_user: env::var("SFTPGO_USER").ok(),
             sftpgo_pass: env::var("SFTPGO_PASS").ok(),
+            pelican_url: env::var("PELICAN_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://ocd.vaultscope.de".to_string()),
+            pelican_app_api_key: env::var("PELICAN_APP_API_KEY")
+                .or_else(|_| env::var("PELICAN_API_KEY"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            pelican_client_api_key: env::var("PELICAN_CLIENT_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            pelican_default_egg_id: env::var("PELICAN_DEFAULT_EGG_ID")
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(1),
+            pelican_default_node_id: env::var("PELICAN_DEFAULT_NODE_ID")
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok()),
             stripe_webhook_secret: env::var("STRIPE_WEBHOOK_SECRET").ok(),
             smtp_host: env::var("SMTP_HOST").ok(),
             smtp_username: env::var("SMTP_USERNAME").ok(),
@@ -275,6 +306,143 @@ impl Config {
             inventory_url,
             self.reliablesite_payment_method.clone(),
         )
+    }
+
+    pub async fn ocd_engine_connector(
+        &self,
+        db: Option<&sqlx::PgPool>,
+    ) -> vaultscope_connectors::ocd_engine::OcdEngine {
+        let mut pelican_url = self.pelican_url.clone();
+        let mut app_key = self.pelican_app_api_key.clone();
+        let mut client_key = self.pelican_client_api_key.clone();
+        let mut default_egg_id = self.pelican_default_egg_id;
+        let mut default_node_id = self.pelican_default_node_id;
+        let mut cf_token = env::var("CLOUDFLARE_API_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut cf_zone_id = env::var("CLOUDFLARE_ZONE_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut cf_target_ip = env::var("CLOUDFLARE_TARGET_IP")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut ocd_domain_base = env::var("OCD_DOMAIN_BASE")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        if let Some(pool) = db {
+            if let Ok(rows) = sqlx::query_as::<_, vaultscope_db::models::Setting>(
+                "SELECT * FROM settings WHERE key IN ('pelican_url', 'pelican_app_api_key', 'pelican_client_api_key', 'pelican_default_egg_id', 'pelican_default_node_id', 'cloudflare_api_token', 'cloudflare_zone_id', 'cloudflare_target_ip', 'ocd_domain_base')",
+            )
+            .fetch_all(pool)
+            .await
+            {
+                for r in rows {
+                    match r.key.as_str() {
+                        "pelican_url" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                pelican_url = s.to_string();
+                            }
+                        }
+                        "pelican_app_api_key" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                app_key = Some(s.to_string());
+                            }
+                        }
+                        "pelican_client_api_key" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                client_key = Some(s.to_string());
+                            }
+                        }
+                        "pelican_default_egg_id" => {
+                            if let Some(n) = r
+                                .value
+                                .as_i64()
+                                .or_else(|| r.value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                            {
+                                if n > 0 {
+                                    default_egg_id = n;
+                                }
+                            }
+                        }
+                        "pelican_default_node_id" => {
+                            if let Some(n) = r
+                                .value
+                                .as_i64()
+                                .or_else(|| r.value.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                            {
+                                if n > 0 {
+                                    default_node_id = Some(n);
+                                }
+                            }
+                        }
+                        "cloudflare_api_token" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                cf_token = Some(s.to_string());
+                            }
+                        }
+                        "cloudflare_zone_id" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                cf_zone_id = Some(s.to_string());
+                            }
+                        }
+                        "cloudflare_target_ip" => {
+                            if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                cf_target_ip = Some(s.to_string());
+                            }
+                        }
+                        "ocd_domain_base" => {
+                            if let Some(s) = r
+                                .value
+                                .as_str()
+                                .map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                            {
+                                ocd_domain_base = Some(s);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let base_domain = ocd_domain_base.unwrap_or_else(|| "vaultscope.dev".to_string());
+
+        vaultscope_connectors::ocd_engine::OcdEngine::with_pelican(
+            "Frankfurt (DE-FRA1)".to_string(),
+            base_domain,
+            pelican_url,
+            app_key,
+            client_key,
+            default_egg_id,
+            default_node_id,
+        )
+        .with_cloudflare(cf_token, cf_zone_id, cf_target_ip)
+    }
+
+    pub async fn ocd_ingress_sync_token(&self, db: Option<&sqlx::PgPool>) -> Option<String> {
+        let mut token = env::var("OCD_INGRESS_SYNC_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(pool) = db {
+            if let Ok(Some(row)) = sqlx::query_as::<_, vaultscope_db::models::Setting>(
+                "SELECT * FROM settings WHERE key = 'ocd_ingress_sync_token'",
+            )
+            .fetch_optional(pool)
+            .await
+            {
+                if let Some(s) = row.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    token = Some(s.to_string());
+                }
+            }
+        }
+        token
     }
 }
 

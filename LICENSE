@@ -1,3 +1,25 @@
+VAMOS — VaultScope API Management & Operations System
+Copyright (C) 2026 VaultScope
+Contact: opensource@vaultscope.de
+
+VAMOS is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the
+Free Software Foundation, version 3 of the License only (AGPL-3.0-only).
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+GNU Affero General Public License for more details.
+
+You should have received a copy of the GNU Affero General Public License
+along with this program. If not, see <https://www.gnu.org/licenses/>.
+
+The GNU Affero General Public License text below is reproduced
+unchanged. The copyright notice and terms of the Free Software
+Foundation's license itself are not modified.
+
+-----------------------------------------------------------------------
+
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
 
@@ -629,13 +651,12 @@ to attach them to the start of each source file to most effectively
 state the exclusion of warranty; and each file should have at least
 the "copyright" line and a pointer to where the full notice is found.
 
-    <one line to give the program's name and a brief idea of what it does.>
-    Copyright (C) <year>  <name of author>
+    VAMOS — VaultScope API Management & Operations System
+    Copyright (C) 2026 VaultScope <opensource@vaultscope.de>
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU Affero General Public License as published
-    by the Free Software Foundation, either version 3 of the License, or
-    (at your option) any later version.
+    by the Free Software Foundation, version 3 of the License only (AGPL-3.0-only).
 
     This program is distributed in the hope that it will be useful,
     but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -645,7 +666,7 @@ the "copyright" line and a pointer to where the full notice is found.
     You should have received a copy of the GNU Affero General Public License
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-Also add information on how to contact you by electronic and paper mail.
+    Contact: opensource@vaultscope.de
 
   If your software can interact with users remotely through a computer
 network, you should also make sure that it provides a way for users to
@@ -658,8 +679,4 @@ specific requirements.
   You should also get your employer (if you work as a programmer) or school,
 if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
-<<<<<<< HEAD
 <https://www.gnu.org/licenses/>.
-=======
-<https://www.gnu.org/licenses/>.
->>>>>>> 7495c6668694bdacf390c663cb138cd65f59c50b

@@ -441,30 +441,53 @@ pub(crate) async fn place_order(
         partner_trial_quota_override,
         partner_quota_override,
         partner_limit_one_per_user,
-    ): (Option<Uuid>, Option<i32>, Option<i32>, Option<i32>, Option<bool>) =
-        if let Some(slug) = payload
-            .partner_slug
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let row: Option<(Uuid, Option<i32>, Option<i32>, Option<i32>, bool)> = sqlx::query_as(
-                "SELECT id, trial_days_override, trial_quota_gb_override, quota_gb_override, limit_one_per_user FROM partners WHERE LOWER(slug) = LOWER($1) AND product_id = $2 AND active = true",
-            )
-            .bind(slug)
-            .bind(product.id)
-            .fetch_optional(&state.db)
-            .await?;
+        partner_ocd_egg_uuid,
+        partner_ocd_template_slug,
+    ): (
+        Option<Uuid>,
+        Option<i32>,
+        Option<i32>,
+        Option<i32>,
+        Option<bool>,
+        Option<String>,
+        Option<String>,
+    ) = if let Some(slug) = payload
+        .partner_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let row: Option<(
+            Uuid,
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            bool,
+            Option<String>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "SELECT id, trial_days_override, trial_quota_gb_override, quota_gb_override, limit_one_per_user, ocd_egg_uuid, ocd_template_slug FROM partners WHERE LOWER(slug) = LOWER($1) AND product_id = $2 AND active = true",
+        )
+        .bind(slug)
+        .bind(product.id)
+        .fetch_optional(&state.db)
+        .await?;
 
-            match row {
-                Some((pid, trial, t_quota, quota, limit)) => {
-                    (Some(pid), trial, t_quota, quota, Some(limit))
-                }
-                None => (None, None, None, None, None),
-            }
-        } else {
-            (None, None, None, None, None)
-        };
+        match row {
+            Some((pid, trial, t_quota, quota, limit, egg_uuid, tpl_slug)) => (
+                Some(pid),
+                trial,
+                t_quota,
+                quota,
+                Some(limit),
+                egg_uuid.filter(|s| !s.trim().is_empty()),
+                tpl_slug.filter(|s| !s.trim().is_empty()),
+            ),
+            None => (None, None, None, None, None, None, None),
+        }
+    } else {
+        (None, None, None, None, None, None, None)
+    };
 
     let effective_trial_days = partner_trial_override.or(product.trial_days);
 
@@ -943,14 +966,182 @@ pub(crate) async fn place_order(
         None
     };
 
+    let mut ocd_template_slug: Option<String> = payload
+        .config
+        .as_ref()
+        .and_then(|c| c.get("app_slug").or_else(|| c.get("ocd_template_slug")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    if let Some(ref locked_tpl) = partner_ocd_template_slug {
+        let locked_lower = locked_tpl.trim().to_lowercase();
+        if let Some(ref requested) = ocd_template_slug {
+            if requested != &locked_lower {
+                return Err(ApiError::BadRequest(
+                    "This partner campaign is restricted to a specific OCD application/egg.".into(),
+                ));
+            }
+        }
+        ocd_template_slug = Some(locked_lower);
+    }
+
+    let ocd_group_id: Option<Uuid> = payload
+        .config
+        .as_ref()
+        .and_then(|c| c.get("ocd_group_id").or_else(|| c.get("group_id")))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+
+    let mut ocd_target_node_id: Option<Uuid> = payload
+        .config
+        .as_ref()
+        .and_then(|c| c.get("ocd_target_node_id").or_else(|| c.get("target_node_id")))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+
+    if let Some(gid) = ocd_group_id {
+        let owns_group: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ocd_groups WHERE id = $1 AND customer_id = $2)",
+        )
+        .bind(gid)
+        .bind(auth.0.sub)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !owns_group {
+            return Err(ApiError::BadRequest("Invalid OCD application group".into()));
+        }
+    }
+
+    if let Some(nid) = ocd_target_node_id {
+        let owns_node: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM ocd_target_nodes WHERE id = $1 AND customer_id = $2)",
+        )
+        .bind(nid)
+        .bind(auth.0.sub)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !owns_node {
+            return Err(ApiError::BadRequest("Invalid target VPS node".into()));
+        }
+    }
+
+    let is_ocd = matches!(product.category.to_lowercase().as_str(), "odp" | "ocd")
+        || product.provider == "ocd_engine"
+        || ocd_template_slug.is_some();
+
+    // Enforce License Compliance Guard on Managed OCD Cloud orders & resolve Docker image + category for Pelican
+    let mut resolved_ocd_docker_image: Option<String> = None;
+    let mut resolved_ocd_app_category: Option<String> = None;
+    let mut resolved_ocd_pelican_egg_uuid: Option<String> = None;
+    let mut resolved_ocd_pelican_egg_id: Option<i64> = None;
+    if is_ocd {
+        if product.provider == "ocd_engine" {
+            // Managed Pelican Cloud containers always run on VaultScope's managed cluster
+            ocd_target_node_id = None;
+        }
+        let has_custom_compose = ocd_template_slug.as_deref() == Some("custom-compose")
+            || payload
+                .config
+                .as_ref()
+                .and_then(|c| c.get("custom_compose_yaml"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+        if has_custom_compose && (ocd_target_node_id.is_none() || product.provider == "ocd_engine") {
+            return Err(ApiError::BadRequest(
+                "Custom multi-container docker-compose.yml requires your own BYO VPS execution target. Managed VaultScope OCD Cloud supports single-container Pelican Eggs only."
+                    .into(),
+            ));
+        }
+        if let Some(ref slug) = ocd_template_slug {
+            let tpl: Option<vaultscope_db::models::OcdAppTemplate> =
+                sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+                    .bind(slug)
+                    .fetch_optional(&state.db)
+                    .await?;
+            if let Some(t) = tpl {
+                if (ocd_target_node_id.is_none() || product.provider == "ocd_engine")
+                    && !t.allow_managed_commercial
+                {
+                    return Err(ApiError::BadRequest(format!(
+                        "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
+                        t.name, t.spdx_license, t.license_tier
+                    )));
+                }
+                resolved_ocd_docker_image = Some(format!("{}:{}", t.image_repo, t.default_tag));
+                resolved_ocd_app_category = Some(t.category);
+                resolved_ocd_pelican_egg_uuid = t
+                    .compose_template
+                    .get("pelican_egg_uuid")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                resolved_ocd_pelican_egg_id = t
+                    .compose_template
+                    .get("pelican_egg_id")
+                    .and_then(|v| v.as_i64());
+            }
+        }
+    }
+
+    let customer_username: Option<String> =
+        sqlx::query_scalar("SELECT username FROM customers WHERE id = $1")
+            .bind(auth.0.sub)
+            .fetch_optional(&state.db)
+            .await?
+            .flatten();
+
+    let mut provision_payload = provision_payload;
+    if is_ocd {
+        if let Some(extra_obj) = provision_payload
+            .get_mut("extra")
+            .and_then(|v| v.as_object_mut())
+        {
+            extra_obj.insert(
+                "customer_email".to_string(),
+                Value::String(auth.0.email.clone()),
+            );
+            extra_obj.insert(
+                "customer_username".to_string(),
+                Value::String(
+                    customer_username
+                        .unwrap_or_else(|| auth.0.email.split('@').next().unwrap_or("vsuser").to_string()),
+                ),
+            );
+            if let Some(img) = resolved_ocd_docker_image {
+                extra_obj.insert("docker_image".to_string(), Value::String(img));
+            }
+            if let Some(cat) = resolved_ocd_app_category {
+                extra_obj.insert("app_category".to_string(), Value::String(cat));
+            }
+            if let Some(egg_uuid) = partner_ocd_egg_uuid.or(resolved_ocd_pelican_egg_uuid) {
+                extra_obj.insert("pelican_egg_uuid".to_string(), Value::String(egg_uuid));
+            }
+            if let Some(egg_id) = resolved_ocd_pelican_egg_id {
+                extra_obj.insert("pelican_egg_id".to_string(), Value::Number(egg_id.into()));
+            }
+        }
+    }
+
+    let service_display_name = if let Some(ref slug) = ocd_template_slug {
+        format!("{} ({})", product.name, slug)
+    } else {
+        product.name.clone()
+    };
+
     sqlx::query(
-        r#"INSERT INTO services (id, customer_id, product_id, name, hostname, price, status, next_due, stripe_payment_intent_id, is_trial, trial_ends_at, partner_id, quota_gb, config, order_state, order_state_note, order_state_updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, $12, $13, $14, $15, now())"#,
+        r#"INSERT INTO services (
+               id, customer_id, product_id, name, hostname, price, status, next_due,
+               stripe_payment_intent_id, is_trial, trial_ends_at, partner_id, quota_gb,
+               config, order_state, order_state_note, order_state_updated_at,
+               ocd_group_id, ocd_template_slug, ocd_target_node_id
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, $12, $13, $14, $15, now(), $16, $17, $18)"#,
     )
     .bind(service_id)
     .bind(auth.0.sub)
     .bind(product.id)
-    .bind(&product.name)
+    .bind(&service_display_name)
     .bind(&hostname)
     .bind(initial_price)
     .bind(next_due)
@@ -962,6 +1153,9 @@ pub(crate) async fn place_order(
     .bind(&initial_service_config)
     .bind(initial_order_state)
     .bind(initial_order_state_note)
+    .bind(ocd_group_id)
+    .bind(ocd_template_slug)
+    .bind(ocd_target_node_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| {

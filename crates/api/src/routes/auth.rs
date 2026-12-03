@@ -117,13 +117,38 @@ pub(crate) fn verify_totp_code(
     }
 }
 
+static LOCAL_TOTP_USED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Bounded in-memory TOTP anti-replay fallback used when Redis is unavailable (fail closed on reuse).
+fn local_totp_mark_used(subject_id: Uuid, clean_code: &str) -> bool {
+    let now = Utc::now().timestamp();
+    let key = format!("{}:{}", subject_id, clean_code);
+    let Ok(mut map) = LOCAL_TOTP_USED.lock() else {
+        return false;
+    };
+    if map.len() > 10_000 {
+        map.retain(|_, exp| *exp > now);
+        if map.len() > 10_000 {
+            map.clear();
+        }
+    }
+    match map.get(&key) {
+        Some(exp) if *exp > now => false,
+        _ => {
+            map.insert(key, now + 90);
+            true
+        }
+    }
+}
+
 pub(crate) async fn check_and_mark_totp_used(
     state: &AppState,
     subject_id: Uuid,
     clean_code: &str,
 ) -> bool {
     let Some(mut conn) = state.redis.clone() else {
-        return true;
+        return local_totp_mark_used(subject_id, clean_code);
     };
     let key = format!("vs:totp_used:{}:{}", subject_id, clean_code);
     let res: redis::RedisResult<Option<String>> = redis::cmd("SET")
@@ -139,7 +164,7 @@ pub(crate) async fn check_and_mark_totp_used(
         Ok(None) => false,
         Err(e) => {
             tracing::warn!("Redis TOTP anti-replay check failed: {}", e);
-            true
+            local_totp_mark_used(subject_id, clean_code)
         }
     }
 }
@@ -259,14 +284,14 @@ pub(crate) async fn login(
         .await?;
 
         let linked_customer: Option<(Uuid, String, Option<String>, bool, Option<String>)> =
-            if let Some((_, ref s_email, _, _, _, _, _, _, ref s_ext_id, _)) = staff {
+            if let Some((_, _, _, _, _, _, _, _, ref s_ext_id, _)) = staff {
                 sqlx::query_as(
                     "SELECT id, email, password_hash, two_factor_enabled, totp_secret
                      FROM customers
-                     WHERE LOWER(email) = LOWER($1) OR ('customer_' || id::text) = $2
+                     WHERE ('customer_' || id::text) = $1
+                       AND email_verified = true
                      LIMIT 1",
                 )
-                .bind(s_email)
                 .bind(s_ext_id)
                 .fetch_optional(&state.db)
                 .await?
@@ -637,6 +662,27 @@ pub(crate) async fn login(
             .bind(customer_id)
             .execute(&state.db)
             .await?;
+
+        // Synchronize VaultScope customer account (username, email, password, is_managed_externally: true) to Pelican OCD Panel
+        {
+            let state_bg = state.clone();
+            let cid_str = customer_id.to_string();
+            let email_bg = email.clone();
+            let user_bg = if username.trim().is_empty() {
+                email.split('@').next().unwrap_or("vsuser").to_string()
+            } else {
+                username.clone()
+            };
+            let pw_bg = payload.password.clone();
+            tokio::spawn(async move {
+                let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+                if engine.is_live_pelican() {
+                    let _ = engine
+                        .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
+                        .await;
+                }
+            });
+        }
 
         let claims = Claims {
             sub: customer_id,
@@ -1213,6 +1259,23 @@ pub(crate) async fn register(
         payload.name.trim(),
         &verification_token,
     );
+
+    // Provision externally-managed Pelican OCD account with the same username, email, and password
+    {
+        let state_bg = state.clone();
+        let cid_str = customer_id.to_string();
+        let email_bg = payload.email.trim().to_string();
+        let user_bg = payload.username.trim().to_string();
+        let pw_bg = payload.password.clone();
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            if engine.is_live_pelican() {
+                let _ = engine
+                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
+                    .await;
+            }
+        });
+    }
 
     Ok(Json(json!({
         "ok": true,

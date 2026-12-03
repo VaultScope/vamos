@@ -294,6 +294,9 @@ fn unit_mailer_header_sanitization_and_service_sanitization() {
         order_state: "active".to_string(),
         order_state_note: None,
         order_state_updated_at: None,
+        ocd_group_id: None,
+        ocd_template_slug: None,
+        ocd_target_node_id: None,
     };
 
     let sanitized = sanitize_service_for_storefront(svc);

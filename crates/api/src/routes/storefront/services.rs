@@ -13,6 +13,7 @@ use crate::error::ApiError;
 use crate::openapi::{ErrorResponse, OkMessageResponse, OkResponse};
 use crate::state::AppState;
 use vaultscope_common::types::PowerAction;
+use vaultscope_connectors::ProvisioningProvider;
 use vaultscope_db::models::Service;
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -23,6 +24,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(power_start))
         .routes(routes!(power_stop))
         .routes(routes!(power_restart))
+        .routes(routes!(power_kill))
         .routes(routes!(reinstall))
         .routes(routes!(vnc_console))
         .routes(routes!(ipmi_access, ipmi_access_get))
@@ -218,6 +220,29 @@ pub(crate) async fn power_restart(
     power_action_helper(auth, state, id, PowerAction::Restart).await
 }
 
+#[utoipa::path(
+    post,
+    path = "/{id}/kill",
+    tag = "Storefront Services",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    responses(
+        (status = 200, description = "Force-kill signal sent", body = OkResponse),
+        (status = 404, description = "Service not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn power_kill(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    power_action_helper(auth, state, id, PowerAction::Reset).await
+}
+
+fn is_ocd_provider(provider: &str) -> bool {
+    matches!(provider, "ocd_engine" | "odp" | "ocd" | "pelican")
+}
+
 async fn get_service_provider(db: &sqlx::PgPool, service: &Service) -> String {
     let prod_provider: Option<(String,)> =
         sqlx::query_as("SELECT provider FROM products WHERE id = $1")
@@ -257,17 +282,60 @@ async fn power_action_helper(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
+    if service.provider_resource_id.is_empty() {
+        return Err(ApiError::BadRequest("service not yet provisioned".into()));
+    }
+
+    let provider = get_service_provider(&state.db, &service).await;
+    if is_ocd_provider(&provider) {
+        if matches!(
+            service.status,
+            vaultscope_db::models::ServiceStatus::Suspended
+                | vaultscope_db::models::ServiceStatus::Terminated
+        ) {
+            return Err(ApiError::BadRequest(
+                "Power actions are not available on suspended or terminated services".into(),
+            ));
+        }
+
+        let signal = match action {
+            PowerAction::Start => "start",
+            PowerAction::Stop => "stop",
+            PowerAction::Restart => "restart",
+            PowerAction::Reset => "kill",
+        };
+        let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+        let mut wings_state: Option<String> = None;
+
+        if engine.is_live_pelican() {
+            if let Some(pid) = engine.parse_pelican_server_id(&service.provider_resource_id) {
+                engine.wings_power_action(pid, signal).await?;
+                wings_state = engine.get_wings_server_state(pid).await.ok();
+            } else {
+                engine
+                    .power_action(&service.provider_resource_id, action)
+                    .await?;
+            }
+        } else {
+            engine
+                .power_action(&service.provider_resource_id, action)
+                .await?;
+        }
+
+        return Ok(Json(json!({
+            "ok": true,
+            "status": "executed",
+            "action": signal,
+            "wings_state": wings_state,
+        })));
+    }
+
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest(
             "Power actions are only available on active running services".into(),
         ));
     }
 
-    if service.provider_resource_id.is_empty() {
-        return Err(ApiError::BadRequest("service not yet provisioned".into()));
-    }
-
-    let provider = get_service_provider(&state.db, &service).await;
     let job_id = Uuid::now_v7();
     let payload = json!({
         "resource_id": service.provider_resource_id,
@@ -397,7 +465,16 @@ pub(crate) async fn delete_service(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
-    if matches!(
+    let provider = get_service_provider(&state.db, &service).await;
+    let is_ocd = is_ocd_provider(&provider);
+
+    if is_ocd {
+        if service.status == vaultscope_db::models::ServiceStatus::Terminated {
+            return Err(ApiError::BadRequest(
+                "Service is already terminated.".into(),
+            ));
+        }
+    } else if matches!(
         service.status,
         vaultscope_db::models::ServiceStatus::Running
             | vaultscope_db::models::ServiceStatus::Suspended
@@ -416,28 +493,54 @@ pub(crate) async fn delete_service(
     .await?;
 
     if !service.provider_resource_id.is_empty() {
-        let provider = get_service_provider(&state.db, &service).await;
-        let job_id = Uuid::now_v7();
-        let delete_payload = json!({
-            "resource_id": service.provider_resource_id
-        });
+        if is_ocd {
+            let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+            engine.delete(&service.provider_resource_id).await?;
+        } else {
+            let job_id = Uuid::now_v7();
+            let delete_payload = json!({
+                "resource_id": service.provider_resource_id
+            });
 
-        sqlx::query(
-            "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload) VALUES ($1, 'delete', $2, $3, $4, $5)"
-        )
-        .bind(job_id)
-        .bind(provider)
-        .bind(auth.0.sub)
-        .bind(id)
-        .bind(&delete_payload)
-        .execute(&state.db)
-        .await?;
+            sqlx::query(
+                "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload) VALUES ($1, 'delete', $2, $3, $4, $5)"
+            )
+            .bind(job_id)
+            .bind(&provider)
+            .bind(auth.0.sub)
+            .bind(id)
+            .bind(&delete_payload)
+            .execute(&state.db)
+            .await?;
+        }
     }
 
     sqlx::query("UPDATE services SET status = 'terminated' WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
+
+    // Clean up any OCD domains and Cloudflare DNS subdomain records attached to this service
+    let deleted_domains: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "DELETE FROM ocd_domains WHERE service_id = $1 RETURNING domain, domain_type, cloudflare_record_id",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    if !deleted_domains.is_empty() {
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            for (fqdn, dtype, rec_id) in deleted_domains {
+                if dtype == "vaultscope_subdomain" {
+                    let _ = engine
+                        .delete_cloudflare_subdomain_record(&fqdn, rec_id.as_deref())
+                        .await;
+                }
+            }
+        });
+    }
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -501,14 +604,7 @@ pub(crate) async fn cancel_service(
                 "resource_id": service.provider_resource_id
             });
 
-            let provider: Option<(String,)> = sqlx::query_as(
-                "SELECT provider FROM products WHERE id = $1"
-            )
-            .bind(service.product_id)
-            .fetch_optional(&state.db)
-            .await?;
-
-            let target_api = provider.map(|p| p.0).unwrap_or_else(|| "sftpgo".to_string());
+            let target_api = get_service_provider(&state.db, &service).await;
 
             sqlx::query(
                 "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload) VALUES ($1, 'delete', $2, $3, $4, $5)"
@@ -529,7 +625,33 @@ pub(crate) async fn cancel_service(
             .execute(&state.db)
             .await?;
 
-        send_cancellation_email(&state, &auth.0.email, &service.name, "immediately").await;
+        let deleted_domains: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "DELETE FROM ocd_domains WHERE service_id = $1 RETURNING domain, domain_type, cloudflare_record_id",
+        )
+        .bind(id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap_or_default();
+        if !deleted_domains.is_empty() {
+            let state_bg = state.clone();
+            tokio::spawn(async move {
+                let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+                for (fqdn, dtype, rec_id) in deleted_domains {
+                    if dtype == "vaultscope_subdomain" {
+                        let _ = engine
+                            .delete_cloudflare_subdomain_record(&fqdn, rec_id.as_deref())
+                            .await;
+                    }
+                }
+            });
+        }
+
+        let state_bg = state.clone();
+        let email_to = auth.0.email.clone();
+        let svc_name = service.name.clone();
+        tokio::spawn(async move {
+            send_cancellation_email(&state_bg, &email_to, &svc_name, "immediately").await;
+        });
 
         Ok(Json(json!({ "ok": true, "message": "Service cancelled and terminated immediately" })))
     } else {
@@ -544,7 +666,18 @@ pub(crate) async fn cancel_service(
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "the end of the current billing cycle".to_string());
 
-        send_cancellation_email(&state, &auth.0.email, &service.name, &format!("at the end of your billing cycle ({})", end_date)).await;
+        let state_bg = state.clone();
+        let email_to = auth.0.email.clone();
+        let svc_name = service.name.clone();
+        tokio::spawn(async move {
+            send_cancellation_email(
+                &state_bg,
+                &email_to,
+                &svc_name,
+                &format!("at the end of your billing cycle ({})", end_date),
+            )
+            .await;
+        });
 
         Ok(Json(json!({ "ok": true, "message": "Service scheduled for cancellation at end of billing cycle" })))
     }
@@ -735,6 +868,16 @@ pub(crate) async fn vnc_console(
     let provider = get_service_provider(&state.db, &service).await;
     if provider == "reliablesite" || service.name.to_lowercase().contains("dedicated") {
         return ipmi_access_inner(&state, &service, None).await;
+    }
+
+    if matches!(provider.as_str(), "ocd_engine" | "odp" | "ocd" | "pelican") {
+        let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+        use vaultscope_connectors::ProvisioningProvider;
+        let info = engine
+            .console(&service.provider_resource_id)
+            .await
+            .map_err(|e| ApiError::Internal(format!("Failed to resolve Pelican console URL: {e}")))?;
+        return Ok(Json(info));
     }
 
     if service.provider_resource_id.is_empty() {

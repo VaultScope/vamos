@@ -20,6 +20,12 @@ pub fn is_jwt_like(token: &str) -> bool {
     }
 }
 
+/// JWT signing secret made available to `csrf_middleware` via an `Extension` layer so a
+/// syntactically JWT-shaped `Authorization: Bearer a.b.c` header can no longer bypass CSRF
+/// unless its signature is actually valid.
+#[derive(Clone)]
+pub struct CsrfJwtSecret(pub String);
+
 pub async fn csrf_middleware(
     csrf: CsrfToken,
     req: Request<axum::body::Body>,
@@ -32,13 +38,20 @@ pub async fn csrf_middleware(
         || method == Method::DELETE
         || method == Method::PATCH
     {
+        let secret = req.extensions().get::<CsrfJwtSecret>().cloned();
         let has_bearer = req
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .map(is_jwt_like)
+            .map(|t| {
+                is_jwt_like(t)
+                    && match secret {
+                        Some(ref s) => crate::auth::jwt::verify_any_audience(t, &s.0).is_ok(),
+                        None => true,
+                    }
+            })
             .unwrap_or(false);
 
         if !has_bearer {

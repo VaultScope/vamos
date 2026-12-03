@@ -14,9 +14,10 @@ use crate::state::AppState;
 use vaultscope_db::models::{Customer, CustomerBillingEmail, InvoiceBillingSnapshot};
 use totp_rs::{Algorithm, Secret, TOTP};
 
-pub fn routes() -> OpenApiRouter<AppState> {
+    pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_profile, update_profile, delete_own_account))
+        .routes(routes!(change_password))
         .routes(routes!(list_billing_emails, add_billing_email))
         .routes(routes!(delete_billing_email))
         .routes(routes!(resend_billing_email_verification))
@@ -65,6 +66,111 @@ pub(crate) async fn get_profile(
         updated_at: customer.updated_at,
         last_login: customer.last_login,
     }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct ChangePasswordPayload {
+    current_password: String,
+    new_password: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/password",
+    tag = "Storefront Profile",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    request_body = ChangePasswordPayload,
+    responses(
+        (status = 200, description = "Customer password updated & synced to Pelican OCD and CAMOS staff", body = OkMessageResponse),
+        (status = 400, description = "Validation or current password error", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn change_password(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Json(payload): Json<ChangePasswordPayload>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if payload.new_password.len() < 8 {
+        return Err(ApiError::BadRequest(
+            "New password must be at least 8 characters".into(),
+        ));
+    }
+    if payload.new_password.len() > 72 {
+        return Err(ApiError::BadRequest(
+            "New password must be at most 72 bytes".into(),
+        ));
+    }
+
+    let row: Option<(String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT email, COALESCE(username, ''), password_hash, email_verified FROM customers WHERE id = $1",
+    )
+    .bind(auth.0.sub)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let (email, username, stored_hash, email_verified) =
+        row.ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+
+    if stored_hash.is_some()
+        && !crate::routes::auth::verify_password_constant_time(
+            &payload.current_password,
+            stored_hash.as_deref(),
+        )
+        .await?
+    {
+        return Err(ApiError::BadRequest("Current password is incorrect".into()));
+    }
+
+    let new_pw_owned = payload.new_password.clone();
+    let new_hash = tokio::task::spawn_blocking(move || bcrypt::hash(&new_pw_owned, bcrypt::DEFAULT_COST))
+        .await
+        .map_err(|e| ApiError::Internal(format!("Password hashing task failed: {e}")))?
+        .map_err(|_| ApiError::Internal("Failed to hash password".into()))?;
+
+    sqlx::query(
+        "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE id = $2",
+    )
+    .bind(&new_hash)
+    .bind(auth.0.sub)
+    .execute(&state.db)
+    .await?;
+
+    // Also update linked CAMOS staff password_hash & increment auth_version if this customer is verified or explicitly linked
+    let _ = sqlx::query(
+        "UPDATE staff SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)",
+    )
+    .bind(&new_hash)
+    .bind(&email)
+    .bind(format!("customer_{}", auth.0.sub))
+    .bind(email_verified)
+    .execute(&state.db)
+    .await;
+
+    // Synchronize the new password, username, and email to the externally-managed Pelican OCD account
+    {
+        let state_bg = state.clone();
+        let cid_str = auth.0.sub.to_string();
+        let email_bg = email.clone();
+        let user_bg = if username.trim().is_empty() {
+            email.split('@').next().unwrap_or("vsuser").to_string()
+        } else {
+            username
+        };
+        let pw_bg = payload.new_password.clone();
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            if engine.is_live_pelican() {
+                let _ = engine
+                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
+                    .await;
+            }
+        });
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": "Password updated and synchronized across VaultScope and Pelican OCD."
+    })))
 }
 
 /// A filtered response that does NOT expose internal admin fields
@@ -214,6 +320,26 @@ pub(crate) async fn update_profile(
         customer.email.clone(),
         "Updated contact and account profile details".to_string(),
     );
+
+    // Sync updated username/email to externally-managed Pelican OCD account
+    {
+        let state_bg = state.clone();
+        let cid_str = customer.id.to_string();
+        let email_bg = customer.email.clone();
+        let user_bg = if customer.username.trim().is_empty() {
+            customer.email.split('@').next().unwrap_or("vsuser").to_string()
+        } else {
+            customer.username.clone()
+        };
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            if engine.is_live_pelican() {
+                let _ = engine
+                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, None, Some("en"))
+                    .await;
+            }
+        });
+    }
 
     Ok(Json(ProfileResponse {
         id: customer.id,
@@ -553,11 +679,12 @@ pub(crate) async fn setup_mfa(
     .await?;
 
     let _ = sqlx::query(
-        "UPDATE staff SET totp_secret = $1, updated_at = now() WHERE (LOWER(email) = LOWER($2) OR external_id = $3) AND mfa_enabled = false",
+        "UPDATE staff SET totp_secret = $1, updated_at = now() WHERE (external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)) AND mfa_enabled = false",
     )
     .bind(&encrypted_secret)
     .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
+    .bind(customer.email_verified)
     .execute(&state.db)
     .await;
 
@@ -707,11 +834,12 @@ pub(crate) async fn enable_mfa(
     .await?;
 
     sqlx::query(
-        "UPDATE staff SET mfa_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE LOWER(email) = LOWER($2) OR external_id = $3",
+        "UPDATE staff SET mfa_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)",
     )
     .bind(&encrypted_secret)
     .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
+    .bind(customer.email_verified)
     .execute(&mut *tx)
     .await?;
 
@@ -878,10 +1006,11 @@ pub(crate) async fn disable_mfa(
     .await?;
 
     sqlx::query(
-        "UPDATE staff SET mfa_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE LOWER(email) = LOWER($1) OR external_id = $2",
+        "UPDATE staff SET mfa_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $2 OR (LOWER(email) = LOWER($1) AND $3 = true)",
     )
     .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
+    .bind(customer.email_verified)
     .execute(&mut *tx)
     .await?;
 
@@ -1202,6 +1331,15 @@ pub(crate) async fn delete_own_account(
         .bind(customer_id)
         .execute(&mut *tx)
         .await?;
+    // Fetch any VaultScope OCD subdomains before cascade deletion so we can clean them up in Cloudflare DNS
+    let ocd_subdomains_to_delete: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT domain, cloudflare_record_id FROM ocd_domains WHERE customer_id = $1 AND domain_type = 'vaultscope_subdomain'",
+    )
+    .bind(customer_id)
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap_or_default();
+
     sqlx::query("DELETE FROM services WHERE customer_id = $1")
         .bind(customer_id)
         .execute(&mut *tx)
@@ -1212,6 +1350,23 @@ pub(crate) async fn delete_own_account(
         .await?;
 
     tx.commit().await?;
+
+    // Also remove the externally-managed Pelican OCD user and any Cloudflare subdomain records when the customer deletes their VaultScope account
+    {
+        let state_bg = state.clone();
+        let cid_str = customer_id.to_string();
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            for (fqdn, rec_id) in ocd_subdomains_to_delete {
+                let _ = engine
+                    .delete_cloudflare_subdomain_record(&fqdn, rec_id.as_deref())
+                    .await;
+            }
+            if engine.is_live_pelican() {
+                let _ = engine.delete_user_by_external_id(&cid_str).await;
+            }
+        });
+    }
 
     crate::activity::spawn_record(
         state.db.clone(),

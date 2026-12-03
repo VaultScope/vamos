@@ -501,7 +501,7 @@ impl ProvisioningProvider for ReliableSite {
 
         let resp = self
             .client
-            .post(format!("{}/servers/{}/power", self.base_url, resource_id))
+            .post(format!("{}/servers/{}/power", self.base_url, rs_safe_id(resource_id)?))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&json!({ "action": cmd }))
             .send()
@@ -524,7 +524,7 @@ impl ProvisioningProvider for ReliableSite {
 
         let resp = self
             .client
-            .get(format!("{}/servers/{}/status", self.base_url, resource_id))
+            .get(format!("{}/servers/{}/status", self.base_url, rs_safe_id(resource_id)?))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await?;
@@ -555,7 +555,7 @@ impl ProvisioningProvider for ReliableSite {
 
         let resp = self
             .client
-            .delete(format!("{}/servers/{}", self.base_url, resource_id))
+            .delete(format!("{}/servers/{}", self.base_url, rs_safe_id(resource_id)?))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .send()
             .await?;
@@ -588,7 +588,7 @@ impl ProvisioningProvider for ReliableSite {
 
         let resp = self
             .client
-            .post(format!("{}/servers/{}/reinstall", self.base_url, resource_id))
+            .post(format!("{}/servers/{}/reinstall", self.base_url, rs_safe_id(resource_id)?))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .json(&json!({
                 "os": params.image,
@@ -1068,4 +1068,16 @@ mod tests {
         let oos_err = rs.provision(&oos_params).await.unwrap_err();
         assert!(oos_err.to_string().contains("out of stock"));
     }
+}
+
+
+/// Strict path-segment validation for provider resource IDs interpolated into request URLs.
+fn rs_safe_id(resource_id: &str) -> ConnectorResult<&str> {
+    if resource_id.is_empty()
+        || resource_id.len() > 64
+        || !resource_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ConnectorError::Api("invalid ReliableSite resource_id".into()));
+    }
+    Ok(resource_id)
 }

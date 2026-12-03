@@ -6,3 +6,9 @@ uploads/
 # Local LLM documentation
 local-llm/
 /local-llm
+
+.env.*
+!.env.example
+*.pem
+*.key
+node_modules/
