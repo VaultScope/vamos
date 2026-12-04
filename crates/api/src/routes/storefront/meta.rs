@@ -8,15 +8,38 @@ use vaultscope_db::models::Partner;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_partner_meta))
+        .routes(routes!(get_partner_meta_de))
         .routes(routes!(get_blog_meta))
+        .routes(routes!(get_blog_meta_de))
         .routes(routes!(get_blog_meta_alias))
+        .routes(routes!(get_blog_meta_alias_de))
 }
+
+const SITE_ORIGIN: &str = "https://vaultscope.de";
+const DEFAULT_OG_IMAGE: &str = "https://vaultscope.de/og-image.png";
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+/// Social crawlers (Discord, X, Slack, LinkedIn) reject relative `og:image` paths.
+fn normalize_og_image_url(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_OG_IMAGE.to_string();
+    };
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return trimmed.to_string();
+    }
+    if trimmed.starts_with("//") {
+        return format!("https:{trimmed}");
+    }
+    if trimmed.starts_with('/') {
+        return format!("{SITE_ORIGIN}{trimmed}");
+    }
+    format!("{SITE_ORIGIN}/{trimmed}")
 }
 
 #[utoipa::path(
@@ -27,10 +50,33 @@ fn escape_html(s: &str) -> String {
     responses((status = 200, description = "Open Graph metadata HTML page", content_type = "text/html", body = String))
 )]
 pub(crate) async fn get_partner_meta(
+    state: State<AppState>,
+    path: Path<String>,
+) -> Html<String> {
+    get_partner_meta_inner(state, path, false).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/de/ps/{slug}",
+    tag = "Storefront Meta",
+    params(("slug" = String, Path, description = "Partner campaign slug (German locale)")),
+    responses((status = 200, description = "Open Graph metadata HTML page", content_type = "text/html", body = String))
+)]
+pub(crate) async fn get_partner_meta_de(
+    state: State<AppState>,
+    path: Path<String>,
+) -> Html<String> {
+    get_partner_meta_inner(state, path, true).await
+}
+
+async fn get_partner_meta_inner(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    is_de: bool,
 ) -> Html<String> {
     let clean_slug = slug.trim().to_lowercase();
+    let locale_prefix = if is_de { "/de" } else { "" };
     let partner: Option<Partner> = sqlx::query_as(
         "SELECT * FROM partners WHERE LOWER(slug) = LOWER($1) AND active = true",
     )
@@ -54,16 +100,16 @@ pub(crate) async fn get_partner_meta(
                         trial_days, trial_quota, p.name
                     )
                 });
-            let canonical_url = format!("https://vaultscope.de/ps/{}", p.slug);
-            let image = "https://vaultscope.de/og-image.png".to_string();
+            let canonical_url = format!("{SITE_ORIGIN}{locale_prefix}/ps/{}", p.slug);
+            let image = DEFAULT_OG_IMAGE.to_string();
             (title, description, canonical_url, image)
         }
         None => (
             "Exclusive Partner Offer — VaultScope".to_string(),
             "Claim exclusive high-performance cloud infrastructure and SFTP storage offers with VaultScope."
                 .to_string(),
-            format!("https://vaultscope.de/ps/{}", clean_slug),
-            "https://vaultscope.de/og-image.png".to_string(),
+            format!("{SITE_ORIGIN}{locale_prefix}/ps/{clean_slug}"),
+            DEFAULT_OG_IMAGE.to_string(),
         ),
     };
 
@@ -97,7 +143,21 @@ pub(crate) async fn get_blog_meta(
     state: State<AppState>,
     path: Path<String>,
 ) -> Html<String> {
-    get_blog_meta_inner(state, path).await
+    get_blog_meta_inner(state, path, false).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/de/resources/blog/{slug}",
+    tag = "Storefront Meta",
+    params(("slug" = String, Path, description = "Blog post slug (German locale)")),
+    responses((status = 200, description = "Open Graph metadata HTML page for blog post", content_type = "text/html", body = String))
+)]
+pub(crate) async fn get_blog_meta_de(
+    state: State<AppState>,
+    path: Path<String>,
+) -> Html<String> {
+    get_blog_meta_inner(state, path, true).await
 }
 
 #[utoipa::path(
@@ -111,14 +171,30 @@ pub(crate) async fn get_blog_meta_alias(
     state: State<AppState>,
     path: Path<String>,
 ) -> Html<String> {
-    get_blog_meta_inner(state, path).await
+    get_blog_meta_inner(state, path, false).await
+}
+
+#[utoipa::path(
+    get,
+    path = "/de/blog/{slug}",
+    tag = "Storefront Meta",
+    params(("slug" = String, Path, description = "Blog post slug (German short route)")),
+    responses((status = 200, description = "Open Graph metadata HTML page for blog post", content_type = "text/html", body = String))
+)]
+pub(crate) async fn get_blog_meta_alias_de(
+    state: State<AppState>,
+    path: Path<String>,
+) -> Html<String> {
+    get_blog_meta_inner(state, path, true).await
 }
 
 async fn get_blog_meta_inner(
     State(state): State<AppState>,
     Path(slug): Path<String>,
+    is_de: bool,
 ) -> Html<String> {
     let clean_slug = slug.trim();
+    let locale_prefix = if is_de { "/de" } else { "" };
     let post: Option<BlogMetaRow> = sqlx::query_as(
         "SELECT title, slug, excerpt, image_url, published_at FROM blog_posts WHERE slug = $1 AND status = 'published'",
     )
@@ -136,19 +212,16 @@ async fn get_blog_meta_inner(
                 "Read the latest technical insights, infrastructure updates, and engineering deep dives from VaultScope."
                     .to_string()
             };
-            let canonical_url = format!("https://vaultscope.de/resources/blog/{}", p.slug);
-            let image = p
-                .image_url
-                .filter(|img| !img.trim().is_empty())
-                .unwrap_or_else(|| "https://vaultscope.de/og-image.png".to_string());
+            let canonical_url = format!("{SITE_ORIGIN}{locale_prefix}/resources/blog/{}", p.slug);
+            let image = normalize_og_image_url(p.image_url.as_deref());
             (title, description, canonical_url, image, p.published_at)
         }
         None => (
             "VaultScope Engineering Blog".to_string(),
             "Technical insights, engineering articles, and cloud infrastructure guides from the VaultScope team."
                 .to_string(),
-            format!("https://vaultscope.de/resources/blog/{}", clean_slug),
-            "https://vaultscope.de/og-image.png".to_string(),
+            format!("{SITE_ORIGIN}{locale_prefix}/resources/blog/{clean_slug}"),
+            DEFAULT_OG_IMAGE.to_string(),
             None,
         ),
     };
@@ -221,4 +294,37 @@ fn render_card(
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_relative_blog_og_images_to_absolute_https_urls() {
+        assert_eq!(
+            normalize_og_image_url(Some("/uploads/blog/cover.webp")),
+            "https://vaultscope.de/uploads/blog/cover.webp"
+        );
+        assert_eq!(
+            normalize_og_image_url(Some("uploads/blog/cover.webp")),
+            "https://vaultscope.de/uploads/blog/cover.webp"
+        );
+        assert_eq!(
+            normalize_og_image_url(Some("//cdn.vaultscope.de/banner.png")),
+            "https://cdn.vaultscope.de/banner.png"
+        );
+        assert_eq!(
+            normalize_og_image_url(Some("https://vaultscope.de/og-image.png")),
+            "https://vaultscope.de/og-image.png"
+        );
+        assert_eq!(
+            normalize_og_image_url(Some("   ")),
+            "https://vaultscope.de/og-image.png"
+        );
+        assert_eq!(
+            normalize_og_image_url(None),
+            "https://vaultscope.de/og-image.png"
+        );
+    }
 }
