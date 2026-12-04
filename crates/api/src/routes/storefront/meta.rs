@@ -16,7 +16,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 }
 
 const SITE_ORIGIN: &str = "https://vaultscope.de";
-const DEFAULT_OG_IMAGE: &str = "https://vaultscope.de/og-image.png";
+const DEFAULT_OG_IMAGE: &str = "https://vaultscope.de/seo/home.png";
 
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -25,7 +25,16 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn build_dynamic_seo_image(locale_prefix: &str, section: &str, slug: &str) -> String {
+    let clean_slug = slug.trim().trim_matches('/');
+    if clean_slug.is_empty() {
+        return DEFAULT_OG_IMAGE.to_string();
+    }
+    format!("{SITE_ORIGIN}/seo{locale_prefix}/{section}/{clean_slug}.png")
+}
+
 /// Social crawlers (Discord, X, Slack, LinkedIn) reject relative `og:image` paths.
+#[allow(dead_code)]
 fn normalize_og_image_url(raw: Option<&str>) -> String {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return DEFAULT_OG_IMAGE.to_string();
@@ -101,7 +110,7 @@ async fn get_partner_meta_inner(
                     )
                 });
             let canonical_url = format!("{SITE_ORIGIN}{locale_prefix}/ps/{}", p.slug);
-            let image = DEFAULT_OG_IMAGE.to_string();
+            let image = build_dynamic_seo_image(locale_prefix, "ps", &p.slug);
             (title, description, canonical_url, image)
         }
         None => (
@@ -109,7 +118,7 @@ async fn get_partner_meta_inner(
             "Claim exclusive high-performance cloud infrastructure and SFTP storage offers with VaultScope."
                 .to_string(),
             format!("{SITE_ORIGIN}{locale_prefix}/ps/{clean_slug}"),
-            DEFAULT_OG_IMAGE.to_string(),
+            build_dynamic_seo_image(locale_prefix, "ps", &clean_slug),
         ),
     };
 
@@ -128,7 +137,6 @@ struct BlogMetaRow {
     title: String,
     slug: String,
     excerpt: String,
-    image_url: Option<String>,
     published_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -196,7 +204,7 @@ async fn get_blog_meta_inner(
     let clean_slug = slug.trim();
     let locale_prefix = if is_de { "/de" } else { "" };
     let post: Option<BlogMetaRow> = sqlx::query_as(
-        "SELECT title, slug, excerpt, image_url, published_at FROM blog_posts WHERE slug = $1 AND status = 'published'",
+        "SELECT title, slug, excerpt, published_at FROM blog_posts WHERE slug = $1 AND status = 'published'",
     )
     .bind(clean_slug)
     .fetch_optional(&state.db)
@@ -213,7 +221,7 @@ async fn get_blog_meta_inner(
                     .to_string()
             };
             let canonical_url = format!("{SITE_ORIGIN}{locale_prefix}/resources/blog/{}", p.slug);
-            let image = normalize_og_image_url(p.image_url.as_deref());
+            let image = build_dynamic_seo_image(locale_prefix, "resources/blog", &p.slug);
             (title, description, canonical_url, image, p.published_at)
         }
         None => (
@@ -221,7 +229,7 @@ async fn get_blog_meta_inner(
             "Technical insights, engineering articles, and cloud infrastructure guides from the VaultScope team."
                 .to_string(),
             format!("{SITE_ORIGIN}{locale_prefix}/resources/blog/{clean_slug}"),
-            DEFAULT_OG_IMAGE.to_string(),
+            build_dynamic_seo_image(locale_prefix, "resources/blog", clean_slug),
             None,
         ),
     };
@@ -265,8 +273,8 @@ fn render_card(
   <link rel="canonical" href="{esc_url}" />
 
   <!-- Theme color for Discord left border -->
-  <meta name="theme-color" content="#2563eb" />
-  <meta name="msapplication-TileColor" content="#2563eb" />
+  <meta name="theme-color" content="#8152F5" />
+  <meta name="msapplication-TileColor" content="#8152F5" />
 
   <!-- Open Graph -->
   <meta property="og:site_name" content="VaultScope" />
@@ -276,7 +284,7 @@ fn render_card(
   <meta property="og:description" content="{esc_desc}" />
   <meta property="og:image" content="{esc_image}" />
   <meta property="og:image:width" content="1200" />
-  <meta property="og:image:height" content="630" />
+  <meta property="og:image:height" content="675" />
   {article_meta}
   <!-- Twitter / X -->
   <meta name="twitter:card" content="summary_large_image" />
@@ -320,11 +328,23 @@ mod tests {
         );
         assert_eq!(
             normalize_og_image_url(Some("   ")),
-            "https://vaultscope.de/og-image.png"
+            "https://vaultscope.de/seo/home.png"
         );
         assert_eq!(
             normalize_og_image_url(None),
-            "https://vaultscope.de/og-image.png"
+            "https://vaultscope.de/seo/home.png"
+        );
+    }
+
+    #[test]
+    fn builds_dynamic_route_seo_card_urls() {
+        assert_eq!(
+            build_dynamic_seo_image("", "ps", "fthr"),
+            "https://vaultscope.de/seo/ps/fthr.png"
+        );
+        assert_eq!(
+            build_dynamic_seo_image("/de", "resources/blog", "redesign-2026"),
+            "https://vaultscope.de/seo/de/resources/blog/redesign-2026.png"
         );
     }
 }
