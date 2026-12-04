@@ -19,7 +19,8 @@ use vaultscope_api::config::{validate_jwt_secret_with_mode, Config};
 use vaultscope_api::error::ApiError;
 use vaultscope_api::middleware::cors;
 use vaultscope_api::middleware::rate_limit::{
-    parse_trusted_proxy_cidrs, resolve_client_ip_with_cidrs, RateLimiter, MAX_ENTRIES,
+    parse_trusted_proxy_cidrs, resolve_client_ip_with_cidrs, resolve_client_ip_with_cidrs_and_cf,
+    RateLimiter, MAX_ENTRIES,
 };
 use vaultscope_api::routes::build_router;
 use vaultscope_connectors::ConnectorError;
@@ -73,10 +74,15 @@ fn test_spoofed_forwarded_headers_ignored_from_untrusted_peer() {
         "203.0.113.50"
     );
 
-    // Loopback peer (e.g. local nginx) trusts CF-Connecting-IP
+    // Fail closed by default: loopback peer ignores spoofed CF-Connecting-IP when opt-in flag is off, falling back to X-Forwarded-For
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     assert_eq!(
-        resolve_client_ip_with_cidrs(&headers, Some(loopback), &[]),
+        resolve_client_ip_with_cidrs_and_cf(&headers, Some(loopback), &[], false),
+        "5.6.7.8"
+    );
+    // Opt-in Cloudflare mode trusts CF-Connecting-IP from loopback proxy
+    assert_eq!(
+        resolve_client_ip_with_cidrs_and_cf(&headers, Some(loopback), &[], true),
         "1.2.3.4"
     );
 
@@ -93,10 +99,10 @@ fn test_spoofed_forwarded_headers_ignored_from_untrusted_peer() {
         "198.51.100.22"
     );
 
-    // Configured TRUSTED_PROXY_CIDRS trusts Cloudflare edge CIDR
+    // Configured TRUSTED_PROXY_CIDRS trusts Cloudflare edge CIDR only when Cloudflare headers are explicitly enabled
     let extra = parse_trusted_proxy_cidrs("203.0.113.0/24");
     assert_eq!(
-        resolve_client_ip_with_cidrs(&headers, Some(external_peer), &extra),
+        resolve_client_ip_with_cidrs_and_cf(&headers, Some(external_peer), &extra, true),
         "1.2.3.4"
     );
 

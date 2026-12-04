@@ -407,6 +407,13 @@ pub(crate) async fn reinstall(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
+    let provider = get_service_provider(&state.db, &service).await;
+    if provider != "reliablesite" {
+        return Err(ApiError::BadRequest(
+            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
+        ));
+    }
+
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest(
             "Service must be running to reinstall the operating system".into(),
@@ -779,6 +786,13 @@ pub(crate) async fn ipmi_access(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
+    let provider = get_service_provider(&state.db, &service).await;
+    if provider != "reliablesite" {
+        return Err(ApiError::BadRequest(
+            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
+        ));
+    }
+
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest(
             "Service must be running to request IPMI access".into(),
@@ -861,12 +875,19 @@ pub(crate) async fn vnc_console(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
+    let provider = get_service_provider(&state.db, &service).await;
+    if provider != "reliablesite" {
+        return Err(ApiError::BadRequest(
+            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
+        ));
+    }
+
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest("Service must be running to access the console".into()));
     }
 
     let provider = get_service_provider(&state.db, &service).await;
-    if provider == "reliablesite" || service.name.to_lowercase().contains("dedicated") {
+    if provider == "reliablesite" {
         return ipmi_access_inner(&state, &service, None).await;
     }
 
@@ -876,7 +897,10 @@ pub(crate) async fn vnc_console(
         let info = engine
             .console(&service.provider_resource_id)
             .await
-            .map_err(|e| ApiError::Internal(format!("Failed to resolve Pelican console URL: {e}")))?;
+            .map_err(|e| {
+                tracing::error!("Failed to resolve Pelican console URL for {}: {}", service.id, e);
+                ApiError::Internal("Failed to resolve container console session".into())
+            })?;
         return Ok(Json(info));
     }
 

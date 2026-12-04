@@ -1055,12 +1055,19 @@ pub(crate) async fn place_order(
             ));
         }
         if let Some(ref slug) = ocd_template_slug {
-            let tpl: Option<vaultscope_db::models::OcdAppTemplate> =
-                sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
-                    .bind(slug)
-                    .fetch_optional(&state.db)
-                    .await?;
-            if let Some(t) = tpl {
+            if slug == "custom-compose" {
+                // Already validated above for BYO VPS nodes
+            } else {
+                let tpl: Option<vaultscope_db::models::OcdAppTemplate> =
+                    sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+                        .bind(slug)
+                        .fetch_optional(&state.db)
+                        .await?;
+                let Some(t) = tpl else {
+                    return Err(ApiError::BadRequest(
+                        "Selected OCD application template was not found.".into(),
+                    ));
+                };
                 if (ocd_target_node_id.is_none() || product.provider == "ocd_engine")
                     && !t.allow_managed_commercial
                 {
@@ -1069,6 +1076,10 @@ pub(crate) async fn place_order(
                         t.name, t.spdx_license, t.license_tier
                     )));
                 }
+                crate::routes::storefront::ocd::check_product_specs_meet_ocd_template(
+                    &product,
+                    &t,
+                )?;
                 resolved_ocd_docker_image = Some(format!("{}:{}", t.image_repo, t.default_tag));
                 resolved_ocd_app_category = Some(t.category);
                 resolved_ocd_pelican_egg_uuid = t

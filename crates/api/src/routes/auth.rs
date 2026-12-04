@@ -58,6 +58,7 @@ pub fn routes(_state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(register))
         .routes(routes!(verify_email))
         .routes(routes!(resend_verification))
+        .routes(routes!(exchange_impersonation_code))
         .routes(routes!(admin_mfa_setup))
         .routes(routes!(admin_mfa_enable))
         .routes(routes!(admin_mfa_disable))
@@ -1493,7 +1494,7 @@ pub(crate) async fn verify_email(
                verification_token_expires_at = NULL,
                updated_at = now()
            WHERE verification_token = $1
-             AND (verification_token_expires_at IS NULL OR verification_token_expires_at > now())
+             AND verification_token_expires_at > now()
            RETURNING id, email"#,
     )
     .bind(token)
@@ -1525,7 +1526,7 @@ pub(crate) async fn verify_email(
                verification_token_expires_at = NULL,
                verified_at = now()
            WHERE verification_token = $1
-             AND (verification_token_expires_at IS NULL OR verification_token_expires_at > now())
+             AND verification_token_expires_at > now()
            RETURNING id, email"#,
     )
     .bind(token)
@@ -1544,6 +1545,66 @@ pub(crate) async fn verify_email(
     Err(ApiError::BadRequest(
         "Invalid or expired verification token.".into(),
     ))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct ExchangeImpersonationPayload {
+    code: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/impersonate/exchange",
+    tag = "Auth",
+    request_body = ExchangeImpersonationPayload,
+    responses(
+        (status = 200, description = "Single-use impersonation code exchanged for session", body = Value),
+        (status = 400, description = "Invalid or expired impersonation code", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn exchange_impersonation_code(
+    State(state): State<AppState>,
+    Json(payload): Json<ExchangeImpersonationPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let raw_code = payload.code.trim();
+    if raw_code.len() < 16 || raw_code.len() > 256 {
+        return Err(ApiError::BadRequest("Invalid or expired impersonation code.".into()));
+    }
+    let code_hash = hex::encode(Sha256::digest(raw_code.as_bytes()));
+    let now = Utc::now().timestamp();
+
+    let mut entry: Option<crate::state::ImpersonationCodeEntry> = None;
+
+    if let Some(ref redis) = state.redis {
+        let mut conn = redis.clone();
+        let redis_key = format!("impersonate:code:{code_hash}");
+        let raw: Result<Option<String>, _> = redis::cmd("GETDEL")
+            .arg(&redis_key)
+            .query_async(&mut conn)
+            .await;
+        if let Ok(Some(json_str)) = raw {
+            if let Ok(parsed) = serde_json::from_str::<crate::state::ImpersonationCodeEntry>(&json_str) {
+                entry = Some(parsed);
+            }
+        }
+    }
+
+    if entry.is_none() {
+        let mut store = state.impersonation_codes.write().await;
+        entry = store.remove(&code_hash);
+        store.retain(|_, v| v.expires_at > now);
+    }
+
+    let Some(valid) = entry.filter(|e| e.expires_at > now) else {
+        return Err(ApiError::BadRequest("Invalid or expired impersonation code.".into()));
+    };
+
+    Ok(Json(json!({
+        "token": valid.token,
+        "claims": valid.claims,
+        "username": valid.username,
+        "name": valid.name,
+    })))
 }
 
 #[derive(Deserialize, ToSchema)]

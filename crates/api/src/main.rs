@@ -181,6 +181,7 @@ async fn main() {
         redis,
         ticket_bus,
         sse_tickets: state::new_sse_tickets(),
+        impersonation_codes: state::new_impersonation_codes(),
     };
 
     let app = routes::build_router(state.clone())

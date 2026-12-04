@@ -60,6 +60,11 @@ pub fn test_config() -> Config {
         sftpgo_url: None,
         sftpgo_user: None,
         sftpgo_pass: None,
+        pelican_url: "https://panel.test.local".to_string(),
+        pelican_app_api_key: None,
+        pelican_client_api_key: None,
+        pelican_default_egg_id: 1,
+        pelican_default_node_id: None,
         stripe_webhook_secret: None,
         smtp_host: None,
         smtp_username: None,
@@ -83,5 +88,6 @@ pub async fn test_app_state() -> AppState {
         redis: None,
         ticket_bus,
         sse_tickets: vaultscope_api::state::new_sse_tickets(),
+        impersonation_codes: vaultscope_api::state::new_impersonation_codes(),
     }
 }

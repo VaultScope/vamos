@@ -452,6 +452,21 @@ pub async fn admin_ipmi(
     .await?
     .ok_or_else(|| ApiError::NotFound("Service not found".into()))?;
 
+    let prod_provider: Option<String> =
+        sqlx::query_scalar("SELECT provider FROM products WHERE id = $1")
+            .bind(service.product_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let effective_provider = prod_provider
+        .as_deref()
+        .or_else(|| service.config.get("provider").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    if effective_provider != "reliablesite" {
+        return Err(ApiError::BadRequest(
+            "IPMI access is only supported for dedicated bare-metal services".into(),
+        ));
+    }
+
     let resource_id = if service.provider_resource_id.is_empty() {
         format!("rs-ds-{}", &service.id.to_string()[..8])
     } else {

@@ -1,6 +1,8 @@
 use axum::extract::{Path, Query, State};
 use axum::Json;
+use rand::RngCore;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -445,24 +447,45 @@ pub(crate) async fn impersonate_customer(
     } else {
         customer.email.split('@').next().unwrap_or("customer").to_string()
     };
-    fn pct_encode(s: &str) -> String {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(b as char);
-            } else {
-                out.push_str(&format!("%{:02X}", b));
+
+    let mut code_bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut code_bytes);
+    let raw_code = hex::encode(code_bytes);
+    let code_hash = hex::encode(Sha256::digest(raw_code.as_bytes()));
+    let entry = crate::state::ImpersonationCodeEntry {
+        token: token.clone(),
+        claims: claims.clone(),
+        username: username.clone(),
+        name: customer.name.clone(),
+        expires_at: now + 60,
+    };
+
+    let mut stored_in_redis = false;
+    if let Some(ref redis) = state.redis {
+        if let Ok(json_str) = serde_json::to_string(&entry) {
+            let mut conn = redis.clone();
+            let redis_key = format!("impersonate:code:{code_hash}");
+            let res: Result<(), _> = redis::cmd("SETEX")
+                .arg(&redis_key)
+                .arg(60usize)
+                .arg(&json_str)
+                .query_async(&mut conn)
+                .await;
+            if res.is_ok() {
+                stored_in_redis = true;
             }
         }
-        out
     }
-    let impersonation_url = format!(
-        "{}/dashboard#impersonate_token={}&username={}&name={}",
-        base_url,
-        pct_encode(&token),
-        pct_encode(&username),
-        pct_encode(&customer.name),
-    );
+    if !stored_in_redis {
+        let mut map = state.impersonation_codes.write().await;
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= 10_000 {
+            return Err(ApiError::Internal("Impersonation session queue full".into()));
+        }
+        map.insert(code_hash, entry);
+    }
+
+    let impersonation_url = format!("{}/dashboard#impersonate_code={}", base_url, raw_code);
 
     crate::activity::spawn_record(
         state.db.clone(),
@@ -482,6 +505,7 @@ pub(crate) async fn impersonate_customer(
         "token": token,
         "claims": claims,
         "impersonation_url": impersonation_url,
+        "expires_in": 60,
         "customer": {
             "id": customer.id,
             "name": customer.name,

@@ -626,7 +626,10 @@ pub(crate) async fn update_staff(
     };
 
     let role_changed = payload.role_id.is_some_and(|r| r != target_staff.role_id);
-    let bump_auth = password_hash.is_some() || role_changed;
+    let email_changed = trimmed_email
+        .as_ref()
+        .is_some_and(|e| !e.eq_ignore_ascii_case(&target_staff.email));
+    let bump_auth = password_hash.is_some() || role_changed || email_changed;
 
     let staff: Staff = sqlx::query_as(
         r#"UPDATE staff

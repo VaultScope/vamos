@@ -122,6 +122,22 @@ fn default_port() -> i32 {
     80
 }
 
+fn validate_optional_source_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 500
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
+    {
+        return Err(ApiError::BadRequest(
+            "source_code_url must be a valid http:// or https:// URL without whitespace".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[utoipa::path(
     post,
     path = "/templates",
@@ -137,11 +153,13 @@ pub(crate) async fn create_template(
 ) -> Result<Json<OcdAppTemplate>, ApiError> {
     crate::require_permission!(auth, state, "products.create");
 
+    let source_url = validate_optional_source_url(&payload.source_code_url)?;
+
     let verdict = evaluate_spdx_license_compliance_with_grant(
         &payload.spdx_license,
         payload.is_first_party,
         payload.commercial_license_grant,
-        &payload.source_code_url,
+        &source_url,
     )
     .map_err(ApiError::BadRequest)?;
 
@@ -178,7 +196,7 @@ pub(crate) async fn create_template(
     .bind(payload.default_port.clamp(1, 65535))
     .bind(&verdict.spdx_license)
     .bind(&verdict.license_tier)
-    .bind(payload.source_code_url.trim())
+    .bind(&source_url)
     .bind(payload.is_first_party)
     .bind(allow_managed)
     .bind(payload.allow_byo_vps.unwrap_or(verdict.allow_byo_vps))
@@ -211,11 +229,13 @@ pub(crate) async fn update_template(
 ) -> Result<Json<OcdAppTemplate>, ApiError> {
     crate::require_permission!(auth, state, "products.edit");
 
+    let source_url = validate_optional_source_url(&payload.source_code_url)?;
+
     let verdict = evaluate_spdx_license_compliance_with_grant(
         &payload.spdx_license,
         payload.is_first_party,
         payload.commercial_license_grant,
-        &payload.source_code_url,
+        &source_url,
     )
     .map_err(ApiError::BadRequest)?;
 
@@ -262,7 +282,7 @@ pub(crate) async fn update_template(
     .bind(payload.default_port.clamp(1, 65535))
     .bind(&verdict.spdx_license)
     .bind(&verdict.license_tier)
-    .bind(payload.source_code_url.trim())
+    .bind(&source_url)
     .bind(payload.is_first_party)
     .bind(allow_managed)
     .bind(payload.allow_byo_vps.unwrap_or(verdict.allow_byo_vps))

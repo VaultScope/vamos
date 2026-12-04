@@ -69,6 +69,7 @@ fn lazy_app_state(stripe_webhook_secret: Option<&str>) -> AppState {
         redis: None,
         ticket_bus,
         sse_tickets: vaultscope_api::state::new_sse_tickets(),
+        impersonation_codes: vaultscope_api::state::new_impersonation_codes(),
     }
 }
 

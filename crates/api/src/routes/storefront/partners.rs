@@ -1,4 +1,5 @@
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::Json;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -49,9 +50,14 @@ pub struct PartnerInfo {
 )]
 pub(crate) async fn get_by_slug(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(slug): Path<String>,
 ) -> Result<Json<PartnerResponse>, ApiError> {
     let clean_slug = slug.trim().to_lowercase();
+    let is_meta_probe = headers
+        .get("x-vaultscope-meta")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "1");
 
     // 1. Fetch partner
     let partner: Option<Partner> = sqlx::query_as(
@@ -72,11 +78,13 @@ pub(crate) async fn get_by_slug(
     .await?
     .ok_or_else(|| ApiError::NotFound("campaign product not available".into()))?;
 
-    // 3. Increment clicks
-    let _ = sqlx::query("UPDATE partners SET clicks = clicks + 1 WHERE id = $1")
-        .bind(partner.id)
-        .execute(&state.db)
-        .await;
+    // 3. Increment clicks for real storefront visits only (skip internal SEO metadata probes)
+    if !is_meta_probe {
+        let _ = sqlx::query("UPDATE partners SET clicks = clicks + 1 WHERE id = $1")
+            .bind(partner.id)
+            .execute(&state.db)
+            .await;
+    }
 
     // 4. If partner has custom trial overrides, apply them
     let effective_trial_days = partner.trial_days_override.or(product.trial_days);

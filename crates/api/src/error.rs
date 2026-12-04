@@ -41,7 +41,13 @@ impl IntoResponse for ApiError {
                         "upstream provider communication error".to_string(),
                     )
                 }
-                _ => (StatusCode::BAD_GATEWAY, e.to_string()),
+                other => {
+                    tracing::error!("connector error: {}", other);
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        "upstream provider error".to_string(),
+                    )
+                }
             },
         };
 

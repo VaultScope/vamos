@@ -60,13 +60,33 @@ pub fn is_empty_or_masked_secret(value: &Value) -> bool {
     trimmed.chars().all(|c| c == '•' || c == '*')
 }
 
+fn mask_nested_json_secrets(val: Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let masked = map
+                .into_iter()
+                .map(|(k, v)| {
+                    if is_secret_setting_key(&k) && !is_empty_or_masked_secret(&v) {
+                        (k, Value::String(String::new()))
+                    } else {
+                        (k, mask_nested_json_secrets(v))
+                    }
+                })
+                .collect();
+            Value::Object(masked)
+        }
+        Value::Array(arr) => Value::Array(arr.into_iter().map(mask_nested_json_secrets).collect()),
+        other => other,
+    }
+}
+
 /// Masks secret setting values in `GET /admin/settings` responses (`""` + `<key>_configured: bool`)
 /// while preserving all non-secret settings verbatim.
 pub fn mask_settings_for_response(settings: Vec<Setting>) -> Vec<Setting> {
     let mut out = Vec::with_capacity(settings.len() + 8);
     let mut configured_entries = Vec::new();
 
-    for setting in settings {
+    for mut setting in settings {
         if setting.key.ends_with("_configured") {
             continue;
         }
@@ -84,6 +104,7 @@ pub fn mask_settings_for_response(settings: Vec<Setting>) -> Vec<Setting> {
                 updated_at: setting.updated_at,
             });
         } else {
+            setting.value = mask_nested_json_secrets(setting.value);
             out.push(setting);
         }
     }
@@ -215,4 +236,27 @@ pub(crate) async fn update_batch(
     tx.commit().await?;
 
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mask_settings_recursively_redacts_nested_secrets() {
+        let now = chrono::Utc::now();
+        let masked = mask_settings_for_response(vec![Setting {
+            key: "mail_config".to_string(),
+            value: json!({
+                "host": "smtp.example.com",
+                "smtp_password": "secret-nested-password",
+                "webhook": { "signing_secret": "whsec_nested" },
+            }),
+            updated_at: now,
+        }]);
+        assert_eq!(masked.len(), 1);
+        assert_eq!(masked[0].value["host"], json!("smtp.example.com"));
+        assert_eq!(masked[0].value["smtp_password"], json!(""));
+        assert_eq!(masked[0].value["webhook"]["signing_secret"], json!(""));
+    }
 }

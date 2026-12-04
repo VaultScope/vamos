@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{header::CONTENT_TYPE, HeaderMap, StatusCode};
@@ -20,7 +20,8 @@ use vaultscope_connectors::ocd_engine::{
     OcdComposeAppSpec, PortableStackBundle,
 };
 use vaultscope_db::models::{
-    OcdAppTemplate, OcdDomain, OcdDomainAddon, OcdGroup, OcdMigration, OcdTargetNode, Service,
+    OcdAppTemplate, OcdDomain, OcdDomainAddon, OcdGroup, OcdMigration, OcdTargetNode, Product,
+    Service,
 };
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -56,6 +57,160 @@ pub(crate) struct AppListParams {
     category: Option<String>,
     search: Option<String>,
     managed_only: Option<bool>,
+}
+
+fn parse_leading_number(raw: &str) -> Option<f64> {
+    let mut started = false;
+    let mut buf = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_digit() || (ch == '.' && started) {
+            started = true;
+            buf.push(ch);
+        } else if started {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        None
+    } else {
+        buf.parse::<f64>().ok()
+    }
+}
+
+fn extract_product_spec_f64(specs: &Value, numeric_keys: &[&str], text_key: &str, scale_tb: bool, gb_to_mb: bool) -> Option<f64> {
+    for k in numeric_keys {
+        if let Some(v) = specs.get(*k) {
+            if let Some(n) = v.as_f64() {
+                if n > 0.0 {
+                    return Some(n);
+                }
+            } else if let Some(s) = v.as_str() {
+                if let Some(n) = s.trim().parse::<f64>().ok().filter(|n| *n > 0.0) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if let Some(raw) = specs.get(text_key).and_then(|v| v.as_str()) {
+        if let Some(val) = parse_leading_number(raw).filter(|n| *n > 0.0) {
+            let upper = raw.to_ascii_uppercase();
+            if gb_to_mb && upper.contains("GB") {
+                return Some(val * 1024.0);
+            }
+            if scale_tb && upper.contains("TB") {
+                return Some(val * 1024.0);
+            }
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Validates that a product tier satisfies the hardware minimums declared on an OCD template.
+pub(crate) fn check_product_specs_meet_ocd_template(
+    product: &Product,
+    tpl: &OcdAppTemplate,
+) -> Result<(), ApiError> {
+    let min_cpu = tpl.min_cpu_cores.to_string().parse::<f64>().unwrap_or(0.0);
+    if min_cpu > 0.0 {
+        if let Some(prod_cpu) = extract_product_spec_f64(
+            &product.specs,
+            &["cpu_cores", "vcpu", "cores"],
+            "cpu",
+            false,
+            false,
+        ) {
+            if prod_cpu + 0.001 < min_cpu {
+                return Err(ApiError::BadRequest(format!(
+                    "Application '{}' requires at least {} vCPU cores, but '{}' provides {}.",
+                    tpl.name, tpl.min_cpu_cores, product.name, prod_cpu
+                )));
+            }
+        }
+    }
+
+    if tpl.min_ram_mb > 0 {
+        if let Some(prod_ram_mb) = extract_product_spec_f64(
+            &product.specs,
+            &["ram_mb", "memory_mb"],
+            "ram",
+            false,
+            true,
+        ) {
+            if prod_ram_mb + 1.0 < (tpl.min_ram_mb as f64) {
+                return Err(ApiError::BadRequest(format!(
+                    "Application '{}' requires at least {} MB RAM, but '{}' provides {} MB.",
+                    tpl.name, tpl.min_ram_mb, product.name, prod_ram_mb as i64
+                )));
+            }
+        }
+    }
+
+    let eff_disk_gb = product
+        .quota_gb
+        .filter(|q| *q > 0)
+        .map(|q| q as f64)
+        .or_else(|| {
+            extract_product_spec_f64(
+                &product.specs,
+                &["disk_gb", "storage_gb", "quota_gb"],
+                "disk",
+                true,
+                false,
+            )
+        });
+    if tpl.min_disk_gb > 0 {
+        if let Some(prod_disk_gb) = eff_disk_gb {
+            if prod_disk_gb + 0.1 < (tpl.min_disk_gb as f64) {
+                return Err(ApiError::BadRequest(format!(
+                    "Application '{}' requires at least {} GB disk storage, but '{}' provides {} GB.",
+                    tpl.name, tpl.min_disk_gb, product.name, prod_disk_gb as i64
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
+    let key = raw_key.trim();
+    if key.is_empty() || key.len() > 64 {
+        return true;
+    }
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return true;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return true;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "OCD_APP_SLUG"
+            | "DOCKER_HOST"
+            | "DOCKER_TLS_VERIFY"
+            | "DOCKER_CERT_PATH"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "PATH"
+            | "HOME"
+            | "SHELL"
+            | "USER"
+            | "STARTUP"
+    ) {
+        return true;
+    }
+    upper.starts_with("VAULTSCOPE_")
+        || upper.starts_with("P_SERVER_")
+        || upper.starts_with("SERVER_")
+        || upper.starts_with("ALLOCATION_")
+        || upper.starts_with("NODE_")
+        || upper.starts_with("PELICAN_")
 }
 
 /// Publicly accessible Docker App Store catalog with SPDX license & compliance metadata.
@@ -1247,7 +1402,7 @@ pub(crate) async fn assign_service_group(
     .await?
     .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
 
-    Ok(Json(srv))
+    Ok(Json(crate::reliablesite_catalog::sanitize_service_for_storefront(srv)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1272,6 +1427,12 @@ pub(crate) async fn update_instance_env(
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateInstanceEnvPayload>,
 ) -> Result<Json<Service>, ApiError> {
+    if payload.env.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Maximum of 64 environment variables per container allowed.".into(),
+        ));
+    }
+
     let existing: Service = sqlx::query_as(
         "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
     )
@@ -1281,19 +1442,205 @@ pub(crate) async fn update_instance_env(
     .await?
     .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
 
+    let product: Product = sqlx::query_as("SELECT * FROM products WHERE id = $1")
+        .bind(existing.product_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("Associated product plan not found".into()))?;
+
+    let is_ocd_service = matches!(product.category.to_lowercase().as_str(), "odp" | "ocd")
+        || product.provider == "ocd_engine"
+        || existing.ocd_template_slug.is_some()
+        || existing.ocd_target_node_id.is_some();
+    if !is_ocd_service {
+        return Err(ApiError::BadRequest(
+            "Environment updates are only supported for OCD container instances.".into(),
+        ));
+    }
+
+    let is_byo_vps = existing.ocd_target_node_id.is_some() && product.provider != "ocd_engine";
+
+    let normalized_requested_slug = match payload.ocd_template_slug.as_deref() {
+        Some(raw) => {
+            let clean = raw.trim().to_ascii_lowercase();
+            if clean.is_empty() {
+                return Err(ApiError::BadRequest("ocd_template_slug cannot be empty".into()));
+            }
+            Some(clean)
+        }
+        None => None,
+    };
+
+    if let Some(pid) = existing.partner_id {
+        let locked_slug: Option<String> = sqlx::query_scalar(
+            "SELECT ocd_template_slug FROM partners WHERE id = $1",
+        )
+        .bind(pid)
+        .fetch_optional(&state.db)
+        .await?
+        .flatten();
+
+        if let Some(ref locked) = locked_slug {
+            let locked_lower = locked.trim().to_ascii_lowercase();
+            if !locked_lower.is_empty() {
+                if payload.custom_compose_yaml.is_some() {
+                    return Err(ApiError::BadRequest(
+                        "Custom compose YAML is not permitted for partner-locked container plans.".into(),
+                    ));
+                }
+                if let Some(ref req_slug) = normalized_requested_slug {
+                    if req_slug != &locked_lower {
+                        return Err(ApiError::BadRequest(
+                            "This partner campaign is locked to its assigned OCD application.".into(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if payload.custom_compose_yaml.is_some() && !is_byo_vps {
+        return Err(ApiError::BadRequest(
+            "Custom docker-compose.yml requires a BYO VPS target node.".into(),
+        ));
+    }
+    if let Some(ref yml) = payload.custom_compose_yaml {
+        if yml.len() > 256_000 {
+            return Err(ApiError::BadRequest(
+                "custom_compose_yaml exceeds 256 KB maximum size.".into(),
+            ));
+        }
+    }
+
+    let effective_slug = normalized_requested_slug
+        .clone()
+        .or_else(|| existing.ocd_template_slug.as_deref().map(|s| s.trim().to_ascii_lowercase()));
+
+    if normalized_requested_slug.as_deref() == Some("custom-compose") && !is_byo_vps {
+        return Err(ApiError::BadRequest(
+            "Custom compose stacks are only permitted on BYO VPS nodes.".into(),
+        ));
+    }
+
+    let active_template: Option<OcdAppTemplate> = match effective_slug.as_deref() {
+        Some(slug) if slug != "custom-compose" => {
+            let tpl: Option<OcdAppTemplate> =
+                sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+                    .bind(slug)
+                    .fetch_optional(&state.db)
+                    .await?;
+            let Some(t) = tpl else {
+                return Err(ApiError::BadRequest(
+                    "Unknown OCD application template slug.".into(),
+                ));
+            };
+            if !is_byo_vps && !t.allow_managed_commercial {
+                return Err(ApiError::BadRequest(format!(
+                    "Application '{}' is not licensed for managed commercial cloud hosting.",
+                    t.name
+                )));
+            }
+            check_product_specs_meet_ocd_template(&product, &t)?;
+            Some(t)
+        }
+        _ => None,
+    };
+
+    let mut allowed_schema_keys: HashSet<String> = HashSet::new();
+    if let Some(ref tpl) = active_template {
+        if let Some(arr) = tpl.env_schema.as_array() {
+            for item in arr {
+                if let Some(k) = item
+                    .get("key")
+                    .or_else(|| item.get("env_variable"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    allowed_schema_keys.insert(k.to_string());
+                }
+            }
+        }
+    }
+
+    // Load Pelican info + egg variables ahead of persistence if linked so we can allow legitimate Egg editable vars too
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    let mut live_pelican_info = None;
+    let mut live_egg_raw: Option<Value> = None;
+    if engine.is_live_pelican() {
+        if let Some(pelican_id) = engine.parse_pelican_server_id(&existing.provider_resource_id) {
+            let srv_info = engine.get_server(pelican_id).await.map_err(|e| {
+                tracing::error!("Failed to load Pelican server {} for {}: {}", pelican_id, id, e);
+                ApiError::Internal("Failed to load compute container state".into())
+            })?;
+            if let Ok(egg_raw) = engine.get_egg_raw_with_variables(srv_info.egg).await {
+                if let Some(vars) = egg_raw
+                    .get("relationships")
+                    .and_then(|r| r.get("variables"))
+                    .and_then(|v| v.get("data"))
+                    .and_then(|d| d.as_array())
+                {
+                    for v in vars {
+                        if let Some(attr) = v.get("attributes") {
+                            let editable = attr
+                                .get("user_editable")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(true);
+                            if editable {
+                                if let Some(k) = attr.get("env_variable").and_then(|s| s.as_str()) {
+                                    allowed_schema_keys.insert(k.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                live_egg_raw = Some(egg_raw);
+            }
+            live_pelican_info = Some((pelican_id, srv_info));
+        }
+    }
+
+    let mut sanitized_env: BTreeMap<String, String> = BTreeMap::new();
+    for (raw_k, raw_v) in &payload.env {
+        let key = raw_k.trim();
+        if is_disallowed_ocd_env_key(key) {
+            return Err(ApiError::BadRequest(format!(
+                "Environment variable '{}' is reserved or invalid.",
+                key
+            )));
+        }
+        if raw_v.len() > 8192 {
+            return Err(ApiError::BadRequest(format!(
+                "Value for environment variable '{}' exceeds 8192 characters.",
+                key
+            )));
+        }
+        if effective_slug.as_deref() != Some("custom-compose")
+            && !allowed_schema_keys.is_empty()
+            && !allowed_schema_keys.contains(key)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "Environment variable '{}' is not defined in the selected application template schema.",
+                key
+            )));
+        }
+        sanitized_env.insert(key.to_string(), raw_v.clone());
+    }
+
     let mut cfg = existing.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
     }
     if let Some(obj) = cfg.as_object_mut() {
-        obj.insert("env".to_string(), serde_json::to_value(&payload.env).unwrap_or_else(|_| json!({})));
-        if let Some(ref slug) = payload.ocd_template_slug {
+        obj.insert(
+            "env".to_string(),
+            serde_json::to_value(&sanitized_env).unwrap_or_else(|_| json!({})),
+        );
+        if let Some(ref slug) = normalized_requested_slug {
             obj.insert("app_slug".to_string(), Value::String(slug.clone()));
         }
         if let Some(ref yml) = payload.custom_compose_yaml {
-            if yml.len() <= 256_000 {
-                obj.insert("custom_compose_yaml".to_string(), Value::String(yml.clone()));
-            }
+            obj.insert("custom_compose_yaml".to_string(), Value::String(yml.clone()));
         }
     }
 
@@ -1306,86 +1653,73 @@ pub(crate) async fn update_instance_env(
            RETURNING *"#,
     )
     .bind(cfg)
-    .bind(payload.ocd_template_slug.as_deref())
+    .bind(normalized_requested_slug.as_deref())
     .bind(id)
     .bind(auth.0.sub)
     .fetch_one(&state.db)
     .await?;
 
     // Sync environment variables to Pelican Application API (`PATCH /api/application/servers/{server}/startup`) if connected
-    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
-    if engine.is_live_pelican() {
-        if let Some(pelican_id) = engine.parse_pelican_server_id(&updated.provider_resource_id) {
-            let srv_info = engine
-                .get_server(pelican_id)
-                .await
-                .map_err(|e| ApiError::BadRequest(format!("Failed to load Pelican server: {e}")))?;
-
-            // Merge Egg defaults + existing env + new payload.env so required Egg variables are never wiped
-            let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
-            if let Ok(egg_raw) = engine.get_egg_raw_with_variables(srv_info.egg).await {
-                if let Some(vars) = egg_raw
-                    .get("relationships")
-                    .and_then(|r| r.get("variables"))
-                    .and_then(|v| v.get("data"))
-                    .and_then(|d| d.as_array())
-                {
-                    for v in vars {
-                        if let Some(attr) = v.get("attributes") {
-                            if let Some(k) = attr.get("env_variable").and_then(|s| s.as_str()) {
-                                let def = attr
-                                    .get("default_value")
-                                    .and_then(|dv| dv.as_str().map(str::to_string))
-                                    .unwrap_or_default();
-                                merged_env.insert(k.to_string(), def);
-                            }
+    if let Some((pelican_id, srv_info)) = live_pelican_info {
+        let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(ref egg_raw) = live_egg_raw {
+            if let Some(vars) = egg_raw
+                .get("relationships")
+                .and_then(|r| r.get("variables"))
+                .and_then(|v| v.get("data"))
+                .and_then(|d| d.as_array())
+            {
+                for v in vars {
+                    if let Some(attr) = v.get("attributes") {
+                        if let Some(k) = attr.get("env_variable").and_then(|s| s.as_str()) {
+                            let def = attr
+                                .get("default_value")
+                                .and_then(|dv| dv.as_str().map(str::to_string))
+                                .unwrap_or_default();
+                            merged_env.insert(k.to_string(), def);
                         }
                     }
                 }
             }
-            if let Some(existing_container_env) = srv_info
-                .container
-                .get("environment")
-                .and_then(|e| e.as_object())
-            {
-                for (k, v) in existing_container_env {
-                    if let Some(s) = v.as_str() {
-                        merged_env.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            if let Some(ref tpl_slug) = updated.ocd_template_slug {
-                let clean_slug = tpl_slug.trim();
-                if !clean_slug.is_empty() && clean_slug != "custom" {
-                    merged_env.insert("OCD_APP_SLUG".to_string(), clean_slug.to_string());
-                }
-            }
-            if let Some(existing_env) = updated.config.get("env").and_then(|e| e.as_object()) {
-                for (k, v) in existing_env {
-                    if let Some(s) = v.as_str() {
-                        merged_env.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            for (k, v) in &payload.env {
-                merged_env.insert(k.clone(), v.clone());
-            }
-
-            engine
-                .update_server_startup(
-                    pelican_id,
-                    None,
-                    &merged_env,
-                    srv_info.egg,
-                    None,
-                    true,
-                )
-                .await
-                .map_err(|e| ApiError::BadRequest(format!("Pelican environment update failed: {e}")))?;
         }
+        if let Some(existing_container_env) = srv_info
+            .container
+            .get("environment")
+            .and_then(|e| e.as_object())
+        {
+            for (k, v) in existing_container_env {
+                if let Some(s) = v.as_str() {
+                    merged_env.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        if let Some(ref tpl_slug) = updated.ocd_template_slug {
+            let clean_slug = tpl_slug.trim();
+            if !clean_slug.is_empty() && clean_slug != "custom" {
+                merged_env.insert("OCD_APP_SLUG".to_string(), clean_slug.to_string());
+            }
+        }
+        for (k, v) in &sanitized_env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+
+        engine
+            .update_server_startup(
+                pelican_id,
+                None,
+                &merged_env,
+                srv_info.egg,
+                None,
+                true,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("Pelican environment update failed for {}: {}", id, e);
+                ApiError::Internal("Failed to apply container environment changes".into())
+            })?;
     }
 
-    Ok(Json(updated))
+    Ok(Json(crate::reliablesite_catalog::sanitize_service_for_storefront(updated)))
 }
 
 #[utoipa::path(
@@ -1489,7 +1823,15 @@ pub(crate) async fn get_pelican_server_info(
     if engine.is_live_pelican() {
         if let Some(pid) = pelican_server_id {
             if let Ok(p_srv) = engine.get_server(pid).await {
-                live_server = serde_json::to_value(p_srv).ok();
+                live_server = Some(json!({
+                    "identifier": p_srv.identifier,
+                    "name": p_srv.name,
+                    "suspended": p_srv.suspended,
+                    "status": p_srv.status,
+                    "limits": p_srv.limits,
+                    "feature_limits": p_srv.feature_limits,
+                    "updated_at": p_srv.updated_at,
+                }));
             }
             if let Ok(st) = engine.get_wings_server_state(pid).await {
                 wings_state = Some(st);
@@ -1537,7 +1879,10 @@ pub(crate) async fn reinstall_pelican_instance(
             engine
                 .reinstall_server(pid)
                 .await
-                .map_err(|e| ApiError::BadRequest(format!("Pelican reinstall failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!("Pelican reinstall failed for {}: {}", id, e);
+                    ApiError::Internal("Failed to queue container reinstall".into())
+                })?;
         }
     }
 
@@ -1660,7 +2005,10 @@ pub(crate) async fn create_instance_database(
             let created = engine
                 .create_server_database(pid, &db_name, remote, host_id)
                 .await
-                .map_err(|e| ApiError::BadRequest(format!("Pelican database creation failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!("Pelican database creation failed for {}: {}", id, e);
+                    ApiError::Internal("Failed to create container database".into())
+                })?;
             return Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))));
         }
     }
@@ -1729,7 +2077,10 @@ pub(crate) async fn reset_instance_database_password(
             engine
                 .reset_server_database_password(pid, db_id)
                 .await
-                .map_err(|e| ApiError::BadRequest(format!("Pelican database password reset failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!("Pelican database password reset failed for {}/{}: {}", id, db_id, e);
+                    ApiError::Internal("Failed to reset container database password".into())
+                })?;
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -1766,7 +2117,10 @@ pub(crate) async fn delete_instance_database(
             engine
                 .delete_server_database(pid, db_id)
                 .await
-                .map_err(|e| ApiError::BadRequest(format!("Pelican database delete failed: {e}")))?;
+                .map_err(|e| {
+                    tracing::error!("Pelican database delete failed for {}/{}: {}", id, db_id, e);
+                    ApiError::Internal("Failed to delete container database".into())
+                })?;
         }
     } else {
         let mut cfg = srv.config.clone();
@@ -3066,5 +3420,78 @@ mod tests {
         let on_demand = render_caddy_ingress_config([("app.vaultscope.dev", 3008)], "127.0.0.1", true);
         assert!(on_demand.contains("on_demand"));
         assert!(on_demand.contains("reverse_proxy 127.0.0.1:3008"));
+    }
+
+    #[test]
+    fn test_ocd_spec_enforcement_and_env_key_guardrails() {
+        let now = chrono::Utc::now();
+        let starter_prod = Product {
+            id: Uuid::now_v7(),
+            name: "OCD Container Starter".to_string(),
+            category: "odp".to_string(),
+            provider: "ocd_engine".to_string(),
+            target: "ocd-starter".to_string(),
+            specs: json!({
+                "cpu": "1 vCPU (Shared)",
+                "cpu_cores": 1,
+                "ram": "1 GB RAM (Shared)",
+                "ram_mb": 1024,
+                "disk": "15 GB Enterprise HDD",
+                "disk_gb": 15
+            }),
+            cost: rust_decimal::Decimal::ZERO,
+            price: rust_decimal::Decimal::new(249, 2),
+            setup_fee: rust_decimal::Decimal::ZERO,
+            stock: -1,
+            user_limit: 0,
+            billing_cycle: vaultscope_db::models::BillingCycle::Monthly,
+            hidden: false,
+            service_form_id: None,
+            trial_days: None,
+            trial_quota_gb: None,
+            quota_gb: Some(15),
+            created_at: now,
+            updated_at: now,
+        };
+        let heavy_app = OcdAppTemplate {
+            id: Uuid::now_v7(),
+            slug: "postgres-ha".to_string(),
+            name: "PostgreSQL HA".to_string(),
+            category: "Database".to_string(),
+            description: String::new(),
+            description_de: String::new(),
+            image_repo: "postgres".to_string(),
+            default_tag: "16".to_string(),
+            default_port: 5432,
+            spdx_license: "PostgreSQL".to_string(),
+            license_tier: "osi_permissive".to_string(),
+            source_code_url: "https://github.com/postgres/postgres".to_string(),
+            is_first_party: false,
+            allow_managed_commercial: true,
+            allow_byo_vps: true,
+            min_cpu_cores: rust_decimal::Decimal::new(2, 0),
+            min_ram_mb: 4096,
+            min_disk_gb: 40,
+            env_schema: json!([]),
+            volumes_schema: json!([]),
+            compose_template: json!({}),
+            featured: true,
+            created_at: now,
+            updated_at: now,
+        };
+        assert!(check_product_specs_meet_ocd_template(&starter_prod, &heavy_app).is_err());
+
+        let mut pro_prod = starter_prod.clone();
+        pro_prod.name = "OCD Container Pro Stack".to_string();
+        pro_prod.specs = json!({ "cpu_cores": 4, "ram_mb": 8192, "disk_gb": 100 });
+        pro_prod.quota_gb = Some(100);
+        assert!(check_product_specs_meet_ocd_template(&pro_prod, &heavy_app).is_ok());
+
+        assert!(is_disallowed_ocd_env_key("OCD_APP_SLUG"));
+        assert!(is_disallowed_ocd_env_key("LD_PRELOAD"));
+        assert!(is_disallowed_ocd_env_key("P_SERVER_UUID"));
+        assert!(is_disallowed_ocd_env_key("VAULTSCOPE_SECRET"));
+        assert!(is_disallowed_ocd_env_key("BAD KEY"));
+        assert!(!is_disallowed_ocd_env_key("POSTGRES_PASSWORD"));
     }
 }

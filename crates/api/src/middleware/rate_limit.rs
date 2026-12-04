@@ -7,7 +7,7 @@ use axum::{
 use std::{
     collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -205,13 +205,44 @@ pub fn is_trusted_proxy(ip: IpAddr, extra_cidrs: &[IpCidr]) -> bool {
     extra_cidrs.iter().any(|cidr| cidr.contains(norm))
 }
 
+static CACHED_TRUSTED_PROXY_CIDRS: OnceLock<Vec<IpCidr>> = OnceLock::new();
+
+fn cached_trusted_proxy_cidrs() -> &'static [IpCidr] {
+    CACHED_TRUSTED_PROXY_CIDRS.get_or_init(|| {
+        std::env::var("TRUSTED_PROXY_CIDRS")
+            .map(|raw| parse_trusted_proxy_cidrs(&raw))
+            .unwrap_or_default()
+    })
+}
+
+fn default_trust_cloudflare_headers() -> bool {
+    std::env::var("TRUST_CLOUDFLARE_HEADERS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false)
+}
+
 /// Resolves the client IP address from the peer TCP address and proxy headers.
-/// Forwarded headers (`CF-Connecting-IP`, `X-Forwarded-For`) are trusted ONLY
-/// when the direct TCP peer is loopback, a private proxy hop, or within `extra_cidrs`.
+/// Forwarded headers (`CF-Connecting-IP`, `X-Forwarded-For`, `X-Real-IP`) are trusted ONLY
+/// when the direct TCP peer is loopback, a private proxy hop, or within `extra_cidrs`,
+/// AND `CF-Connecting-IP` is only trusted when `TRUST_CLOUDFLARE_HEADERS=true`.
 pub fn resolve_client_ip_with_cidrs(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     extra_cidrs: &[IpCidr],
+) -> String {
+    resolve_client_ip_with_cidrs_and_cf(
+        headers,
+        peer_ip,
+        extra_cidrs,
+        default_trust_cloudflare_headers(),
+    )
+}
+
+pub fn resolve_client_ip_with_cidrs_and_cf(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    extra_cidrs: &[IpCidr],
+    trust_cf: bool,
 ) -> String {
     let Some(peer) = peer_ip.map(normalize_ip) else {
         // Without a verified TCP peer (e.g. oneshot unit test without ConnectInfo),
@@ -222,10 +253,6 @@ pub fn resolve_client_ip_with_cidrs(
     if !is_trusted_proxy(peer, extra_cidrs) {
         return peer.to_string();
     }
-
-    let trust_cf = std::env::var("TRUST_CLOUDFLARE_HEADERS")
-        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-        .unwrap_or(true);
 
     if trust_cf {
         if let Some(cf_ip) = headers
@@ -256,15 +283,22 @@ pub fn resolve_client_ip_with_cidrs(
         }
     }
 
+    if let Some(real_ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+    {
+        return normalize_ip(real_ip).to_string();
+    }
+
     peer.to_string()
 }
 
 pub fn extract_trusted_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
     peer_ip?;
-    let cidrs = std::env::var("TRUSTED_PROXY_CIDRS")
-        .map(|raw| parse_trusted_proxy_cidrs(&raw))
-        .unwrap_or_default();
-    let ip = resolve_client_ip_with_cidrs(headers, peer_ip, &cidrs);
+    let cidrs = cached_trusted_proxy_cidrs();
+    let ip = resolve_client_ip_with_cidrs(headers, peer_ip, cidrs);
     if ip == "unknown" {
         None
     } else {
@@ -282,11 +316,9 @@ pub async fn rate_limit_middleware(
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
 
-    let extra_cidrs = std::env::var("TRUSTED_PROXY_CIDRS")
-        .map(|raw| parse_trusted_proxy_cidrs(&raw))
-        .unwrap_or_default();
+    let extra_cidrs = cached_trusted_proxy_cidrs();
 
-    let ip = resolve_client_ip_with_cidrs(req.headers(), peer_ip, &extra_cidrs);
+    let ip = resolve_client_ip_with_cidrs(req.headers(), peer_ip, extra_cidrs);
 
     if !limiter.check(&ip) {
         return axum::response::IntoResponse::into_response((
