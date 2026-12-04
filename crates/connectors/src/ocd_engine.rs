@@ -141,6 +141,7 @@ pub fn evaluate_spdx_license_compliance_with_grant(
             | "ZLIB"
             | "0BSD"
             | "UNLICENSE"
+            | "PSF-2.0"
     ) {
         return Ok(LicenseComplianceVerdict {
             spdx_license: trimmed.to_string(),
@@ -2348,10 +2349,30 @@ impl ProvisioningProvider for OcdEngine {
                 match app_slug {
                     "nodvard-deck" | "deck" => 32,
                     "uptime-kuma" => 31,
-                    "postgres" => 17,
-                    "mariadb" => 10,
-                    "mongodb" => 14,
-                    "redis" | "valkey" => 19,
+                    "go" | "go-runtime" => 30,
+                    "rust" | "rust-runtime" => 29,
+                    "python" | "python-runtime" => 28,
+                    "nodejs" | "node-runtime" => 27,
+                    "luvit" | "luvit-runtime" => 26,
+                    "java" | "java-runtime" => 25,
+                    "elixir" | "elixir-runtime" => 24,
+                    "deno" | "deno-runtime" => 23,
+                    "dart" | "dart-runtime" => 22,
+                    "bun" | "bun-runtime" => 21,
+                    "rethinkdb" => 20,
+                    "redis" | "redis-7" | "valkey" => 19,
+                    "redis-6" => 18,
+                    "redis-5" => 16,
+                    "postgres" | "postgresql-16" => 17,
+                    "postgresql-14" => 15,
+                    "mongodb" | "mongodb-7" => 14,
+                    "mongodb-6" => 13,
+                    "mongodb-4" => 12,
+                    "mariadb-11.5" => 11,
+                    "mariadb" | "mariadb-11.4" => 10,
+                    "mariadb-10.3" => 9,
+                    "forgejo" | "gitea" => 4,
+                    "docker-container" | "custom" => 1,
                     _ => {
                         let cat_lower = app_category.to_ascii_lowercase();
                         if cat_lower.contains("cloud")
@@ -2526,14 +2547,16 @@ impl ProvisioningProvider for OcdEngine {
                         .to_string(),
                 ),
                 "filebrowser" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./filebrowser -a 0.0.0.0 -p {{SERVER_PORT}} -r /home/container/data'"
+                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./filebrowser -a 0.0.0.0 -p {{SERVER_PORT}} -r /home/container/data -d /home/container/data/filebrowser.db'"
                         .to_string(),
                 ),
                 "minio" => Some(
                     "sh -c 'echo \"VaultScope OCD Ready\" && exec ./minio server /home/container/data --address 0.0.0.0:{{SERVER_PORT}}'"
                         .to_string(),
                 ),
-                "mariadb" => Some(build_mariadb_startup_command(&mdb_user, &mdb_pass, &mdb_db)),
+                "mariadb" | "mariadb-11.4" | "mariadb-11.5" | "mariadb-10.3" => {
+                    Some(build_mariadb_startup_command(&mdb_user, &mdb_pass, &mdb_db))
+                }
                 _ => None,
             };
 
@@ -2579,7 +2602,12 @@ impl ProvisioningProvider for OcdEngine {
                                     }
                                     "MAIN_FILE" => "index.js".to_string(),
                                     "PY_FILE" => "app.py".to_string(),
-                                    "SERVER_JARFILE" => "server.jar".to_string(),
+                                    "JARFILE" | "SERVER_JARFILE" => "server.jar".to_string(),
+                                    "EXECUTABLE" => "app".to_string(),
+                                    "GO_PACKAGE" => "main".to_string(),
+                                    "LUA_FILE" => "app.lua".to_string(),
+                                    "JS_FILE" => "bot.js".to_string(),
+                                    "MONGO_USER_PASS" | "MARIADB_PASSWORD" => generated_pw.clone(),
                                     "COMPOSE_SERVICES" => app_slug.to_string(),
                                     _ => String::new(),
                                 }
@@ -2617,7 +2645,7 @@ impl ProvisioningProvider for OcdEngine {
                     }
                 }
             }
-            if app_slug == "postgres" {
+            if matches!(app_slug, "postgres" | "postgresql-16" | "postgresql-14") {
                 if let Some(u) = env_obj.get("POSTGRES_USER").cloned() {
                     env_obj.insert("PGUSER".to_string(), u);
                 }
@@ -2633,7 +2661,20 @@ impl ProvisioningProvider for OcdEngine {
                     }
                 }
             }
-            if app_slug == "mariadb" {
+            if matches!(app_slug, "redis" | "redis-7" | "redis-6" | "redis-5" | "valkey") {
+                let needs_pw = env_obj
+                    .get("SERVER_PASSWORD")
+                    .and_then(|v| v.as_str())
+                    .map(|p| p == "P@55w0rd" || p.is_empty())
+                    .unwrap_or(false);
+                if needs_pw {
+                    env_obj.insert(
+                        "SERVER_PASSWORD".to_string(),
+                        serde_json::Value::String(generated_pw.clone()),
+                    );
+                }
+            }
+            if matches!(app_slug, "mariadb" | "mariadb-11.4" | "mariadb-11.5" | "mariadb-10.3") {
                 env_obj
                     .entry("MARIADB_USER".to_string())
                     .or_insert_with(|| serde_json::Value::String("vaultscope".to_string()));
