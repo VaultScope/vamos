@@ -443,6 +443,7 @@ pub(crate) async fn place_order(
         partner_limit_one_per_user,
         partner_ocd_egg_uuid,
         partner_ocd_template_slug,
+        partner_addon_grant,
     ): (
         Option<Uuid>,
         Option<i32>,
@@ -451,6 +452,7 @@ pub(crate) async fn place_order(
         Option<bool>,
         Option<String>,
         Option<String>,
+        Option<(String, i32)>,
     ) = if let Some(slug) = payload
         .partner_slug
         .as_deref()
@@ -465,8 +467,10 @@ pub(crate) async fn place_order(
             bool,
             Option<String>,
             Option<String>,
+            Option<String>,
+            Option<i32>,
         )> = sqlx::query_as(
-            "SELECT id, trial_days_override, trial_quota_gb_override, quota_gb_override, limit_one_per_user, ocd_egg_uuid, ocd_template_slug FROM partners WHERE LOWER(slug) = LOWER($1) AND product_id = $2 AND active = true",
+            "SELECT id, trial_days_override, trial_quota_gb_override, quota_gb_override, limit_one_per_user, ocd_egg_uuid, ocd_template_slug, addon_grant_type, addon_grant_months FROM partners WHERE LOWER(slug) = LOWER($1) AND product_id = $2 AND active = true",
         )
         .bind(slug)
         .bind(product.id)
@@ -474,7 +478,7 @@ pub(crate) async fn place_order(
         .await?;
 
         match row {
-            Some((pid, trial, t_quota, quota, limit, egg_uuid, tpl_slug)) => (
+            Some((pid, trial, t_quota, quota, limit, egg_uuid, tpl_slug, grant_type, grant_months)) => (
                 Some(pid),
                 trial,
                 t_quota,
@@ -482,11 +486,15 @@ pub(crate) async fn place_order(
                 Some(limit),
                 egg_uuid.filter(|s| !s.trim().is_empty()),
                 tpl_slug.filter(|s| !s.trim().is_empty()),
+                match (grant_type, grant_months) {
+                    (Some(t), Some(m)) if t == "ocd_domain" && (1..=12).contains(&m) => Some((t, m)),
+                    _ => None,
+                },
             ),
-            None => (None, None, None, None, None, None, None),
+            None => (None, None, None, None, None, None, None, None),
         }
     } else {
-        (None, None, None, None, None, None, None)
+        (None, None, None, None, None, None, None, None)
     };
 
     let effective_trial_days = partner_trial_override.or(product.trial_days);
@@ -1296,6 +1304,25 @@ pub(crate) async fn place_order(
     .bind(&provision_payload)
     .execute(&mut *tx)
     .await?;
+
+    // Bundled partner add-on: bound to this service, ends at the earlier of the
+    // grant window or the service being terminated / deleted (see ocd.rs).
+    if let (Some(pid), Some((grant_type, grant_months))) = (partner_id, partner_addon_grant.as_ref()) {
+        if grant_type == "ocd_domain" {
+            sqlx::query(
+                r#"INSERT INTO partner_addon_grants (customer_id, service_id, partner_id, addon_type, expires_at)
+                   VALUES ($1, $2, $3, $4, now() + make_interval(months => $5))
+                   ON CONFLICT (service_id) DO NOTHING"#,
+            )
+            .bind(auth.0.sub)
+            .bind(service_id)
+            .bind(pid)
+            .bind(grant_type)
+            .bind(*grant_months)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
 
     if let Some(pid) = partner_id {
         sqlx::query(

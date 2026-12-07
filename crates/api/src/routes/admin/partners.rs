@@ -43,6 +43,8 @@ pub struct PartnerWithProduct {
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
     pub ocd_egg_uuid: Option<String>,
     pub ocd_template_slug: Option<String>,
+    pub addon_grant_type: Option<String>,
+    pub addon_grant_months: Option<i32>,
     pub per_sale_commission_eur: rust_decimal::Decimal,
     pub earned_commission_eur: rust_decimal::Decimal,
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -73,6 +75,7 @@ pub(crate) async fn list(
             p.limit_one_per_user, p.active, p.clicks, p.conversions,
             p.commission_type, p.commission_rate, p.commission_fixed_eur,
             p.ocd_egg_uuid, p.ocd_template_slug,
+            p.addon_grant_type, p.addon_grant_months,
             CASE 
                 WHEN p.commission_type = 'percent' AND p.commission_rate IS NOT NULL THEN
                     ROUND(prod.price * (p.commission_rate / 100.0), 2)
@@ -142,6 +145,31 @@ pub struct CreatePartner {
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
     pub ocd_egg_uuid: Option<String>,
     pub ocd_template_slug: Option<String>,
+    /// Bundled add-on granted with the claimed service (currently only `ocd_domain`).
+    pub addon_grant_type: Option<String>,
+    /// Grant duration in months (1..=12); capped by the lifetime of the claimed service.
+    pub addon_grant_months: Option<i32>,
+}
+
+fn normalize_addon_grant(payload: &CreatePartner) -> Result<(Option<String>, Option<i32>), ApiError> {
+    let kind = payload
+        .addon_grant_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (kind, payload.addon_grant_months) {
+        (None, None) => Ok((None, None)),
+        (Some("ocd_domain"), Some(m)) if (1..=12).contains(&m) => {
+            Ok((Some("ocd_domain".to_string()), Some(m)))
+        }
+        (Some("ocd_domain"), Some(_)) => Err(ApiError::BadRequest(
+            "addon_grant_months must be between 1 and 12".into(),
+        )),
+        (Some("ocd_domain"), None) | (None, Some(_)) => Err(ApiError::BadRequest(
+            "addon_grant_type and addon_grant_months must be provided together".into(),
+        )),
+        (Some(_), _) => Err(ApiError::BadRequest("Unsupported addon_grant_type".into())),
+    }
 }
 
 fn validate_partner_payload(payload: &CreatePartner) -> Result<String, ApiError> {
@@ -215,6 +243,7 @@ pub(crate) async fn create(
     crate::require_permission!(auth, state, "products.edit");
 
     let slug = validate_partner_payload(&payload)?;
+    let (addon_grant_type, addon_grant_months) = normalize_addon_grant(&payload)?;
     let id = Uuid::now_v7();
 
     let ocd_egg_uuid = payload
@@ -237,9 +266,9 @@ pub(crate) async fn create(
             trial_days_override, trial_quota_gb_override, quota_gb_override,
             limit_one_per_user, active,
             commission_type, commission_rate, commission_fixed_eur,
-            ocd_egg_uuid, ocd_template_slug
+            ocd_egg_uuid, ocd_template_slug, addon_grant_type, addon_grant_months
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
         RETURNING *
         "#
     )
@@ -260,6 +289,8 @@ pub(crate) async fn create(
     .bind(payload.commission_fixed_eur)
     .bind(ocd_egg_uuid)
     .bind(ocd_template_slug)
+    .bind(addon_grant_type)
+    .bind(addon_grant_months)
     .fetch_one(&state.db)
     .await?;
 
@@ -287,6 +318,7 @@ pub(crate) async fn update(
     crate::require_permission!(auth, state, "products.edit");
 
     let slug = validate_partner_payload(&payload)?;
+    let (addon_grant_type, addon_grant_months) = normalize_addon_grant(&payload)?;
 
     let ocd_egg_uuid = payload
         .ocd_egg_uuid
@@ -309,8 +341,9 @@ pub(crate) async fn update(
             quota_gb_override = $9, limit_one_per_user = $10, active = $11,
             commission_type = $12, commission_rate = $13, commission_fixed_eur = $14,
             ocd_egg_uuid = $15, ocd_template_slug = $16,
+            addon_grant_type = $17, addon_grant_months = $18,
             updated_at = now()
-        WHERE id = $17
+        WHERE id = $19
         RETURNING *
         "#
     )
@@ -330,6 +363,8 @@ pub(crate) async fn update(
     .bind(payload.commission_fixed_eur)
     .bind(ocd_egg_uuid)
     .bind(ocd_template_slug)
+    .bind(addon_grant_type)
+    .bind(addon_grant_months)
     .bind(id)
     .fetch_optional(&state.db)
     .await?
@@ -367,4 +402,46 @@ pub(crate) async fn delete(
     }
 
     Ok(Json(serde_json::json!({ "deleted": true })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload(kind: Option<&str>, months: Option<i32>) -> CreatePartner {
+        CreatePartner {
+            slug: "nodvard".into(),
+            name: "Nodvard".into(),
+            headline: None,
+            description: None,
+            badge_text: None,
+            product_id: Uuid::nil(),
+            trial_days_override: None,
+            trial_quota_gb_override: None,
+            quota_gb_override: None,
+            limit_one_per_user: None,
+            active: None,
+            commission_type: None,
+            commission_rate: None,
+            commission_fixed_eur: None,
+            ocd_egg_uuid: None,
+            ocd_template_slug: None,
+            addon_grant_type: kind.map(str::to_string),
+            addon_grant_months: months,
+        }
+    }
+
+    #[test]
+    fn addon_grant_validation() {
+        assert_eq!(normalize_addon_grant(&payload(None, None)).unwrap(), (None, None));
+        assert_eq!(
+            normalize_addon_grant(&payload(Some("ocd_domain"), Some(12))).unwrap(),
+            (Some("ocd_domain".to_string()), Some(12))
+        );
+        assert!(normalize_addon_grant(&payload(Some("ocd_domain"), Some(0))).is_err());
+        assert!(normalize_addon_grant(&payload(Some("ocd_domain"), Some(13))).is_err());
+        assert!(normalize_addon_grant(&payload(Some("ocd_domain"), None)).is_err());
+        assert!(normalize_addon_grant(&payload(None, Some(3))).is_err());
+        assert!(normalize_addon_grant(&payload(Some("bogus"), Some(3))).is_err());
+    }
 }

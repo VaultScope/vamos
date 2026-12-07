@@ -2171,6 +2171,38 @@ async fn count_customer_active_ocd_services(
     Ok(count)
 }
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct PartnerAddonGrantRow {
+    extra_subdomains: i32,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Best currently-valid partner add-on grant for the customer. A grant only counts while
+/// it has not expired AND the partner-claimed service still exists and is not terminated.
+async fn active_partner_domain_grant<'e, E>(
+    ex: E,
+    customer_id: Uuid,
+) -> Result<Option<PartnerAddonGrantRow>, ApiError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row = sqlx::query_as::<_, PartnerAddonGrantRow>(
+        r#"SELECT g.extra_subdomains, g.expires_at
+           FROM partner_addon_grants g
+           JOIN services s ON s.id = g.service_id
+           WHERE g.customer_id = $1
+             AND g.addon_type = 'ocd_domain'
+             AND g.expires_at > now()
+             AND s.status != 'terminated'::service_status
+           ORDER BY g.expires_at DESC
+           LIMIT 1"#,
+    )
+    .bind(customer_id)
+    .fetch_optional(ex)
+    .await?;
+    Ok(row)
+}
+
 #[utoipa::path(
     get,
     path = "/domains",
@@ -2203,14 +2235,18 @@ pub(crate) async fn list_ocd_domains(
     .fetch_optional(&state.db)
     .await?;
 
-    let addon_active = addon
+    let addon_paid_active = addon
         .as_ref()
         .is_some_and(|a| a.status.eq_ignore_ascii_case("active"));
+    let partner_grant = active_partner_domain_grant(&state.db, auth.0.sub).await?;
+    let addon_active = addon_paid_active || partner_grant.is_some();
 
     let active_ocd_count = count_customer_active_ocd_services(&state.db, auth.0.sub).await?;
     let free_subdomains = active_ocd_count;
-    let extra_subdomains = if addon_active {
+    let extra_subdomains = if addon_paid_active {
         addon.as_ref().map(|a| a.extra_subdomains as i64).unwrap_or(5)
+    } else if let Some(g) = partner_grant.as_ref() {
+        g.extra_subdomains as i64
     } else {
         0
     };
@@ -2254,6 +2290,13 @@ pub(crate) async fn list_ocd_domains(
             "extra_subdomains": 5,
             "unlimited_custom_domains": true,
             "subscription": addon,
+            "partner_grant": partner_grant.as_ref().map(|g| json!({
+                "active": true,
+                "expires_at": g.expires_at,
+                "extra_subdomains": g.extra_subdomains,
+                "unlimited_custom_domains": true,
+                "paid_subscription_active": addon_paid_active,
+            })),
         }
     })))
 }
@@ -2733,14 +2776,18 @@ pub(crate) async fn create_ocd_domain(
     .bind(auth.0.sub)
     .fetch_optional(&mut *tx)
     .await?;
-    let addon_active = addon
+    let addon_paid_active = addon
         .as_ref()
         .is_some_and(|a| a.status.eq_ignore_ascii_case("active"));
+    let partner_grant = active_partner_domain_grant(&mut *tx, auth.0.sub).await?;
+    let addon_active = addon_paid_active || partner_grant.is_some();
 
     let active_ocd_count = count_customer_active_ocd_services(&state.db, auth.0.sub).await?;
     let free_subdomains = active_ocd_count;
-    let extra_subdomains = if addon_active {
+    let extra_subdomains = if addon_paid_active {
         addon.as_ref().map(|a| a.extra_subdomains as i64).unwrap_or(5)
+    } else if let Some(g) = partner_grant.as_ref() {
+        g.extra_subdomains as i64
     } else {
         0
     };
@@ -3017,7 +3064,15 @@ pub(crate) async fn verify_ocd_domain(
 
     if dom.domain_type == "custom_domain" {
         let addon_active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM ocd_domain_addons WHERE customer_id = $1 AND LOWER(status) = 'active')",
+            r#"SELECT EXISTS(SELECT 1 FROM ocd_domain_addons WHERE customer_id = $1 AND LOWER(status) = 'active')
+                   OR EXISTS(
+                       SELECT 1 FROM partner_addon_grants g
+                       JOIN services s ON s.id = g.service_id
+                       WHERE g.customer_id = $1
+                         AND g.addon_type = 'ocd_domain'
+                         AND g.expires_at > now()
+                         AND s.status != 'terminated'::service_status
+                   )"#,
         )
         .bind(auth.0.sub)
         .fetch_one(&state.db)

@@ -34,6 +34,8 @@ pub struct PartnerInfo {
     pub limit_one_per_user: bool,
     pub ocd_egg_uuid: Option<String>,
     pub ocd_template_slug: Option<String>,
+    pub addon_grant_type: Option<String>,
+    pub addon_grant_months: Option<i32>,
 }
 
 #[utoipa::path(
@@ -113,6 +115,8 @@ pub(crate) async fn get_by_slug(
             limit_one_per_user: partner.limit_one_per_user,
             ocd_egg_uuid: partner.ocd_egg_uuid,
             ocd_template_slug: partner.ocd_template_slug,
+            addon_grant_type: partner.addon_grant_type,
+            addon_grant_months: partner.addon_grant_months,
         },
         product,
     }))

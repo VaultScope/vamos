@@ -554,6 +554,8 @@ pub struct Partner {
     pub commission_fixed_eur: Option<rust_decimal::Decimal>,
     pub ocd_egg_uuid: Option<String>,
     pub ocd_template_slug: Option<String>,
+    pub addon_grant_type: Option<String>,
+    pub addon_grant_months: Option<i32>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
