@@ -15,10 +15,15 @@ mod validation;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use sentry::integrations::tower::{NewSentryLayer, SentryHttpLayer};
+use sentry::integrations::tracing::{ErrorLayer, LogLayer, SpanLayer};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
 use vaultscope_connectors::hetzner_cloud::HetznerCloud;
@@ -101,13 +106,72 @@ impl BillingNotifier for ApiJobNotifier {
 
 use uuid::Uuid;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     dotenvy::dotenv().ok();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+    let sentry_dsn = std::env::var("SENTRY_DSN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sentry_env = std::env::var("SENTRY_ENVIRONMENT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("ENVIRONMENT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| {
+            let is_dev = std::env::var("DEV_MODE")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false);
+            if is_dev {
+                "development".to_string()
+            } else {
+                "production".to_string()
+            }
+        });
+    let traces_sample_rate = std::env::var("SENTRY_TRACES_SAMPLE_RATE")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or_else(|| if sentry_env == "development" { 1.0 } else { 0.1 });
+
+    let sentry_release = std::env::var("SENTRY_RELEASE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::borrow::Cow::Owned)
+        .or_else(|| sentry::release_name!());
+
+    // Initialize Sentry before starting the Tokio runtime so spawned tasks inherit the client/hub.
+    let _sentry_guard = sentry::init((
+        sentry_dsn,
+        sentry::ClientOptions::new()
+            .maybe_release(sentry_release)
+            .environment(sentry_env)
+            .traces_sample_rate(traces_sample_rate)
+            .send_default_pii(false),
+    ));
+
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(tracing_subscriber::fmt::layer())
+        .with(SpanLayer::new().with_filter(LevelFilter::INFO))
+        .with(LogLayer::new().with_filter(LevelFilter::INFO))
+        .with(ErrorLayer::new().with_filter(LevelFilter::ERROR))
         .init();
+
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to build tokio runtime")
+        .block_on(async_main());
+}
+
+async fn async_main() {
 
     let config = Config::from_env();
     info!("starting VaultScope API on {}:{}", config.host, config.port);
@@ -185,6 +249,11 @@ async fn main() {
     };
 
     let app = routes::build_router(state.clone())
+        .layer(
+            ServiceBuilder::new()
+                .layer(NewSentryLayer::<axum::extract::Request>::new_from_top())
+                .layer(SentryHttpLayer::new().enable_transaction()),
+        )
         .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn(middleware::security_headers::security_headers_middleware))
         .layer(middleware::cors::layer(&config.cors_origins));

@@ -25,6 +25,9 @@ RUN mkdir -p /app/uploads/avatars /app/uploads/tickets /app/uploads/blog /app/up
 
 COPY --from=builder /app/target/release/vaultscope-api /usr/local/bin/vaultscope-api
 
+ARG SENTRY_RELEASE
+ENV SENTRY_RELEASE=$SENTRY_RELEASE
+
 USER vaultscope
 
 EXPOSE 3000
