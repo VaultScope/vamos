@@ -904,9 +904,10 @@ pub async fn run_scheduled_sync(state: AppState, mut shutdown: tokio::sync::watc
             if !is_configured(&state, provider) {
                 continue;
             }
-            // Several API instances may run this loop; skip if anyone synced within half a period.
+            // Several API instances may run this loop; skip if anyone synced successfully within
+            // half a period. Failed runs do not count, so a fixed problem is retried next tick.
             let fresh: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM provider_sync_runs WHERE provider = $1 AND started_at > now() - make_interval(secs => $2))",
+                "SELECT EXISTS (SELECT 1 FROM provider_sync_runs WHERE provider = $1 AND ok AND started_at > now() - make_interval(secs => $2))",
             )
             .bind(provider)
             .bind((every.as_secs() / 2) as f64)

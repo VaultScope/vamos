@@ -83,8 +83,11 @@ fn string_list(v: &Value) -> Vec<String> {
 
 // ── Hetzner Cloud ────────────────────────────────────────────────────────────
 
-/// Builds offers from `GET /server_types` and `GET /datacenters` responses
-/// (each a list of pages, already merged into one array).
+/// Builds offers from `GET /server_types` (all pages merged into one array).
+///
+/// Availability comes from each server type's `locations[]` (`available`, `deprecation`).
+/// Hetzner removed `GET /datacenters` on 2026-06-02; `datacenters` is still read when given,
+/// for older API answers and tests, and may be empty.
 pub fn parse_hetzner_cloud(server_types: &[Value], datacenters: &[Value]) -> Vec<ProviderOffer> {
     // server type id -> locations where it is available right now
     let mut available_at: std::collections::HashMap<i64, Vec<String>> = Default::default();
@@ -111,8 +114,19 @@ pub fn parse_hetzner_cloud(server_types: &[Value], datacenters: &[Value]) -> Vec
         let id = st.get("id").and_then(Value::as_i64).unwrap_or(-1);
         let deprecated = st.get("deprecated").and_then(Value::as_bool).unwrap_or(false)
             || st.get("deprecation").map(|d| !d.is_null()).unwrap_or(false);
-        let mut locations = available_at.remove(&id).unwrap_or_default();
+        let per_type = st.get("locations").and_then(Value::as_array);
+        let have_availability = per_type.is_some() || have_availability;
+        let mut locations = match per_type {
+            Some(list) => list
+                .iter()
+                .filter(|l| l.get("available").and_then(Value::as_bool).unwrap_or(false))
+                .filter(|l| l.get("deprecation").is_none_or(Value::is_null))
+                .filter_map(|l| l.get("name").and_then(text))
+                .collect(),
+            None => available_at.remove(&id).unwrap_or_default(),
+        };
         locations.sort();
+        locations.dedup();
 
         let prices: Vec<Value> = st
             .get("prices")
@@ -364,9 +378,9 @@ pub async fn fetch_hetzner_cloud(token: &str) -> ConnectorResult<Vec<ProviderOff
             Ok::<_, ConnectorError>(all)
         }
     };
+    // Availability is part of each server type since Hetzner removed /datacenters (2026-06-02).
     let types = pages("/server_types", "server_types").await?;
-    let dcs = pages("/datacenters", "datacenters").await?;
-    Ok(parse_hetzner_cloud(&types, &dcs))
+    Ok(parse_hetzner_cloud(&types, &[]))
 }
 
 /// Fetches Hetzner Robot standard products and, optionally, the server auction.
@@ -437,6 +451,30 @@ mod tests {
         assert_eq!(o.monthly_net, Some(Decimal::from_str("3.79").unwrap()));
         assert!(o.available);
         assert_eq!(o.specs["traffic"], "22 TB included");
+    }
+
+    #[test]
+    fn hetzner_cloud_reads_per_type_locations() {
+        // Current API format: no /datacenters, availability inside each server type.
+        let types = vec![json!({
+            "id": 104, "name": "cpx22", "cores": 2, "memory": 4.0, "disk": 80, "deprecation": null,
+            "locations": [
+                {"id": 1, "name": "fsn1", "available": false, "deprecation": null},
+                {"id": 2, "name": "nbg1", "available": true, "deprecation": null},
+                {"id": 3, "name": "hel1", "available": true,
+                 "deprecation": {"announced": "2025-10-16T06:00:00Z", "unavailable_after": "2025-12-31T23:59:59Z"}}
+            ],
+            "prices": [
+                {"location": "fsn1", "price_monthly": {"net": "6.4900000000"}, "price_hourly": {"net": "0.0110000000"}},
+                {"location": "nbg1", "price_monthly": {"net": "7.4900000000"}, "price_hourly": {"net": "0.0120000000"}},
+                {"location": "hel1", "price_monthly": {"net": "5.4900000000"}, "price_hourly": {"net": "0.0090000000"}}
+            ]
+        })];
+        let offers = parse_hetzner_cloud(&types, &[]);
+        let o = &offers[0];
+        assert_eq!(o.locations, vec!["nbg1"], "unstocked and deprecated locations are excluded");
+        assert_eq!(o.monthly_net, Some(Decimal::from_str("7.49").unwrap()));
+        assert!(o.available);
     }
 
     #[test]
