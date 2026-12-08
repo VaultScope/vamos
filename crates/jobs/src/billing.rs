@@ -760,6 +760,10 @@ impl BillingRunner {
 
 /// Non-payment suspension settings from CAMOS → Billing → Automations (`settings` table).
 /// Missing or invalid values keep the long-standing behaviour: suspend 7 days after the due date.
+///
+/// Only JSON numbers/booleans count. The previous, purely cosmetic settings page stored strings
+/// (`"3"`, `"Enabled"`) that the job never read; honouring them now would silently change
+/// suspension timing on upgrade, so they are ignored until the setting is saved again.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SuspensionPolicy {
     pub grace_days: i32,
@@ -788,18 +792,12 @@ impl SuspensionPolicy {
         for (key, value) in values {
             match key {
                 "grace_period_days" => {
-                    let days = value.as_i64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()));
-                    if let Some(d) = days.filter(|d| (1..=60).contains(d)) {
+                    if let Some(d) = value.as_i64().filter(|d| (1..=60).contains(d)) {
                         policy.grace_days = d as i32;
                     }
                 }
                 "auto_suspend_enabled" => {
-                    let on = value.as_bool().or_else(|| match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
-                        Some(s) if s == "enabled" || s == "true" => Some(true),
-                        Some(s) if s == "disabled" || s == "false" => Some(false),
-                        _ => None,
-                    });
-                    if let Some(on) = on {
+                    if let Some(on) = value.as_bool() {
                         policy.auto_suspend = on;
                     }
                 }
@@ -822,11 +820,12 @@ mod tests {
         };
         assert_eq!(parse(&[]), SuspensionPolicy::default());
         assert_eq!(parse(&[("grace_period_days", json!(14))]).grace_days, 14);
-        assert_eq!(parse(&[("grace_period_days", json!("3"))]).grace_days, 3);
+        // Legacy string values from the old cosmetic page are ignored.
+        assert_eq!(parse(&[("grace_period_days", json!("3"))]).grace_days, 7);
         assert_eq!(parse(&[("grace_period_days", json!(0))]).grace_days, 7);
         assert_eq!(parse(&[("grace_period_days", json!(500))]).grace_days, 7);
         assert!(!parse(&[("auto_suspend_enabled", json!(false))]).auto_suspend);
-        assert!(!parse(&[("auto_suspend_enabled", json!("Disabled"))]).auto_suspend);
+        assert!(parse(&[("auto_suspend_enabled", json!("Disabled"))]).auto_suspend);
         assert!(parse(&[("auto_suspend_enabled", json!("nonsense"))]).auto_suspend);
     }
 }
