@@ -1568,6 +1568,22 @@ pub(crate) async fn place_order(
             .then_some(invoice_total),
     );
 
+    crate::outbound_webhooks::emit(
+        &state,
+        "order.created",
+        vaultscope_db::webhooks::WebhookMessage::new(
+            format!("New order: {}", product.name),
+            format!("{} placed an order.", auth.0.email),
+        )
+        .field(
+            "Total",
+            if is_free { "Free / trial".to_string() } else { format!("€{} incl. tax", invoice_total.round_dp(2)) },
+        )
+        .field("Category", &product.category)
+        .link(format!("/services/{service_id}"))
+        .severity(vaultscope_db::webhooks::Severity::Success),
+    );
+
     Ok(Json(
         json!({ "service_id": service_id, "job_id": job_id, "status": "pending" }),
     ))

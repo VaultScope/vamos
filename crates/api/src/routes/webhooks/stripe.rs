@@ -255,6 +255,7 @@ pub async fn handle_stripe_webhook(
                                 .execute(&mut *tx)
                                 .await
                                 .map_err(|e| db_err("Failed to mark invoice paid on payment_intent.succeeded", e))?;
+                                crate::outbound_webhooks::queue_invoice_paid(&mut tx, inv_id, "Stripe").await;
                                 info!(event_id = %event_id, pi_id = %pi_id, invoice_id = %inv_id, "Marked invoice paid via payment_intent.succeeded");
                                 "processed"
                             } else {
@@ -314,6 +315,7 @@ pub async fn handle_stripe_webhook(
                                 .execute(&mut *tx)
                                 .await
                                 .map_err(|e| db_err("Failed to mark invoice paid on invoice.payment_succeeded", e))?;
+                                crate::outbound_webhooks::queue_invoice_paid(&mut tx, inv_id, "Stripe").await;
                                 "processed"
                             } else {
                                 "ignored"

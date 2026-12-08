@@ -262,6 +262,33 @@ pub async fn resolve_and_validate_external_https_url(raw: &str) -> Result<(), Ap
     validate_resolved_ips(addrs.map(|a| a.ip()))
 }
 
+/// Like [`resolve_and_validate_external_https_url`] but returns the host and the vetted
+/// addresses, so the caller can connect to exactly those (`ClientBuilder::resolve_to_addrs`)
+/// instead of resolving again, which a rebinding DNS server could answer differently.
+pub async fn resolve_pinned_external_https_url(
+    raw: &str,
+) -> Result<(String, Vec<std::net::SocketAddr>), ApiError> {
+    validate_external_https_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| ApiError::BadRequest("Invalid external URL format".into()))?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']').to_string())
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("External URL must include a valid host".into()))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| ApiError::BadRequest("Could not resolve external service URL host".into()))?
+            .collect()
+    };
+    validate_resolved_ips(addrs.iter().map(|a| a.ip()))?;
+    Ok((host, addrs))
+}
+
 fn validate_resolved_ips<I>(addrs: I) -> Result<(), ApiError>
 where
     I: IntoIterator<Item = std::net::IpAddr>,

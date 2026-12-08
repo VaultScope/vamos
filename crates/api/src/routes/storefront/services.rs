@@ -51,7 +51,7 @@ pub struct JobQueuedResponse {
     tag = "Storefront Services",
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Customer services", body = Vec<Service>),
+        (status = 200, description = "Customer services", body = Vec<StorefrontService>),
         (status = 401, description = "Unauthorized", body = ErrorResponse)
     )
 )]
@@ -59,19 +59,47 @@ pub(crate) async fn list_mine(
     auth: AuthCustomer,
     State(state): State<AppState>,
     api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
-) -> Result<Json<Vec<Service>>, ApiError> {
+) -> Result<Json<Vec<StorefrontService>>, ApiError> {
     let services: Vec<Service> =
         sqlx::query_as("SELECT * FROM services WHERE customer_id = $1 ORDER BY created_at DESC")
             .bind(auth.0.sub)
             .fetch_all(&state.db)
             .await?;
+    // Category/provider of each service's product, including hidden or retired products that
+    // the public catalog no longer lists, so clients can tell VPS, dedicated, OCD and storage apart.
+    let product_ids: Vec<Uuid> = services.iter().map(|s| s.product_id).collect();
+    let kinds: std::collections::HashMap<Uuid, (String, String)> =
+        sqlx::query_as::<_, (Uuid, String, String)>("SELECT id, category, provider FROM products WHERE id = ANY($1)")
+            .bind(&product_ids)
+            .fetch_all(&state.db)
+            .await?
+            .into_iter()
+            .map(|(id, c, p)| (id, (c, p)))
+            .collect();
     Ok(Json(
         services
             .into_iter()
-            .map(crate::reliablesite_catalog::sanitize_service_for_storefront)
-            .map(|s| redact_for_key(s, api_key.as_deref()))
+            .map(|s| {
+                let (product_category, product_provider) = kinds.get(&s.product_id).cloned().unzip();
+                let service = redact_for_key(
+                    crate::reliablesite_catalog::sanitize_service_for_storefront(s),
+                    api_key.as_deref(),
+                );
+                StorefrontService { service, product_category, product_provider }
+            })
             .collect(),
     ))
+}
+
+/// A service as listed to its owner: the service plus its product's category and provider.
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct StorefrontService {
+    #[serde(flatten)]
+    service: Service,
+    /// e.g. `vps`, `dedicated`, `odp`, `sftp`.
+    product_category: Option<String>,
+    /// e.g. `hetzner_cloud`, `reliablesite`, `pelican`, `sftpgo`.
+    product_provider: Option<String>,
 }
 
 /// API keys without `ocd:manage` never receive OCD environment values or inline Compose files.
@@ -89,7 +117,7 @@ fn redact_for_key(mut service: Service, api_key: Option<&crate::auth::Authentica
     security(("bearer_auth" = [])),
     params(("id" = Uuid, Path, description = "Service ID")),
     responses(
-        (status = 200, description = "Customer service details", body = Service),
+        (status = 200, description = "Customer service details", body = StorefrontService),
         (status = 404, description = "Service not found", body = ErrorResponse)
     )
 )]
@@ -98,7 +126,7 @@ pub(crate) async fn get_one(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
-) -> Result<Json<Service>, ApiError> {
+) -> Result<Json<StorefrontService>, ApiError> {
     let service: Service =
         sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
             .bind(id)
@@ -106,10 +134,16 @@ pub(crate) async fn get_one(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
-    Ok(Json(redact_for_key(
+    let kind: Option<(String, String)> = sqlx::query_as("SELECT category, provider FROM products WHERE id = $1")
+        .bind(service.product_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let (product_category, product_provider) = kind.unzip();
+    let service = redact_for_key(
         crate::reliablesite_catalog::sanitize_service_for_storefront(service),
         api_key.as_deref(),
-    )))
+    );
+    Ok(Json(StorefrontService { service, product_category, product_provider }))
 }
 
 #[utoipa::path(
@@ -667,6 +701,18 @@ pub(crate) async fn cancel_service(
             send_cancellation_email(&state_bg, &email_to, &svc_name, "immediately").await;
         });
 
+        crate::outbound_webhooks::emit(
+            &state,
+            "service.cancelled",
+            vaultscope_db::webhooks::WebhookMessage::new(
+                format!("Service cancelled: {}", service.name),
+                format!("{} cancelled it immediately.", auth.0.email),
+            )
+            .field("Reason", payload.reason.as_deref().unwrap_or("").replace('_', " "))
+            .link(format!("/services/{id}"))
+            .severity(vaultscope_db::webhooks::Severity::Warning),
+        );
+
         Ok(Json(json!({ "ok": true, "message": "Service cancelled and terminated immediately" })))
     } else {
         sqlx::query("UPDATE services SET cancel_at_period_end = true, cancellation_reason = $1, cancellation_feedback = $2 WHERE id = $3")
@@ -692,6 +738,18 @@ pub(crate) async fn cancel_service(
             )
             .await;
         });
+
+        crate::outbound_webhooks::emit(
+            &state,
+            "service.cancelled",
+            vaultscope_db::webhooks::WebhookMessage::new(
+                format!("Service cancelled: {}", service.name),
+                format!("{} cancelled it at period end.", auth.0.email),
+            )
+            .field("Reason", payload.reason.as_deref().unwrap_or("").replace('_', " "))
+            .link(format!("/services/{id}"))
+            .severity(vaultscope_db::webhooks::Severity::Warning),
+        );
 
         Ok(Json(json!({ "ok": true, "message": "Service scheduled for cancellation at end of billing cycle" })))
     }

@@ -377,6 +377,7 @@ async fn execute_and_persist_job(
                     if let Some(ref n) = notifier {
                         n.on_service_provisioned(service_id, &sanitized_response).await;
                     }
+                    queue_service_webhook(&pool, service_id, "service.provisioned", None).await;
                 }
             }
         }
@@ -397,6 +398,12 @@ async fn execute_and_persist_job(
                 {
                     error!("Failed to update failed job {}: {}", job.id, db_err);
                 }
+                if job.task == "provision" {
+                    if let Some(service_id) = job.service_id {
+                        let detail = format!("{} attempts", job.attempts);
+                        queue_service_webhook(&pool, service_id, "service.provision_failed", Some(detail)).await;
+                    }
+                }
             } else {
                 let exp = job.attempts.clamp(0, 10) as u32;
                 let backoff = Duration::from_secs(2u64.pow(exp));
@@ -415,6 +422,34 @@ async fn execute_and_persist_job(
             }
         }
     }
+}
+
+/// Queues `service.provisioned` / `service.provision_failed` for outgoing webhooks.
+/// The job error itself stays out of the message: it can contain provider details.
+async fn queue_service_webhook(pool: &PgPool, service_id: uuid::Uuid, event: &str, attempts: Option<String>) {
+    use vaultscope_db::webhooks::{enqueue_logged, Severity, WebhookMessage};
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT s.name, COALESCE(p.name, ''), COALESCE(NULLIF(c.name, ''), c.email, '')
+         FROM services s LEFT JOIN products p ON p.id = s.product_id LEFT JOIN customers c ON c.id = s.customer_id
+         WHERE s.id = $1",
+    )
+    .bind(service_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    let (name, product, customer) = row.unwrap_or_default();
+    let failed = event == "service.provision_failed";
+    let msg = WebhookMessage::new(
+        format!("{}: {}", if failed { "Provisioning failed" } else { "Service ready" }, name),
+        if failed { "The job gave up after its last retry. See the provisioning queue." } else { "Provisioning finished." },
+    )
+    .field("Product", product)
+    .field("Customer", customer)
+    .field("Attempts", attempts.unwrap_or_default())
+    .link(if failed { "/jobs".to_string() } else { format!("/services/{service_id}") })
+    .severity(if failed { Severity::Critical } else { Severity::Success });
+    enqueue_logged(pool, event, msg).await;
 }
 
 #[cfg(test)]

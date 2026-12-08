@@ -1,4 +1,5 @@
 pub mod models;
+pub mod webhooks;
 
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use thiserror::Error;

@@ -6,6 +6,7 @@ mod mailer;
 mod media;
 mod middleware;
 mod openapi;
+mod outbound_webhooks;
 mod pdf;
 mod reliablesite_catalog;
 mod routes;
@@ -296,6 +297,7 @@ async fn async_main() {
     }));
     tokio::spawn(billing_runner.run(shutdown_rx.clone()));
     tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(outbound_webhooks::run_worker(state.clone(), shutdown_rx.clone()));
 
     axum::serve(
         listener,

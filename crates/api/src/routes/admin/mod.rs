@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod mailboxes;
 pub mod media;
 pub mod notifications;
+pub mod webhooks;
 pub mod ocd;
 pub mod partners;
 pub mod products;
@@ -43,6 +44,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/jobs", jobs::routes())
         .nest("/media", media::routes())
         .nest("/notifications", notifications::routes())
+        .nest("/webhooks", webhooks::routes())
         .nest("/ocd", ocd::routes())
         .nest("/partners", partners::routes())
         .nest("/products", products::routes())

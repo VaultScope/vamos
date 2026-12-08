@@ -243,6 +243,7 @@ impl BillingRunner {
 
     pub async fn process_renewals(&self) -> Result<(), sqlx::Error> {
         let mut seen_ids: HashSet<Uuid> = HashSet::new();
+        let policy = SuspensionPolicy::load(&self.pool).await;
 
         loop {
             let mut tx = self.pool.begin().await?;
@@ -326,17 +327,18 @@ impl BillingRunner {
                 JOIN invoices i ON i.id = ili.invoice_id
                 WHERE ili.service_id = $1
                   AND i.status = 'overdue'::invoice_status
-                  AND i.due_date < CURRENT_DATE - 7
+                  AND i.due_date < CURRENT_DATE - $2::int
                 LIMIT 1
                 FOR UPDATE OF i
                 "#,
             )
             .bind(row.id)
+            .bind(policy.grace_days)
             .fetch_optional(&mut *tx)
             .await?;
 
-            if severely_overdue_invoice.is_some() {
-                tracing::warn!("service {} has an invoice overdue > 7 days; suspending service", row.id);
+            if severely_overdue_invoice.is_some() && policy.auto_suspend {
+                tracing::warn!(grace_days = policy.grace_days, "service {} has an invoice past the grace period; suspending service", row.id);
                 sqlx::query("UPDATE services SET status = 'suspended'::service_status WHERE id = $1")
                     .bind(row.id)
                     .execute(&mut *tx)
@@ -755,3 +757,77 @@ impl BillingRunner {
         Ok(())
     }
 }
+
+/// Non-payment suspension settings from CAMOS → Billing → Automations (`settings` table).
+/// Missing or invalid values keep the long-standing behaviour: suspend 7 days after the due date.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuspensionPolicy {
+    pub grace_days: i32,
+    pub auto_suspend: bool,
+}
+
+impl Default for SuspensionPolicy {
+    fn default() -> Self {
+        Self { grace_days: 7, auto_suspend: true }
+    }
+}
+
+impl SuspensionPolicy {
+    pub async fn load(pool: &PgPool) -> Self {
+        let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+            "SELECT key, value FROM settings WHERE key IN ('grace_period_days', 'auto_suspend_enabled')",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        Self::from_values(rows.iter().map(|(k, v)| (k.as_str(), v)))
+    }
+
+    pub fn from_values<'a>(values: impl Iterator<Item = (&'a str, &'a serde_json::Value)>) -> Self {
+        let mut policy = Self::default();
+        for (key, value) in values {
+            match key {
+                "grace_period_days" => {
+                    let days = value.as_i64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()));
+                    if let Some(d) = days.filter(|d| (1..=60).contains(d)) {
+                        policy.grace_days = d as i32;
+                    }
+                }
+                "auto_suspend_enabled" => {
+                    let on = value.as_bool().or_else(|| match value.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                        Some(s) if s == "enabled" || s == "true" => Some(true),
+                        Some(s) if s == "disabled" || s == "false" => Some(false),
+                        _ => None,
+                    });
+                    if let Some(on) = on {
+                        policy.auto_suspend = on;
+                    }
+                }
+                _ => {}
+            }
+        }
+        policy
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspension_policy_reads_settings_and_falls_back() {
+        use serde_json::json;
+        let parse = |pairs: &[(&str, serde_json::Value)]| {
+            SuspensionPolicy::from_values(pairs.iter().map(|(k, v)| (*k, v)))
+        };
+        assert_eq!(parse(&[]), SuspensionPolicy::default());
+        assert_eq!(parse(&[("grace_period_days", json!(14))]).grace_days, 14);
+        assert_eq!(parse(&[("grace_period_days", json!("3"))]).grace_days, 3);
+        assert_eq!(parse(&[("grace_period_days", json!(0))]).grace_days, 7);
+        assert_eq!(parse(&[("grace_period_days", json!(500))]).grace_days, 7);
+        assert!(!parse(&[("auto_suspend_enabled", json!(false))]).auto_suspend);
+        assert!(!parse(&[("auto_suspend_enabled", json!("Disabled"))]).auto_suspend);
+        assert!(parse(&[("auto_suspend_enabled", json!("nonsense"))]).auto_suspend);
+    }
+}
+

@@ -45,6 +45,9 @@ pub fn permission_satisfies(held_permissions: &[String], required_perm: &str) ->
             has("tickets.manage")
         }
         "forms.manage" => has("products.manage"),
+        // Webhook URLs are integration secrets, like other settings.
+        "webhooks.view" => has("settings.manage") || has("settings.view"),
+        "webhooks.manage" => has("settings.manage"),
         "customers.impersonate" => has("customers.manage"),
         "customers.delete" => has("accounts.delete"),
         "staff.delete" => has("accounts.delete"),

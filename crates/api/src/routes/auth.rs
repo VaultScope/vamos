@@ -1261,6 +1261,18 @@ pub(crate) async fn register(
         payload.email.clone(),
         format!("Account registered for {}", payload.name),
     );
+    crate::outbound_webhooks::emit(
+        &state,
+        "customer.registered",
+        vaultscope_db::webhooks::WebhookMessage::new(
+            format!("New customer: {}", payload.name.trim()),
+            format!("{} signed up.", payload.email.trim()),
+        )
+        .field("Company", payload.company.as_deref().unwrap_or("").trim())
+        .field("Country", &normalized_country)
+        .link(format!("/customers/{customer_id}"))
+        .severity(vaultscope_db::webhooks::Severity::Success),
+    );
 
     send_verification_email(
         &state.config,

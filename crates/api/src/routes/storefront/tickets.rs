@@ -211,6 +211,23 @@ pub(crate) async fn create_ticket(
 
     tx.commit().await?;
 
+    crate::outbound_webhooks::emit(
+        &state,
+        "ticket.created",
+        vaultscope_db::webhooks::WebhookMessage::new(
+            format!("New ticket: {}", ticket.subject),
+            format!("Priority {:?} · {:?}", ticket.priority, ticket.category).to_lowercase(),
+        )
+        .field("Customer", &auth.0.email)
+        .link(format!("/tickets/{}", ticket.id))
+        .severity(match ticket.priority {
+            vaultscope_db::models::TicketPriority::Critical | vaultscope_db::models::TicketPriority::High => {
+                vaultscope_db::webhooks::Severity::Warning
+            }
+            _ => vaultscope_db::webhooks::Severity::Info,
+        }),
+    );
+
     Ok(Json(ticket))
 }
 
@@ -407,8 +424,26 @@ pub(crate) async fn add_message(
         message: message.clone(),
     });
 
-    // Notify support staff via email
+    // Notify support staff via email and webhooks
     crate::mailer::spawn_customer_reply_notification(state.clone(), id, payload.content);
+    {
+        let pool = state.db.clone();
+        let email = auth.0.email.clone();
+        tokio::spawn(async move {
+            let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM tickets WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&pool)
+                .await
+                .ok()
+                .flatten();
+            let msg = vaultscope_db::webhooks::WebhookMessage::new(
+                format!("Reply on: {}", subject.unwrap_or_else(|| "ticket".into())),
+                format!("{email} replied."),
+            )
+            .link(format!("/tickets/{id}"));
+            vaultscope_db::webhooks::enqueue_logged(&pool, "ticket.customer_reply", msg).await;
+        });
+    }
 
     Ok(Json(message))
 }

@@ -759,6 +759,33 @@ pub async fn run_sync(
     .bind(error)
     .fetch_one(&state.db)
     .await?;
+
+    use vaultscope_db::webhooks::{Severity, WebhookMessage};
+    if !run.ok {
+        crate::outbound_webhooks::emit(
+            state,
+            "provider.sync_failed",
+            WebhookMessage::new(
+                format!("Provider sync failed: {provider}"),
+                run.error.clone().unwrap_or_default(),
+            )
+            .field("Trigger", trigger)
+            .link("/providers")
+            .severity(Severity::Critical),
+        );
+    } else if run.price_changes > 0 {
+        crate::outbound_webhooks::emit(
+            state,
+            "provider.price_changed",
+            WebhookMessage::new(
+                format!("Provider prices changed: {provider}"),
+                format!("{} offer prices changed. Check products linked to these offers.", run.price_changes),
+            )
+            .field("Offers seen", run.offers_seen)
+            .link("/providers")
+            .severity(Severity::Warning),
+        );
+    }
     Ok(run)
 }
 
