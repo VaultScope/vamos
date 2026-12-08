@@ -740,3 +740,19 @@ pub struct OcdDomain {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
+pub struct CustomerApiKey {
+    pub id: Uuid,
+    pub customer_id: Uuid,
+    pub name: String,
+    pub key_prefix: String,
+    #[serde(default, skip_serializing)]
+    pub key_hash: String,
+    pub scopes: Vec<String>,
+    pub channels: Vec<String>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+

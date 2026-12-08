@@ -349,6 +349,18 @@ pub(crate) async fn upload_attachment(
         )
         .await?;
 
+        sqlx::query(
+            r#"INSERT INTO ticket_attachments (id, filename, ticket_id, uploaded_by, uploaded_by_type, is_internal)
+               VALUES ($1, $2, $3, $4, $5::actor_type, false)"#,
+        )
+        .bind(processed.id)
+        .bind(&processed.filename)
+        .bind(id)
+        .bind(auth.0.sub)
+        .bind(ActorType::Staff)
+        .execute(&state.db)
+        .await?;
+
         return Ok(Json(AttachmentResponse {
             id: processed.id,
             filename: safe_filename,
@@ -395,6 +407,48 @@ pub(crate) async fn create_message(
         return Err(ApiError::NotFound("ticket not found".into()));
     }
 
+    let is_internal = payload.internal.unwrap_or(false);
+    let mut tx = state.db.begin().await?;
+
+    if is_internal {
+        if let Some(items) = attachments.as_array() {
+            let internal_filenames: Vec<String> = items
+                .iter()
+                .filter_map(|item| {
+                    item.get("url")
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::media::extract_ticket_attachment_filename)
+                        .map(str::to_string)
+                })
+                .collect();
+            if !internal_filenames.is_empty() {
+                sqlx::query(
+                    r#"UPDATE ticket_attachments ta
+                       SET is_internal = true
+                       WHERE ta.ticket_id = $1
+                         AND ta.filename = ANY($2)
+                         AND NOT EXISTS (
+                             SELECT 1
+                             FROM ticket_messages tm
+                             CROSS JOIN LATERAL jsonb_array_elements(
+                                 CASE
+                                     WHEN jsonb_typeof(tm.attachments) = 'array' THEN tm.attachments
+                                     ELSE '[]'::jsonb
+                                 END
+                             ) AS att
+                             WHERE tm.ticket_id = $1
+                               AND tm.internal = false
+                               AND substring((att->>'url') FROM '([^/]+)$') = ta.filename
+                         )"#,
+                )
+                .bind(ticket_id)
+                .bind(&internal_filenames)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
     // Always bind server-authenticated staff identity; ignore any client-supplied author_id/author_type
     let message: TicketMessage = sqlx::query_as(
         r#"INSERT INTO ticket_messages (ticket_id, author_id, author_type, content, internal, attachments)
@@ -405,15 +459,17 @@ pub(crate) async fn create_message(
     .bind(auth.0.sub)
     .bind(ActorType::Staff)
     .bind(&payload.content)
-    .bind(payload.internal.unwrap_or(false))
+    .bind(is_internal)
     .bind(attachments)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
 
     sqlx::query("UPDATE tickets SET updated_at = now() WHERE id = $1")
         .bind(ticket_id)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
+
+    tx.commit().await?;
 
     // Broadcast message in real-time
     let _ = state.ticket_bus.send(crate::state::TicketEvent {

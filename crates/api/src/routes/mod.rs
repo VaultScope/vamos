@@ -65,6 +65,33 @@ fn attachment_content_type(filename: &str) -> &'static str {
     }
 }
 
+/// Ticket attachments live outside `/api/storefront`, so the key middleware does not
+/// run here. Apply the same checks: the key needs `tickets:read` and a matching channel.
+async fn require_key_may_read_tickets(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError> {
+    use crate::auth::permissions;
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .ok_or(ApiError::Unauthorized)?;
+    let key = crate::auth::verify_customer_api_key_db(&state.db, token).await?;
+    let via_mcp = permissions::is_mcp_gateway_request(
+        headers.get(permissions::MCP_GATEWAY_HEADER).and_then(|h| h.to_str().ok()),
+    );
+    if !permissions::channel_allowed(&key.channels, via_mcp) {
+        return Err(ApiError::ForbiddenMsg(
+            "This API key is not enabled for this channel.".into(),
+        ));
+    }
+    if !permissions::expand_grants(&key.scopes).contains("tickets:read") {
+        return Err(ApiError::ForbiddenMsg(
+            "This API key does not have the permission required for this request.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn download_ticket_attachment(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -81,30 +108,21 @@ pub(crate) async fn download_ticket_attachment(
             crate::middleware::rbac::check_permission(&admin, &state, "tickets.view").await?;
         }
         Audience::Storefront => {
-            let legacy_url = format!("/uploads/tickets/{}", filename);
-            let api_url = format!("/api/uploads/tickets/{}", filename);
+            if crate::auth::is_api_key_session(&claims) {
+                require_key_may_read_tickets(&headers, &state).await?;
+            }
             let owns_attachment: bool = sqlx::query_scalar(
                 r#"SELECT EXISTS (
                        SELECT 1
-                       FROM ticket_messages tm
-                       JOIN tickets t ON t.id = tm.ticket_id
-                       WHERE t.customer_id = $1
-                         AND tm.internal = false
-                         AND EXISTS (
-                             SELECT 1
-                             FROM jsonb_array_elements(
-                                 CASE
-                                     WHEN jsonb_typeof(tm.attachments) = 'array' THEN tm.attachments
-                                     ELSE '[]'::jsonb
-                                 END
-                             ) AS att
-                             WHERE att->>'url' IN ($2, $3)
-                         )
+                       FROM ticket_attachments ta
+                       JOIN tickets t ON t.id = ta.ticket_id
+                       WHERE ta.filename = $1
+                         AND t.customer_id = $2
+                         AND ta.is_internal = false
                    )"#,
             )
+            .bind(&filename)
             .bind(claims.sub)
-            .bind(&legacy_url)
-            .bind(&api_url)
             .fetch_one(&state.db)
             .await?;
 
@@ -149,28 +167,36 @@ pub(crate) async fn download_ticket_attachment(
 pub fn build_router(state: AppState) -> Router {
     let admin_rate_limiter = RateLimiter::new(2400, 60); // 2400 requests per 60 seconds
     let storefront_rate_limiter = RateLimiter::new(120, 60); // 120 requests per 60 seconds
+    let ingress_rate_limiter = RateLimiter::new(2400, 60); // Internal Wings Caddy sync / TLS ask
+    let ticket_download_limiter = RateLimiter::new(120, 60);
     let auth_rate_limiter = RateLimiter::new(120, 60); // 120 requests per 60 seconds (strict auth routes apply 20/min)
 
-    let protected = OpenApiRouter::new()
-        .nest(
-            "/admin",
-            admin::routes()
-                .layer(axum::middleware::from_fn(rate_limit_middleware))
-                .layer(axum::extract::Extension(admin_rate_limiter)),
-        )
-        .nest(
-            "/storefront",
-            storefront::routes()
-                .layer(axum::middleware::from_fn(rate_limit_middleware))
-                .layer(axum::extract::Extension(storefront_rate_limiter)),
-        )
+    let csrf_secret = crate::middleware::csrf::CsrfJwtSecret(state.config.jwt_secret.clone());
+    let csrf_db = crate::middleware::csrf::CsrfDbPool(state.db.clone());
+
+    let admin_router = admin::routes()
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             csrf_middleware,
         ))
-        .layer(axum::extract::Extension(
-            crate::middleware::csrf::CsrfJwtSecret(state.config.jwt_secret.clone()),
-        ));
+        .layer(axum::extract::Extension(csrf_secret.clone()))
+        .layer(axum::extract::Extension(csrf_db.clone()))
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(admin_rate_limiter));
+
+    let storefront_router = storefront::routes(&state)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            csrf_middleware,
+        ))
+        .layer(axum::extract::Extension(csrf_secret))
+        .layer(axum::extract::Extension(csrf_db))
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(storefront_rate_limiter));
+
+    let ocd_ingress_router = storefront::ocd::ingress_routes()
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(ingress_rate_limiter));
 
     let (router, api) = OpenApiRouter::with_openapi(crate::openapi::ApiDoc::openapi())
         .routes(routes!(csrf_token))
@@ -182,7 +208,9 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(axum::extract::Extension(auth_rate_limiter)),
         )
         .nest("/api/webhooks", webhooks::routes())
-        .nest("/api", protected)
+        .nest("/api/admin", admin_router)
+        .nest("/api/storefront/ocd", ocd_ingress_router)
+        .nest("/api/storefront", storefront_router)
         .split_for_parts();
 
     let mut router = router;
@@ -200,10 +228,14 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     let uploads_path = crate::media::get_uploads_root();
-    let mut app = router.route(
-        "/api/uploads/tickets/{filename}",
-        axum::routing::get(download_ticket_attachment),
-    );
+    let ticket_download_router = Router::new()
+        .route(
+            "/api/uploads/tickets/{filename}",
+            axum::routing::get(download_ticket_attachment),
+        )
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(ticket_download_limiter));
+    let mut app = router.merge(ticket_download_router);
 
     for public_dir in ["blog", "media", "avatars", "products"] {
         let dir_path = uploads_path.join(public_dir);
@@ -219,4 +251,72 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     app.with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn test_build_router_registers_all_routes_without_panic() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://postgres:postgres@127.0.0.1:5432/vaultscope_test")
+            .expect("lazy pool");
+        let cfg = crate::config::Config {
+            database_url: "postgres://postgres:postgres@127.0.0.1:5432/vaultscope_test".to_string(),
+            db_max_connections: 1,
+            host: "127.0.0.1".to_string(),
+            port: 3000,
+            jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            encryption_key: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            authentik_enabled: false,
+            authentik_issuer: String::new(),
+            authentik_client_id_admin: String::new(),
+            authentik_client_id_storefront: String::new(),
+            authentik_client_secret_admin: String::new(),
+            authentik_client_secret_storefront: String::new(),
+            authentik_api_token: None,
+            stripe_secret_key: None,
+            cors_origins: vec!["https://vaultscope.de".to_string()],
+            job_poll_interval_secs: 5,
+            redis_url: "redis://127.0.0.1:6379".to_string(),
+            hetzner_api_token: None,
+            reliablesite_api_key: None,
+            reliablesite_api_url: None,
+            reliablesite_order_api_url: None,
+            reliablesite_inventory_url: None,
+            reliablesite_payment_method: None,
+            reliablesite_live_fx_enabled: false,
+            reliablesite_usd_to_eur_rate: rust_decimal::Decimal::new(91, 2),
+            reliablesite_markup_percent: rust_decimal::Decimal::new(15, 0),
+            default_tax_rate_percent: rust_decimal::Decimal::ZERO,
+            sftpgo_url: None,
+            sftpgo_user: None,
+            sftpgo_pass: None,
+            pelican_url: "https://panel.vaultscope.de".to_string(),
+            pelican_app_api_key: None,
+            pelican_client_api_key: None,
+            pelican_default_egg_id: 1,
+            pelican_default_node_id: None,
+            stripe_webhook_secret: None,
+            smtp_host: None,
+            smtp_username: None,
+            smtp_password: None,
+            smtp_from: None,
+            dev_mode: false,
+            storefront_url: "https://vaultscope.de".to_string(),
+        };
+        let (ticket_bus, _) = tokio::sync::broadcast::channel(16);
+        let state = AppState {
+            db: pool,
+            config: Arc::new(cfg),
+            csrf_config: axum_csrf::CsrfConfig::default(),
+            redis: None,
+            ticket_bus,
+            sse_tickets: crate::state::new_sse_tickets(),
+            impersonation_codes: crate::state::new_impersonation_codes(),
+        };
+        let _router = build_router(state);
+    }
 }

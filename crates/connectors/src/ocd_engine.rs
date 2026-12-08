@@ -102,8 +102,31 @@ pub fn evaluate_spdx_license_compliance_with_grant(
         });
     }
 
-    // Check OSI Copyleft (AGPL / GPL / MPL)
-    if upper.contains("AGPL") || upper.contains("GPL") || upper.contains("MPL") {
+    // Check OSI Copyleft against an exact OSI-approved SPDX allowlist
+    let is_osi_copyleft = matches!(
+        upper.as_str(),
+        "AGPL-3.0-ONLY"
+            | "AGPL-3.0-OR-LATER"
+            | "AGPL-3.0"
+            | "GPL-2.0-ONLY"
+            | "GPL-2.0-OR-LATER"
+            | "GPL-2.0"
+            | "GPL-2.0-WITH-CLASSPATH-EXCEPTION"
+            | "GPL-3.0-ONLY"
+            | "GPL-3.0-OR-LATER"
+            | "GPL-3.0"
+            | "LGPL-2.1-ONLY"
+            | "LGPL-2.1-OR-LATER"
+            | "LGPL-2.1"
+            | "LGPL-3.0-ONLY"
+            | "LGPL-3.0-OR-LATER"
+            | "LGPL-3.0"
+            | "MPL-2.0"
+            | "EUPL-1.2"
+            | "CDDL-1.0"
+            | "EPL-2.0"
+    );
+    if is_osi_copyleft {
         let src = source_code_url.trim();
         if !src.starts_with("https://") {
             return Err(format!(
@@ -111,7 +134,7 @@ pub fn evaluate_spdx_license_compliance_with_grant(
                 trimmed
             ));
         }
-        let is_agpl = upper.contains("AGPL");
+        let is_agpl = upper.starts_with("AGPL-");
         return Ok(LicenseComplianceVerdict {
             spdx_license: trimmed.to_string(),
             license_tier: "osi_copyleft".to_string(),
@@ -129,7 +152,7 @@ pub fn evaluate_spdx_license_compliance_with_grant(
         });
     }
 
-    // Check OSI Permissive (MIT, Apache-2.0, BSD, ISC, PostgreSQL, Zlib)
+    // Check OSI Permissive (MIT, Apache-2.0, BSD, ISC, PostgreSQL, Zlib, CC0, Artistic, WTFPL, OFL)
     if matches!(
         upper.as_str(),
         "MIT"
@@ -141,6 +164,10 @@ pub fn evaluate_spdx_license_compliance_with_grant(
             | "ZLIB"
             | "0BSD"
             | "UNLICENSE"
+            | "CC0-1.0"
+            | "ARTISTIC-2.0"
+            | "WTFPL"
+            | "OFL-1.1"
             | "PSF-2.0"
     ) {
         return Ok(LicenseComplianceVerdict {
@@ -231,6 +258,74 @@ pub fn escape_dotenv_value(val: &str) -> String {
     format!("\"{}\"", escaped)
 }
 
+fn sanitize_yaml_inline_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn escape_compose_double_quoted_scalar(raw: &str) -> String {
+    let trimmed: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(500)
+        .collect();
+    let mut out = String::with_capacity(trimmed.len());
+    for c in trimmed.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("$$"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn validate_compose_mount_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err("Volume mount path must be between 1 and 255 characters.".into());
+    }
+    if !trimmed.starts_with('/') {
+        return Err("Volume mount path must be an absolute path starting with '/'.".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`' | '$' | ':' | '\\'))
+    {
+        return Err("Volume mount path contains forbidden control or Compose delimiter characters.".into());
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err("Volume mount path must not contain '..' traversal segments.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn sanitize_compose_token(raw: &str, allow_slash_and_colon: bool, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_control()
+                && !matches!(*c, '"' | '\'' | '`' | '$')
+                && (c.is_ascii_alphanumeric()
+                    || matches!(*c, '-' | '_' | '.')
+                    || (allow_slash_and_colon && matches!(*c, '/' | ':' | '@')))
+        })
+        .take(200)
+        .collect();
+    if cleaned.is_empty() || cleaned.contains("..") {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
 /// Generates a portable, zero-lock-in Docker Compose v2 bundle (`docker-compose.yml`, `.env`, `restore.sh`, `README.md`)
 /// for a single OCD app, an OCD Group, or a multi-group Stack so the user can migrate it to any VPS.
 pub fn generate_portable_stack_bundle(
@@ -259,28 +354,40 @@ pub fn generate_portable_stack_bundle(
     for (idx, app) in apps.iter().enumerate() {
         let svc_key = sanitize_compose_identifier(&app.container_name, &format!("ocd-app-{}", idx + 1));
         let net_key = sanitize_compose_identifier(&app.network_name, "vs_ocd_default_net");
-        all_networks.insert(net_key.clone(), app.group_slug.clone());
-        if !group_names.contains(&app.group_slug) {
-            group_names.push(app.group_slug.clone());
+        let safe_group = sanitize_compose_identifier(&app.group_slug, "default");
+        all_networks.insert(net_key.clone(), safe_group.clone());
+        if !group_names.contains(&safe_group) {
+            group_names.push(safe_group.clone());
         }
 
+        let safe_app_name = sanitize_yaml_inline_text(&app.app_name);
+        let safe_spdx = sanitize_yaml_inline_text(&app.spdx_license).replace(['"', '\\'], "");
+        let safe_service_id = sanitize_compose_token(&app.service_id, false, "unknown");
+        let safe_app_slug = sanitize_compose_identifier(&app.app_slug, "app");
+        let safe_image_repo = sanitize_compose_token(&app.image_repo, true, "alpine");
+        let safe_image_tag = sanitize_compose_token(&app.image_tag, false, "latest");
+        let safe_source_url = escape_compose_double_quoted_scalar(&app.source_code_url);
+        let safe_hostname = sanitize_compose_token(&app.public_hostname, false, "");
+        let safe_cpu_limit = sanitize_compose_token(&app.cpu_limit, false, "1.0");
+        let safe_mem_limit = sanitize_compose_token(&app.mem_limit, false, "512M");
+
         let env_prefix = svc_key.to_ascii_uppercase().replace('-', "_");
-        dotenv.push_str(&format!("# --- {} ({} — SPDX: {}) ---\n", app.app_name, svc_key, app.spdx_license));
+        dotenv.push_str(&format!("# --- {} ({} — SPDX: {}) ---\n", safe_app_name, svc_key, safe_spdx));
 
         compose.push_str(&format!("  {}:\n", svc_key));
-        compose.push_str(&format!("    image: {}:{}\n", app.image_repo, app.image_tag));
+        compose.push_str(&format!("    image: {}:{}\n", safe_image_repo, safe_image_tag));
         compose.push_str(&format!("    container_name: {}\n", svc_key));
         compose.push_str("    restart: unless-stopped\n");
         compose.push_str("    labels:\n");
-        compose.push_str(&format!("      - \"vaultscope.ocd.service_id={}\"\n", app.service_id));
-        compose.push_str(&format!("      - \"vaultscope.ocd.app={}\"\n", app.app_slug));
-        compose.push_str(&format!("      - \"vaultscope.ocd.group={}\"\n", app.group_slug));
-        compose.push_str(&format!("      - \"vaultscope.ocd.spdx_license={}\"\n", app.spdx_license));
-        if !app.source_code_url.is_empty() {
-            compose.push_str(&format!("      - \"vaultscope.ocd.source_url={}\"\n", app.source_code_url));
+        compose.push_str(&format!("      - \"vaultscope.ocd.service_id={}\"\n", safe_service_id));
+        compose.push_str(&format!("      - \"vaultscope.ocd.app={}\"\n", safe_app_slug));
+        compose.push_str(&format!("      - \"vaultscope.ocd.group={}\"\n", safe_group));
+        compose.push_str(&format!("      - \"vaultscope.ocd.spdx_license={}\"\n", safe_spdx));
+        if !safe_source_url.is_empty() {
+            compose.push_str(&format!("      - \"vaultscope.ocd.source_url={}\"\n", safe_source_url));
         }
-        if !app.public_hostname.is_empty() {
-            compose.push_str(&format!("      - \"caddy={}\"\n", app.public_hostname));
+        if !safe_hostname.is_empty() {
+            compose.push_str(&format!("      - \"caddy={}\"\n", safe_hostname));
             compose.push_str(&format!("      - \"caddy.reverse_proxy={{{{upstreams {}}}}}\"\n", app.internal_port));
         }
 
@@ -303,10 +410,13 @@ pub fn generate_portable_stack_bundle(
             compose.push_str("    volumes:\n");
             for (vol_name, mount_path) in &app.volumes {
                 let safe_vol = sanitize_compose_identifier(vol_name, &format!("{}_data", svc_key));
+                let safe_mount = validate_compose_mount_target(mount_path)
+                    .unwrap_or_else(|_| "/data".to_string());
+                let quoted_mount = escape_compose_double_quoted_scalar(&safe_mount);
                 if !all_volumes.contains(&safe_vol) {
                     all_volumes.push(safe_vol.clone());
                 }
-                compose.push_str(&format!("      - {}:{}\n", safe_vol, mount_path));
+                compose.push_str(&format!("      - \"{}:{}\"\n", safe_vol, quoted_mount));
             }
         }
 
@@ -315,8 +425,8 @@ pub fn generate_portable_stack_bundle(
         compose.push_str("    deploy:\n");
         compose.push_str("      resources:\n");
         compose.push_str("        limits:\n");
-        compose.push_str(&format!("          cpus: '{}'\n", app.cpu_limit));
-        compose.push_str(&format!("          memory: {}\n\n", app.mem_limit));
+        compose.push_str(&format!("          cpus: '{}'\n", safe_cpu_limit));
+        compose.push_str(&format!("          memory: {}\n\n", safe_mem_limit));
     }
 
     if !all_networks.is_empty() {
@@ -529,21 +639,42 @@ pub fn parse_custom_compose_yaml(raw_yaml: &str) -> ParsedCustomComposeSpec {
             }
         }
 
-        // Security checks
-        if trimmed.starts_with("privileged:") && trimmed.contains("true") {
-            warnings.push(format!(
-                "Service '{}' requests `privileged: true` (allowed only on your own BYO/VaultScope VPS, blocked on shared Managed OCD nodes).",
-                current_service.as_deref().unwrap_or("unknown")
-            ));
+        // Security checks (case-insensitive + unquoted keys/values)
+        if let Some((raw_yaml_k, raw_yaml_v)) = trimmed.split_once(':') {
+            let norm_key = raw_yaml_k
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            let norm_val = raw_yaml_v
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .to_ascii_lowercase();
+            if norm_key == "privileged" && norm_val == "true" {
+                warnings.push(format!(
+                    "Service '{}' requests `privileged: true` (allowed only on your own BYO/VaultScope VPS, blocked on shared Managed OCD nodes).",
+                    current_service.as_deref().unwrap_or("unknown")
+                ));
+            }
+            if matches!(norm_key.as_str(), "network_mode" | "pid" | "ipc") && norm_val == "host" {
+                warnings.push(format!(
+                    "Compose uses `{}: host` (recommended to run on a dedicated VPS target).",
+                    norm_key
+                ));
+            }
+            if matches!(norm_key.as_str(), "cap_add" | "devices") {
+                warnings.push(format!(
+                    "Service '{}' configures `{}` (kernel capabilities / host devices require deploying onto your own VPS target).",
+                    current_service.as_deref().unwrap_or("unknown"),
+                    norm_key
+                ));
+            }
         }
-        if trimmed.contains("/var/run/docker.sock") {
+        let lower_trimmed = trimmed.to_ascii_lowercase();
+        if lower_trimmed.contains("/var/run/docker.sock") || lower_trimmed.contains("/run/docker.sock") {
             warnings.push(
                 "Compose mounts `/var/run/docker.sock` (host Docker socket access requires deploying onto your own VPS target).".to_string()
-            );
-        }
-        if trimmed.starts_with("network_mode:") && trimmed.contains("host") {
-            warnings.push(
-                "Compose uses `network_mode: host` (recommended to run on a dedicated VPS target).".to_string()
             );
         }
 
@@ -645,6 +776,23 @@ pub fn parse_custom_compose_yaml(raw_yaml: &str) -> ParsedCustomComposeSpec {
                 if let Some(v) = trimmed.strip_prefix('-') {
                     let clean_v = v.trim().trim_matches('"').trim_matches('\'').to_string();
                     if !clean_v.is_empty() {
+                        if let Some((host_src, _)) = clean_v.split_once(':') {
+                            let hs = host_src.trim();
+                            if hs == "/"
+                                || matches!(hs, "/etc" | "/proc" | "/sys" | "/root" | "/var/run" | "/run")
+                                || hs.starts_with("/etc/")
+                                || hs.starts_with("/proc/")
+                                || hs.starts_with("/sys/")
+                                || hs.starts_with("/root/")
+                                || hs.starts_with("/var/run/")
+                                || hs.starts_with("/run/")
+                            {
+                                warnings.push(format!(
+                                    "Compose mounts sensitive host path `{}` (blocked on Managed OCD; deploy only onto your own VPS target).",
+                                    hs
+                                ));
+                            }
+                        }
                         volumes.push(clean_v);
                     }
                 }
@@ -2334,16 +2482,20 @@ impl ProvisioningProvider for OcdEngine {
                 .extra
                 .get("app_category")
                 .and_then(|v| v.as_str())
-                .or_else(|| cfg.get("category").and_then(|v| v.as_str()))
                 .unwrap_or("");
             let app_slug = cfg
                 .get("app_slug")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&slug);
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
 
-            let resolved_category_egg_id = if app_slug == "custom-compose"
-                || cfg.get("custom_compose_yaml").is_some()
-            {
+            let has_custom_compose = cfg
+                .get("custom_compose_yaml")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+
+            let resolved_category_egg_id = if app_slug == "custom-compose" || has_custom_compose {
                 8
             } else {
                 match app_slug {
@@ -2623,6 +2775,32 @@ impl ProvisioningProvider for OcdEngine {
                 }
             }
 
+            if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in env_map {
+                    let key_trimmed = k.trim();
+                    let upper = key_trimmed.to_ascii_uppercase();
+                    if key_trimmed.is_empty()
+                        || upper == "APP_IMAGE"
+                        || upper == "OCD_APP_SLUG"
+                        || upper == "STARTUP"
+                        || upper == "STARTUP_COMMAND"
+                        || upper == "LD_PRELOAD"
+                        || upper == "LD_LIBRARY_PATH"
+                        || upper == "DOCKER_HOST"
+                        || upper.starts_with("VAULTSCOPE_")
+                        || upper.starts_with("P_SERVER_")
+                        || upper.starts_with("PELICAN_")
+                    {
+                        continue;
+                    }
+                    if let Some(s) = v.as_str() {
+                        env_obj.insert(key_trimmed.to_string(), serde_json::Value::String(s.to_string()));
+                    } else if v.is_number() || v.is_boolean() {
+                        env_obj.insert(key_trimmed.to_string(), serde_json::Value::String(v.to_string()));
+                    }
+                }
+            }
+
             if let Some(tpl_img) = params.extra.get("docker_image").and_then(|v| v.as_str()) {
                 if env_obj.contains_key("APP_IMAGE") {
                     env_obj.insert(
@@ -2632,18 +2810,11 @@ impl ProvisioningProvider for OcdEngine {
                 }
             }
 
-            env_obj.insert(
-                "OCD_APP_SLUG".to_string(),
-                serde_json::Value::String(app_slug.to_string()),
-            );
-            if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
-                for (k, v) in env_map {
-                    if let Some(s) = v.as_str() {
-                        env_obj.insert(k.clone(), serde_json::Value::String(s.to_string()));
-                    } else {
-                        env_obj.insert(k.clone(), v.clone());
-                    }
-                }
+            if !app_slug.is_empty() {
+                env_obj.insert(
+                    "OCD_APP_SLUG".to_string(),
+                    serde_json::Value::String(app_slug.to_string()),
+                );
             }
             if matches!(app_slug, "postgres" | "postgresql-16" | "postgresql-14") {
                 if let Some(u) = env_obj.get("POSTGRES_USER").cloned() {
@@ -2953,7 +3124,7 @@ impl ProvisioningProvider for OcdEngine {
 /// Encode raw bytes as standard ASCII base64 for embedding SQL scripts in Pelican shell commands.
 fn encode_base64_ascii(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -3192,5 +3363,71 @@ services:
              FLUSH PRIVILEGES;\n";
         let expected_b64 = encode_base64_ascii(expected_sql.as_bytes());
         assert!(cmd.contains(&expected_b64));
+    }
+
+    #[test]
+    fn test_spdx_strict_allowlist_and_compose_security_checks() {
+        assert!(evaluate_spdx_license_compliance("Fair-AGPL-Custom", false, "https://github.com/org/repo").is_err());
+        assert!(evaluate_spdx_license_compliance("GPL-3.0-With-Custom-NonOSI", false, "https://github.com/org/repo").is_err());
+        let proprietary_dual = evaluate_spdx_license_compliance("GPL-3.0-Custom-Proprietary", false, "https://github.com/org/repo").unwrap();
+        assert!(!proprietary_dual.allow_managed_commercial);
+        assert!(evaluate_spdx_license_compliance("GPL-2.0-with-classpath-exception", false, "https://github.com/openjdk/jdk").is_ok());
+
+        let evil_yml = r#"
+services:
+  escape:
+    image: alpine:latest
+    "privileged": "true"
+    pid: host
+    cap_add:
+      - SYS_ADMIN
+    volumes:
+      - /etc:/host_etc:ro
+      - /run/docker.sock:/run/docker.sock
+"#;
+        let parsed = parse_custom_compose_yaml(evil_yml);
+        let joined = parsed.warnings.join("\n");
+        assert!(joined.contains("privileged"), "Expected privileged warning: {joined}");
+        assert!(joined.contains("pid: host"), "Expected pid: host warning: {joined}");
+        assert!(joined.contains("cap_add"), "Expected cap_add warning: {joined}");
+        assert!(joined.contains("/etc"), "Expected /etc bind mount warning: {joined}");
+        assert!(joined.contains("docker.sock"), "Expected docker.sock warning: {joined}");
+
+        let bad_bundle = generate_portable_stack_bundle(
+            "test-stack",
+            &[OcdComposeAppSpec {
+                service_id: "srv-1".to_string(),
+                container_name: "app".to_string(),
+                app_slug: "app".to_string(),
+                app_name: "Evil\nNETWORK: evil".to_string(),
+                image_repo: "alpine\nprivileged: true".to_string(),
+                image_tag: "latest".to_string(),
+                internal_port: 80,
+                host_port: 8080,
+                public_hostname: "evil.vaultscope.dev\n  privileged: true".to_string(),
+                group_slug: "grp".to_string(),
+                network_name: "net".to_string(),
+                spdx_license: "MIT\nFOO=bar".to_string(),
+                source_code_url: "https://example.com/repo?ref=main&tab=readme$1".to_string(),
+                cpu_limit: "1.0".to_string(),
+                mem_limit: "512M".to_string(),
+                env: BTreeMap::new(),
+                volumes: vec![
+                    ("v1".to_string(), "/data\n    privileged: true".to_string()),
+                    ("v2".to_string(), "/mnt/my app data".to_string()),
+                ],
+            }],
+            false,
+        );
+        assert!(!bad_bundle.docker_compose_yml.contains("privileged: true"));
+        assert!(!bad_bundle.dotenv_content.contains("\nFOO=bar"));
+        assert!(bad_bundle.docker_compose_yml.contains(
+            "\"vaultscope.ocd.source_url=https://example.com/repo?ref=main&tab=readme$$1\""
+        ));
+        assert!(bad_bundle.docker_compose_yml.contains("- \"v1:/data\""));
+        assert!(bad_bundle.docker_compose_yml.contains("- \"v2:/mnt/my app data\""));
+        assert!(validate_compose_mount_target("/data/../etc").is_err());
+        assert!(validate_compose_mount_target("relative/path").is_err());
+        assert!(validate_compose_mount_target("/data:ro").is_err());
     }
 }

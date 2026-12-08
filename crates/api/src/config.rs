@@ -184,8 +184,7 @@ impl Config {
                 .unwrap_or_else(|_| "5".to_string())
                 .parse()
                 .expect("JOB_POLL_INTERVAL_SECS must be a number"),
-            redis_url: env::var("REDIS_URL")
-                .unwrap_or_else(|_| "redis://redis:6379".to_string()),
+            redis_url: resolve_redis_url_from_env(),
             hetzner_api_token: env::var("HETZNER_API_TOKEN").ok(),
             reliablesite_api_key: env::var("RELIABLESITE_API_KEY").ok(),
             reliablesite_api_url: env::var("RELIABLESITE_API_URL").ok(),
@@ -334,6 +333,7 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
+        let enc_key = self.encryption_key_bytes();
         if let Some(pool) = db {
             if let Ok(rows) = sqlx::query_as::<_, vaultscope_db::models::Setting>(
                 "SELECT * FROM settings WHERE key IN ('pelican_url', 'pelican_app_api_key', 'pelican_client_api_key', 'pelican_default_egg_id', 'pelican_default_node_id', 'cloudflare_api_token', 'cloudflare_zone_id', 'cloudflare_target_ip', 'ocd_domain_base')",
@@ -350,12 +350,18 @@ impl Config {
                         }
                         "pelican_app_api_key" => {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                app_key = Some(s.to_string());
+                                let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
+                                if !dec.is_empty() {
+                                    app_key = Some(dec);
+                                }
                             }
                         }
                         "pelican_client_api_key" => {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                client_key = Some(s.to_string());
+                                let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
+                                if !dec.is_empty() {
+                                    client_key = Some(dec);
+                                }
                             }
                         }
                         "pelican_default_egg_id" => {
@@ -382,7 +388,10 @@ impl Config {
                         }
                         "cloudflare_api_token" => {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                cf_token = Some(s.to_string());
+                                let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
+                                if !dec.is_empty() {
+                                    cf_token = Some(dec);
+                                }
                             }
                         }
                         "cloudflare_zone_id" => {
@@ -426,6 +435,7 @@ impl Config {
     }
 
     pub async fn ocd_ingress_sync_token(&self, db: Option<&sqlx::PgPool>) -> Option<String> {
+        let enc_key = self.encryption_key_bytes();
         let mut token = env::var("OCD_INGRESS_SYNC_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
@@ -438,7 +448,10 @@ impl Config {
             .await
             {
                 if let Some(s) = row.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    token = Some(s.to_string());
+                    let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
+                    if !dec.is_empty() {
+                        token = Some(dec);
+                    }
                 }
             }
         }
@@ -571,5 +584,52 @@ pub fn validate_jwt_secret_with_mode(secret: &str, release_mode: bool) {
                 );
             }
         }
+    }
+}
+
+fn resolve_redis_url_from_env() -> String {
+    resolve_redis_url_with(
+        env::var("REDIS_URL").ok(),
+        env::var("REDIS_PASSWORD").ok(),
+    )
+}
+
+fn resolve_redis_url_with(redis_url: Option<String>, redis_password: Option<String>) -> String {
+    let base = redis_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "redis://redis:6379".to_string());
+    let Some(pw) = redis_password.filter(|p| !p.is_empty()) else {
+        return base;
+    };
+    if let Ok(mut parsed) = reqwest::Url::parse(&base) {
+        if parsed.password().is_none() {
+            let _ = parsed.set_password(Some(&pw));
+            return parsed.to_string();
+        }
+    }
+    base
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_redis_url_with;
+
+    #[test]
+    fn resolve_redis_url_percent_encodes_redis_password() {
+        let resolved = resolve_redis_url_with(
+            Some("redis://redis:6379".to_string()),
+            Some("p@ss:w/rd#1".to_string()),
+        );
+        assert_eq!(resolved, "redis://:p%40ss%3Aw%2Frd%231@redis:6379");
+
+        let preserved = resolve_redis_url_with(
+            Some("redis://:explicit@redis:6379/0".to_string()),
+            Some("ignored".to_string()),
+        );
+        assert_eq!(preserved, "redis://:explicit@redis:6379/0");
+
+        let empty_pw = resolve_redis_url_with(None, Some("".to_string()));
+        assert_eq!(empty_pw, "redis://redis:6379");
     }
 }

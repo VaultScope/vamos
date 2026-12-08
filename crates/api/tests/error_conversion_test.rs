@@ -50,29 +50,39 @@ fn test_connector_bad_config_converts() {
 #[tokio::test]
 async fn test_connector_api_body_message() {
     let body = body_string(ApiError::Connector(ConnectorError::Api("provider timeout".into()))).await;
-    assert!(body.contains("provider API error: provider timeout"), "body was: {}", body);
+    // Provider details stay in the logs; clients get a generic message.
+    assert!(body.contains("upstream provider error"), "body was: {}", body);
+    assert!(!body.contains("provider timeout"), "leaked provider detail: {}", body);
 }
 
 #[tokio::test]
 async fn test_connector_auth_failed_body_message() {
     let body = body_string(ApiError::Connector(ConnectorError::AuthFailed)).await;
-    assert!(body.contains("authentication failed"), "body was: {}", body);
+    // Provider details stay in the logs; clients get a generic message.
+    assert!(body.contains("upstream provider error"), "body was: {}", body);
+    assert!(!body.contains("authentication failed"), "leaked provider detail: {}", body);
 }
 
 #[tokio::test]
 async fn test_connector_rate_limited_body_message() {
     let body = body_string(ApiError::Connector(ConnectorError::RateLimited)).await;
-    assert!(body.contains("rate limited"), "body was: {}", body);
+    // Provider details stay in the logs; clients get a generic message.
+    assert!(body.contains("upstream provider error"), "body was: {}", body);
+    assert!(!body.contains("rate limited"), "leaked provider detail: {}", body);
 }
 
 #[tokio::test]
 async fn test_connector_not_found_body_message() {
     let body = body_string(ApiError::Connector(ConnectorError::NotFound("x".into()))).await;
-    assert!(body.contains("resource not found: x"), "body was: {}", body);
+    // Provider details stay in the logs; clients get a generic message.
+    assert!(body.contains("upstream provider error"), "body was: {}", body);
+    assert!(!body.contains("resource not found"), "leaked provider detail: {}", body);
 }
 
 #[tokio::test]
 async fn test_connector_bad_config_body_message() {
     let body = body_string(ApiError::Connector(ConnectorError::BadConfig)).await;
-    assert!(body.contains("configuration missing or invalid"), "body was: {}", body);
+    // Provider details stay in the logs; clients get a generic message.
+    assert!(body.contains("upstream provider error"), "body was: {}", body);
+    assert!(!body.contains("configuration missing"), "leaked provider detail: {}", body);
 }

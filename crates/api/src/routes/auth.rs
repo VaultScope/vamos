@@ -16,7 +16,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use crate::auth::{authenticate_any_bearer, jwt, Audience, AuthAdmin, Claims};
+use crate::auth::{authenticate_any_bearer, is_api_key_session, jwt, Audience, AuthAdmin, Claims};
 use crate::error::ApiError;
 use crate::middleware::rate_limit::{extract_trusted_client_ip, rate_limit_middleware, RateLimiter};
 use crate::openapi::{ErrorResponse, OkMessageResponse, OkResponse};
@@ -734,6 +734,9 @@ pub(crate) async fn logout(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let claims = authenticate_any_bearer(&headers, &state).await?;
+    if is_api_key_session(&claims) {
+        return Err(ApiError::Forbidden);
+    }
 
     let rows_affected = match claims.audience {
         Audience::Admin => {
@@ -779,6 +782,9 @@ pub(crate) async fn create_sse_ticket(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let claims = authenticate_any_bearer(&headers, &state).await?;
+    if is_api_key_session(&claims) {
+        return Err(ApiError::Forbidden);
+    }
 
     let mut ticket_bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut ticket_bytes);
@@ -865,7 +871,7 @@ pub(crate) async fn admin_mfa_setup(
     let (email, mfa_enabled, external_id) =
         row.ok_or_else(|| ApiError::NotFound("Staff account not found".into()))?;
     let linked_cust_2fa: Option<bool> = sqlx::query_scalar(
-        "SELECT two_factor_enabled FROM customers WHERE LOWER(email) = LOWER($1) OR ('customer_' || id::text) = $2 LIMIT 1",
+        "SELECT two_factor_enabled FROM customers WHERE ('customer_' || id::text) = $2 OR (LOWER(email) = LOWER($1) AND email_verified = true) LIMIT 1",
     )
     .bind(&email)
     .bind(&external_id)
@@ -909,7 +915,7 @@ pub(crate) async fn admin_mfa_setup(
         .await?;
 
     let _ = sqlx::query(
-        "UPDATE customers SET totp_secret = $1, updated_at = now() WHERE (LOWER(email) = LOWER($2) OR ('customer_' || id::text) = $3) AND two_factor_enabled = false",
+        "UPDATE customers SET totp_secret = $1, updated_at = now() WHERE (('customer_' || id::text) = $3 OR (LOWER(email) = LOWER($2) AND email_verified = true)) AND two_factor_enabled = false",
     )
     .bind(&encrypted_secret)
     .bind(&email)
@@ -981,9 +987,9 @@ pub(crate) async fn admin_mfa_enable(
     .execute(&state.db)
     .await?;
 
-    // Synchronize 2FA activation to linked VaultScope customer account if present
+    // Synchronize 2FA activation to linked VaultScope customer account if verified
     let _ = sqlx::query(
-        "UPDATE customers SET two_factor_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE LOWER(email) = LOWER($2) OR ('customer_' || id::text) = $3",
+        "UPDATE customers SET two_factor_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $3 OR (LOWER(email) = LOWER($2) AND email_verified = true)",
     )
     .bind(&encrypted_secret)
     .bind(&email)
@@ -1025,7 +1031,7 @@ pub(crate) async fn admin_mfa_disable(
         row.ok_or_else(|| ApiError::NotFound("Staff account not found".into()))?;
 
     let linked_cust: Option<(Uuid, Option<String>, bool, Option<String>)> = sqlx::query_as(
-        "SELECT id, password_hash, two_factor_enabled, totp_secret FROM customers WHERE LOWER(email) = LOWER($1) OR ('customer_' || id::text) = $2 LIMIT 1",
+        "SELECT id, password_hash, two_factor_enabled, totp_secret FROM customers WHERE ('customer_' || id::text) = $2 OR (LOWER(email) = LOWER($1) AND email_verified = true) LIMIT 1",
     )
     .bind(&email)
     .bind(&external_id)
@@ -1105,7 +1111,7 @@ pub(crate) async fn admin_mfa_disable(
     })))
 }
 
-const EU_MEMBER_STATE_CODES: &[&str] = &[
+pub(crate) const EU_MEMBER_STATE_CODES: &[&str] = &[
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT",
     "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE",
 ];
@@ -1195,7 +1201,10 @@ pub(crate) async fn register(
     }
 
     let existing: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM customers WHERE LOWER(email) = LOWER($1) OR (username <> '' AND LOWER(username) = LOWER($2))"
+        r#"SELECT id FROM customers WHERE LOWER(email) = LOWER($1) OR (username <> '' AND LOWER(username) = LOWER($2))
+           UNION ALL
+           SELECT id FROM staff WHERE LOWER(email) = LOWER($1)
+           LIMIT 1"#,
     )
     .bind(payload.email.trim())
     .bind(payload.username.trim())
@@ -1260,23 +1269,6 @@ pub(crate) async fn register(
         payload.name.trim(),
         &verification_token,
     );
-
-    // Provision externally-managed Pelican OCD account with the same username, email, and password
-    {
-        let state_bg = state.clone();
-        let cid_str = customer_id.to_string();
-        let email_bg = payload.email.trim().to_string();
-        let user_bg = payload.username.trim().to_string();
-        let pw_bg = payload.password.clone();
-        tokio::spawn(async move {
-            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
-            if engine.is_live_pelican() {
-                let _ = engine
-                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
-                    .await;
-            }
-        });
-    }
 
     Ok(Json(json!({
         "ok": true,
@@ -1346,6 +1338,7 @@ fn dispatch_plain_email(
             let mailer = lettre::SmtpTransport::relay(&smtp_host)
                 .map_err(|e| format!("Failed to create SMTP relay transport: {e:?}"))?
                 .credentials(creds)
+                .timeout(Some(std::time::Duration::from_secs(15)))
                 .build();
             lettre::Transport::send(&mailer, &email).map_err(|e| e.to_string())?;
             Ok(())

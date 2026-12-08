@@ -19,7 +19,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(suspend))
         .routes(routes!(reactivate))
         .routes(routes!(terminate))
-        .routes(routes!(admin_ipmi, admin_ipmi_get))
+        .routes(routes!(admin_ipmi))
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -191,7 +191,7 @@ pub async fn suspend(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
 ) -> Result<axum::Json<Service>, ApiError> {
-    crate::require_permission!(auth, state, "services.power");
+    crate::require_permission!(auth, state, "services.suspend");
     let service: Service = sqlx::query_as(
         r#"UPDATE services
            SET status = 'suspended', updated_at = now()
@@ -258,7 +258,7 @@ pub async fn reactivate(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
 ) -> Result<axum::Json<Service>, ApiError> {
-    crate::require_permission!(auth, state, "services.power");
+    crate::require_permission!(auth, state, "services.suspend");
     let service: Service = sqlx::query_as(
         r#"UPDATE services
            SET status = 'running', updated_at = now()
@@ -484,26 +484,6 @@ pub async fn admin_ipmi(
     Ok(axum::Json(session))
 }
 
-#[utoipa::path(
-    get,
-    path = "/{id}/ipmi",
-    tag = "Admin Services",
-    security(("bearer_auth" = [])),
-    params(("id" = Uuid, Path, description = "Service ID")),
-    responses(
-        (status = 200, description = "IPMI KVM session details", body = serde_json::Value),
-        (status = 403, description = "Insufficient permissions", body = ErrorResponse),
-        (status = 404, description = "Service not found", body = ErrorResponse)
-    )
-)]
-pub(crate) async fn admin_ipmi_get(
-    auth: AuthAdmin,
-    state: State<AppState>,
-    path: axum::extract::Path<uuid::Uuid>,
-) -> Result<axum::Json<serde_json::Value>, ApiError> {
-    admin_ipmi(auth, state, path, None).await
-}
-
 #[derive(Deserialize, ToSchema)]
 pub struct UpdateOrderStatePayload {
     pub order_state: String,
@@ -554,6 +534,9 @@ pub async fn update_order_state(
             VALID_ORDER_STATES.join(", ")
         )));
     }
+    if order_state == "cancelled" {
+        crate::require_permission!(auth, state, "services.terminate");
+    }
 
     let cleaned_note: Option<String> = payload
         .order_state_note
@@ -570,6 +553,12 @@ pub async fn update_order_state(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::NotFound("Service not found".into()))?;
+
+    if order_state == "cancelled" && !current.provider_resource_id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "Provisioned services must be terminated via /terminate to release infrastructure and DNS resources.".into(),
+        ));
+    }
 
     let next_status = match order_state.as_str() {
         "cancelled" => "terminated",

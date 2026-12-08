@@ -72,6 +72,33 @@ pub fn strip_provision_passwords(response: &serde_json::Value) -> serde_json::Va
     sanitized
 }
 
+/// Returns a copy of a job `request_payload` with plaintext environment secrets and credentials
+/// (`extra.config.env`, `password`, `root_password`, `secret`, `token`, etc.) scrubbed so secrets
+/// are never left in `jobs.request_payload` after provisioning finishes.
+pub fn scrub_request_payload_secrets(payload: &serde_json::Value) -> serde_json::Value {
+    let mut sanitized = payload.clone();
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.remove("password");
+        obj.remove("root_password");
+        if let Some(extra) = obj.get_mut("extra").and_then(|v| v.as_object_mut()) {
+            if let Some(cfg) = extra.get_mut("config").and_then(|v| v.as_object_mut()) {
+                if let Some(env_obj) = cfg.get_mut("env").and_then(|v| v.as_object_mut()) {
+                    for val in env_obj.values_mut() {
+                        *val = serde_json::Value::String("[REDACTED]".to_string());
+                    }
+                }
+                for (k, v) in cfg.iter_mut() {
+                    let kl = k.to_ascii_lowercase();
+                    if kl.contains("password") || kl.contains("secret") || kl.contains("token") {
+                        *v = serde_json::Value::String("[REDACTED]".to_string());
+                    }
+                }
+            }
+        }
+    }
+    sanitized
+}
+
 impl JobRunner {
     pub fn new(
         pool: PgPool,
@@ -234,10 +261,13 @@ async fn execute_and_persist_job(
                 }
             };
 
+            let scrubbed_request = job.request_payload.as_ref().map(scrub_request_payload_secrets);
+
             if let Err(e) = sqlx::query(
-                "UPDATE jobs SET status = 'completed', completed_at = now(), response_payload = $1 WHERE id = $2",
+                "UPDATE jobs SET status = 'completed', completed_at = now(), response_payload = $1, request_payload = $2 WHERE id = $3",
             )
             .bind(&sanitized_response)
+            .bind(&scrubbed_request)
             .bind(job.id)
             .execute(&mut *tx)
             .await
@@ -355,10 +385,12 @@ async fn execute_and_persist_job(
             warn!(job_id = %job.id, error = %error_msg, "job failed");
 
             if job.attempts >= job.max_attempts {
+                let scrubbed_request = job.request_payload.as_ref().map(scrub_request_payload_secrets);
                 if let Err(db_err) = sqlx::query(
-                    "UPDATE jobs SET status = 'failed', completed_at = now(), error = $1 WHERE id = $2",
+                    "UPDATE jobs SET status = 'failed', completed_at = now(), error = $1, request_payload = $2 WHERE id = $3",
                 )
                 .bind(&error_msg)
+                .bind(&scrubbed_request)
                 .bind(job.id)
                 .execute(&pool)
                 .await
@@ -382,5 +414,33 @@ async fn execute_and_persist_job(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_scrub_request_payload_secrets_redacts_env_and_passwords() {
+        let payload = serde_json::json!({
+            "hostname": "app-1",
+            "password": "top-secret-password",
+            "extra": {
+                "config": {
+                    "api_token": "tok_123",
+                    "env": {
+                        "DB_PASSWORD": "db_secret_value",
+                        "PUBLIC_MODE": "production"
+                    }
+                }
+            }
+        });
+        let scrubbed = scrub_request_payload_secrets(&payload);
+        assert!(scrubbed.get("password").is_none());
+        assert_eq!(scrubbed["extra"]["config"]["api_token"], "[REDACTED]");
+        assert_eq!(scrubbed["extra"]["config"]["env"]["DB_PASSWORD"], "[REDACTED]");
+        assert_eq!(scrubbed["extra"]["config"]["env"]["PUBLIC_MODE"], "[REDACTED]");
+        assert_eq!(scrubbed["hostname"], "app-1");
     }
 }

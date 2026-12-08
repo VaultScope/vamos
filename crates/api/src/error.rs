@@ -10,6 +10,10 @@ pub enum ApiError {
     BadRequest(String),
     Unauthorized,
     Forbidden,
+    /// 403 with a client-facing explanation (no secrets).
+    ForbiddenMsg(String),
+    /// 402: the request is valid but needs payment; body carries a checkout link.
+    PaymentRequired(serde_json::Value),
     Internal(String),
     Database(sqlx::Error),
     Connector(vaultscope_connectors::ConnectorError),
@@ -17,7 +21,12 @@ pub enum ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let ApiError::PaymentRequired(body) = self {
+            return (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response();
+        }
         let (status, message) = match &self {
+            ApiError::PaymentRequired(_) => unreachable!(),
+            ApiError::ForbiddenMsg(msg) => (StatusCode::FORBIDDEN, msg.clone()),
             ApiError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             ApiError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             ApiError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".to_string()),

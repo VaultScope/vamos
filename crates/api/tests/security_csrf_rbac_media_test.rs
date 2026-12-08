@@ -406,7 +406,10 @@ fn test_attachment_url_and_array_sanitizer_rejects_xss_schemes() {
         "/uploads/../../etc/passwd",
         "/uploads/tickets\\evil.png",
         "/uploads/",
+        "/uploads/media/pic.webp",
         "https://user:pass@evil.com/a.png",
+        "https://cdn.vaultscope.de/img/a.png",
+        "http://localhost:5173/img.png",
         "ftp://example.com/a.png",
         "",
     ] {
@@ -421,12 +424,8 @@ fn test_attachment_url_and_array_sanitizer_rejects_xss_schemes() {
         "/uploads/tickets/abc.webp"
     );
     assert_eq!(
-        validate_attachment_url("https://cdn.vaultscope.de/img/a.png").unwrap(),
-        "https://cdn.vaultscope.de/img/a.png"
-    );
-    assert_eq!(
-        validate_attachment_url("http://localhost:5173/img.png").unwrap(),
-        "http://localhost:5173/img.png"
+        validate_attachment_url(" /api/uploads/tickets/abc.webp ").unwrap(),
+        "/api/uploads/tickets/abc.webp"
     );
 
     // Reject javascript: inside ticket attachment JSON array

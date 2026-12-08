@@ -11,7 +11,8 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
-use crate::auth::AuthCustomer;
+use crate::auth::permissions::may_order_category;
+use crate::auth::{AuthCustomer, AuthenticatedApiKey};
 use crate::error::ApiError;
 use crate::openapi::ErrorResponse;
 use crate::reliablesite_catalog;
@@ -21,11 +22,15 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(place_order))
         .routes(routes!(create_payment_intent))
+        .routes(routes!(get_checkout))
 }
 
 /// Validates a Stripe PaymentIntent ID strictly against `^pi_[A-Za-z0-9]+$`.
 /// Rejects path traversal (`/`), query/fragment delimiters (`?`, `#`), whitespace,
 /// underscores, and empty values before issuing any Stripe API request.
+/// Pending checkout links one account may hold at a time.
+const MAX_OPEN_CHECKOUTS: i64 = 20;
+
 pub fn validate_stripe_payment_intent_id(raw: &str) -> Result<&str, ApiError> {
     let Some(suffix) = raw.strip_prefix("pi_") else {
         return Err(ApiError::BadRequest(
@@ -268,6 +273,7 @@ pub struct OrderPaymentIntentResponse {
 pub(crate) async fn create_payment_intent(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<AuthenticatedApiKey>>,
     Json(payload): Json<CreatePaymentIntentPayload>,
 ) -> Result<Json<Value>, ApiError> {
     let product = sqlx::query_as::<_, vaultscope_db::models::Product>(
@@ -277,6 +283,14 @@ pub(crate) async fn create_payment_intent(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("product not found".into()))?;
+
+    if let Some(axum::Extension(ref key)) = api_key {
+        if !may_order_category(&key.scopes, &product.category, &product.provider) {
+            return Err(ApiError::ForbiddenMsg(
+                "This API key may only order OCD products.".into(),
+            ));
+        }
+    }
 
     if product.stock == 0 {
         return Err(ApiError::BadRequest(
@@ -375,12 +389,16 @@ pub(crate) async fn create_payment_intent(
     })))
 }
 
-#[derive(Deserialize, ToSchema)]
+#[derive(Deserialize, Serialize, ToSchema)]
 #[schema(as = StorefrontPlaceOrder)]
 pub(crate) struct PlaceOrder {
     product_id: Uuid,
     hostname: Option<String>,
+    #[serde(skip_serializing)]
     payment_intent_id: Option<String>,
+    /// Completes a checkout link created when an API key placed a paid order.
+    #[serde(default, skip_serializing)]
+    checkout_id: Option<Uuid>,
     partner_slug: Option<String>,
     config: Option<Value>,
     #[serde(default)]
@@ -417,6 +435,7 @@ pub struct PlaceOrderResponse {
 pub(crate) async fn place_order(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<AuthenticatedApiKey>>,
     Json(payload): Json<PlaceOrder>,
 ) -> Result<Json<Value>, ApiError> {
     let product = sqlx::query_as::<_, vaultscope_db::models::Product>(
@@ -426,6 +445,50 @@ pub(crate) async fn place_order(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("product not found".into()))?;
+
+    if let Some(axum::Extension(ref key)) = api_key {
+        if !may_order_category(&key.scopes, &product.category, &product.provider) {
+            return Err(ApiError::ForbiddenMsg(
+                "This API key may only order OCD products. Grant `orders:create` to order other products.".into(),
+            ));
+        }
+        if payload.checkout_id.is_some() {
+            return Err(ApiError::ForbiddenMsg(
+                "Checkout links are completed in the browser, not with an API key.".into(),
+            ));
+        }
+        // Keys never pay: a paid order always becomes a checkout link a person reviews.
+        if payload.payment_intent_id.is_some() {
+            return Err(ApiError::ForbiddenMsg(
+                "API keys cannot attach payments. Omit payment_intent_id; paid orders return a checkout link.".into(),
+            ));
+        }
+    }
+
+    // A checkout link (created for an API-key order) must belong to this customer,
+    // be pending and unexpired, and refer to the same product.
+    if let Some(checkout_id) = payload.checkout_id {
+        let row: Option<(Uuid, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT product_id, status, expires_at FROM order_checkouts WHERE id = $1 AND customer_id = $2",
+        )
+        .bind(checkout_id)
+        .bind(auth.0.sub)
+        .fetch_optional(&state.db)
+        .await?;
+        match row {
+            None => return Err(ApiError::NotFound("checkout not found".into())),
+            Some((pid, status, expires_at)) => {
+                if pid != product.id {
+                    return Err(ApiError::BadRequest("Checkout does not match this product".into()));
+                }
+                if status != "pending" || expires_at <= chrono::Utc::now() {
+                    return Err(ApiError::BadRequest(
+                        "This checkout link has already been used or has expired".into(),
+                    ));
+                }
+            }
+        }
+    }
 
     if product.stock == 0 {
         return Err(ApiError::BadRequest(
@@ -596,6 +659,65 @@ pub(crate) async fn place_order(
         }
     }
 
+    // API keys cannot confirm a card payment. For paid orders they get a checkout
+    // link the customer opens in the browser; provisioning starts after payment.
+    if !is_free && payload.payment_intent_id.is_none() {
+        if let Some(axum::Extension(ref key)) = api_key {
+            // Housekeeping and abuse limit: drop stale checkouts, cap open ones per account.
+            sqlx::query(
+                r#"DELETE FROM order_checkouts
+                   WHERE customer_id = $1
+                     AND status <> 'completed'
+                     AND expires_at < now() - interval '7 days'"#,
+            )
+            .bind(auth.0.sub)
+            .execute(&state.db)
+            .await?;
+            let open: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM order_checkouts WHERE customer_id = $1 AND status = 'pending' AND expires_at > now()",
+            )
+            .bind(auth.0.sub)
+            .fetch_one(&state.db)
+            .await?;
+            if open >= MAX_OPEN_CHECKOUTS {
+                return Err(ApiError::BadRequest(format!(
+                    "Too many open checkout links ({MAX_OPEN_CHECKOUTS}). Pay or let some expire before ordering again."
+                )));
+            }
+            let checkout_id = Uuid::now_v7();
+            let expires_at = chrono::Utc::now() + chrono::Duration::hours(24);
+            let stored = serde_json::to_value(&payload)
+                .map_err(|e| ApiError::Internal(format!("serialize checkout payload: {e}")))?;
+            sqlx::query(
+                r#"INSERT INTO order_checkouts
+                     (id, customer_id, api_key_id, product_id, payload, total_net, total_gross, expires_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"#,
+            )
+            .bind(checkout_id)
+            .bind(auth.0.sub)
+            .bind(key.key_id)
+            .bind(product.id)
+            .bind(&stored)
+            .bind(invoice_subtotal)
+            .bind(invoice_total)
+            .bind(expires_at)
+            .execute(&state.db)
+            .await?;
+            let base = state.config.storefront_url.trim_end_matches('/');
+            return Err(ApiError::PaymentRequired(json!({
+                "status": "payment_required",
+                "error": "Payment required. Open checkout_url in a browser to pay; provisioning starts after payment.",
+                "checkout_id": checkout_id,
+                "checkout_url": format!("{base}/dashboard/checkout/{checkout_id}"),
+                "product": { "id": product.id, "name": product.name },
+                "amount_net": invoice_subtotal,
+                "amount_gross": invoice_total,
+                "currency": "EUR",
+                "expires_at": expires_at,
+            })));
+        }
+    }
+
     let verified_payment_intent_id: Option<String> = if is_free {
         None
     } else {
@@ -754,7 +876,13 @@ pub(crate) async fn place_order(
 
     let sanitized_rs_config = sanitize_reliablesite_config(payload.config.as_ref());
 
-    let initial_service_config = if let Some(ref q) = rs_quote {
+    let mut sanitized_config_value = payload.config.clone().unwrap_or_else(|| json!({}));
+    if let Some(obj) = sanitized_config_value.as_object_mut() {
+        obj.remove("provider");
+        obj.remove("raw_response");
+    }
+
+    let mut initial_service_config = if let Some(ref q) = rs_quote {
         json!({
             "billing_cycle": q.billing_cycle,
             "config_options": q.validated_config_options,
@@ -764,7 +892,7 @@ pub(crate) async fn place_order(
             "order_notes": order_notes,
         })
     } else {
-        payload.config.clone().unwrap_or_else(|| json!({}))
+        sanitized_config_value.clone()
     };
 
     let job_id = Uuid::now_v7();
@@ -798,7 +926,7 @@ pub(crate) async fn place_order(
         .or_else(|| product.specs.get("image").and_then(|v| v.as_str()))
         .unwrap_or("ubuntu-22.04");
 
-    let provision_payload = if is_storage {
+    let mut provision_payload = if is_storage {
         serde_json::json!({
             "name": hostname,
             "quota_size": quota_size,
@@ -807,7 +935,7 @@ pub(crate) async fn place_order(
                 "is_trial": is_trial,
                 "quota_size": quota_size,
                 "specs": product.specs,
-                "config": payload.config
+                "config": sanitized_config_value
             }
         })
     } else if let Some(ref q) = rs_quote {
@@ -842,7 +970,7 @@ pub(crate) async fn place_order(
             "extra": {
                 "customer_id": auth.0.sub.to_string(),
                 "specs": product.specs,
-                "config": payload.config
+                "config": sanitized_config_value
             }
         })
     };
@@ -1049,57 +1177,132 @@ pub(crate) async fn place_order(
             // Managed Pelican Cloud containers always run on VaultScope's managed cluster
             ocd_target_node_id = None;
         }
-        let has_custom_compose = ocd_template_slug.as_deref() == Some("custom-compose")
-            || payload
-                .config
-                .as_ref()
-                .and_then(|c| c.get("custom_compose_yaml"))
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.trim().is_empty());
-        if has_custom_compose && (ocd_target_node_id.is_none() || product.provider == "ocd_engine") {
+        let is_managed_cloud = ocd_target_node_id.is_none() || product.provider == "ocd_engine";
+        let has_non_null_compose = payload
+            .config
+            .as_ref()
+            .and_then(|c| c.get("custom_compose_yaml"))
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()));
+        let has_custom_compose =
+            ocd_template_slug.as_deref() == Some("custom-compose") || has_non_null_compose;
+        if has_custom_compose && is_managed_cloud {
             return Err(ApiError::BadRequest(
                 "Custom multi-container docker-compose.yml requires your own BYO VPS execution target. Managed VaultScope OCD Cloud supports single-container Pelican Eggs only."
                     .into(),
             ));
         }
-        if let Some(ref slug) = ocd_template_slug {
-            if slug == "custom-compose" {
-                // Already validated above for BYO VPS nodes
-            } else {
-                let tpl: Option<vaultscope_db::models::OcdAppTemplate> =
-                    sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
-                        .bind(slug)
+
+        let mut active_template: Option<vaultscope_db::models::OcdAppTemplate> = None;
+        let fetched_template: Option<vaultscope_db::models::OcdAppTemplate> =
+            match ocd_template_slug.as_deref() {
+                None => {
+                    if let Some(ref egg_uuid) = partner_ocd_egg_uuid {
+                        let tpl: Option<vaultscope_db::models::OcdAppTemplate> = sqlx::query_as(
+                            "SELECT * FROM ocd_app_templates
+                             WHERE LOWER(COALESCE(compose_template->>'pelican_egg_uuid', '')) = LOWER($1)
+                             ORDER BY created_at ASC
+                             LIMIT 1",
+                        )
+                        .bind(egg_uuid)
                         .fetch_optional(&state.db)
                         .await?;
-                let Some(t) = tpl else {
-                    return Err(ApiError::BadRequest(
-                        "Selected OCD application template was not found.".into(),
-                    ));
-                };
-                if (ocd_target_node_id.is_none() || product.provider == "ocd_engine")
-                    && !t.allow_managed_commercial
-                {
-                    return Err(ApiError::BadRequest(format!(
-                        "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
-                        t.name, t.spdx_license, t.license_tier
-                    )));
+                        if tpl.is_none() && is_managed_cloud {
+                            return Err(ApiError::BadRequest(
+                                "This partner campaign's OCD egg has no compliant catalog template for Managed OCD Cloud.".into(),
+                            ));
+                        }
+                        if let Some(ref t) = tpl {
+                            ocd_template_slug = Some(t.slug.clone());
+                        }
+                        tpl
+                    } else {
+                        if is_managed_cloud {
+                            return Err(ApiError::BadRequest(
+                                "Managed OCD Cloud orders require a valid ocd_template_slug."
+                                    .into(),
+                            ));
+                        }
+                        None
+                    }
                 }
-                crate::routes::storefront::ocd::check_product_specs_meet_ocd_template(
-                    &product,
-                    &t,
-                )?;
-                resolved_ocd_docker_image = Some(format!("{}:{}", t.image_repo, t.default_tag));
-                resolved_ocd_app_category = Some(t.category);
-                resolved_ocd_pelican_egg_uuid = t
-                    .compose_template
-                    .get("pelican_egg_uuid")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                resolved_ocd_pelican_egg_id = t
-                    .compose_template
-                    .get("pelican_egg_id")
-                    .and_then(|v| v.as_i64());
+                Some("custom-compose") => {
+                    // Already validated above for BYO VPS nodes
+                    None
+                }
+                Some(slug) => {
+                    let tpl: Option<vaultscope_db::models::OcdAppTemplate> =
+                        sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+                            .bind(slug)
+                            .fetch_optional(&state.db)
+                            .await?;
+                    let Some(t) = tpl else {
+                        return Err(ApiError::BadRequest(
+                            "Selected OCD application template was not found.".into(),
+                        ));
+                    };
+                    if let Some(ref partner_egg) = partner_ocd_egg_uuid {
+                        let tpl_egg = t
+                            .compose_template
+                            .get("pelican_egg_uuid")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if !tpl_egg.eq_ignore_ascii_case(partner_egg.trim()) {
+                            return Err(ApiError::BadRequest(
+                                "Selected OCD template does not match the partner campaign egg."
+                                    .into(),
+                            ));
+                        }
+                    }
+                    Some(t)
+                }
+            };
+
+        if let Some(t) = fetched_template {
+            if is_managed_cloud && !t.allow_managed_commercial {
+                return Err(ApiError::BadRequest(format!(
+                    "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
+                    t.name, t.spdx_license, t.license_tier
+                )));
             }
+            crate::routes::storefront::ocd::check_product_specs_meet_ocd_template(
+                &product,
+                &t,
+            )?;
+            resolved_ocd_docker_image = Some(format!("{}:{}", t.image_repo, t.default_tag));
+            resolved_ocd_app_category = Some(t.category.clone());
+            resolved_ocd_pelican_egg_uuid = t
+                .compose_template
+                .get("pelican_egg_uuid")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            resolved_ocd_pelican_egg_id = t
+                .compose_template
+                .get("pelican_egg_id")
+                .and_then(|v| v.as_i64());
+            active_template = Some(t);
+        }
+
+        let sanitized_env = crate::routes::storefront::ocd::sanitize_ocd_order_env(
+            payload.config.as_ref().and_then(|c| c.get("env")),
+            active_template.as_ref(),
+            ocd_template_slug.as_deref() == Some("custom-compose"),
+        )?;
+        if let Some(obj) = sanitized_config_value.as_object_mut() {
+            obj.insert("env".to_string(), Value::Object(sanitized_env));
+            if let Some(ref slug) = ocd_template_slug {
+                obj.insert("app_slug".to_string(), Value::String(slug.clone()));
+            }
+            obj.remove("category");
+        }
+        if let Some(extra_obj) = provision_payload
+            .get_mut("extra")
+            .and_then(|v| v.as_object_mut())
+        {
+            extra_obj.insert("config".to_string(), sanitized_config_value.clone());
+        }
+        if rs_quote.is_none() {
+            initial_service_config = sanitized_config_value.clone();
         }
     }
 
@@ -1110,7 +1313,6 @@ pub(crate) async fn place_order(
             .await?
             .flatten();
 
-    let mut provision_payload = provision_payload;
     if is_ocd {
         if let Some(extra_obj) = provision_payload
             .get_mut("extra")
@@ -1334,6 +1536,24 @@ pub(crate) async fn place_order(
         .await?;
     }
 
+    if let Some(checkout_id) = payload.checkout_id {
+        let done = sqlx::query(
+            r#"UPDATE order_checkouts
+               SET status = 'completed', completed_at = now(), service_id = $1
+               WHERE id = $2 AND customer_id = $3 AND status = 'pending' AND expires_at > now()"#,
+        )
+        .bind(service_id)
+        .bind(checkout_id)
+        .bind(auth.0.sub)
+        .execute(&mut *tx)
+        .await?;
+        if done.rows_affected() == 0 {
+            return Err(ApiError::BadRequest(
+                "This checkout link has already been used".into(),
+            ));
+        }
+    }
+
     tx.commit().await?;
 
     crate::mailer::spawn_order_confirmation_notification(
@@ -1351,4 +1571,96 @@ pub(crate) async fn place_order(
     Ok(Json(
         json!({ "service_id": service_id, "job_id": job_id, "status": "pending" }),
     ))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct CheckoutResponse {
+    id: Uuid,
+    status: String,
+    product_id: Uuid,
+    product_name: String,
+    product_category: String,
+    /// The stored order request; send it back to `POST /orders` with
+    /// `payment_intent_id` and `checkout_id` after paying.
+    #[schema(value_type = Object)]
+    payload: Value,
+    #[schema(value_type = String)]
+    amount_net: Decimal,
+    #[schema(value_type = String)]
+    amount_gross: Decimal,
+    currency: String,
+    service_id: Option<Uuid>,
+    created_via_api_key: Option<String>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+struct CheckoutRow {
+    id: Uuid,
+    status: String,
+    product_id: Uuid,
+    product_name: String,
+    product_category: String,
+    payload: Value,
+    total_net: Decimal,
+    total_gross: Decimal,
+    service_id: Option<Uuid>,
+    key_name: Option<String>,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/checkouts/{id}",
+    tag = "Storefront Orders",
+    security(("bearer_auth" = [])),
+    params(("id" = Uuid, Path, description = "Checkout ID from an API-key order")),
+    responses(
+        (status = 200, description = "Pending, completed or expired checkout", body = CheckoutResponse),
+        (status = 404, description = "Checkout not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn get_checkout(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<Uuid>,
+) -> Result<Json<CheckoutResponse>, ApiError> {
+    let row = sqlx::query_as::<_, CheckoutRow>(
+        r#"SELECT oc.id, oc.status, oc.product_id, p.name AS product_name,
+                  p.category AS product_category, oc.payload,
+                  oc.total_net, oc.total_gross, oc.service_id, k.name AS key_name,
+                  oc.expires_at, oc.created_at
+           FROM order_checkouts oc
+           JOIN products p ON p.id = oc.product_id
+           LEFT JOIN customer_api_keys k ON k.id = oc.api_key_id
+           WHERE oc.id = $1 AND oc.customer_id = $2"#,
+    )
+    .bind(id)
+    .bind(auth.0.sub)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("checkout not found".into()))?;
+
+    let status = if row.status == "pending" && row.expires_at <= chrono::Utc::now() {
+        "expired".to_string()
+    } else {
+        row.status
+    };
+    Ok(Json(CheckoutResponse {
+        id: row.id,
+        status,
+        product_id: row.product_id,
+        product_name: row.product_name,
+        product_category: row.product_category,
+        payload: row.payload,
+        amount_net: row.total_net,
+        amount_gross: row.total_gross,
+        currency: "EUR".into(),
+        service_id: row.service_id,
+        created_via_api_key: row.key_name,
+        expires_at: row.expires_at,
+        created_at: row.created_at,
+    }))
 }

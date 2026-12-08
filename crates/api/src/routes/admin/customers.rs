@@ -23,6 +23,54 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(mark_email_verified))
 }
 
+/// Prevents lower-privileged staff from modifying, verifying, deleting, or impersonating
+/// a customer record that is linked to a higher-privileged (or any, for impersonation) CAMOS staff account.
+pub(crate) async fn ensure_caller_can_touch_customer_staff_link(
+    db: &sqlx::PgPool,
+    caller_staff_id: Uuid,
+    customer_id: Uuid,
+    customer_email: &str,
+    block_any_staff_for_non_owner: bool,
+) -> Result<(), ApiError> {
+    let caller_perms =
+        crate::routes::admin::staff::fetch_caller_permissions(db, caller_staff_id).await?;
+    if caller_perms.iter().any(|p| p == "*") {
+        return Ok(());
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct LinkedStaffRole {
+        role_name: String,
+        role_permissions: Vec<String>,
+    }
+
+    let linked_roles: Vec<LinkedStaffRole> = sqlx::query_as(
+        r#"SELECT r.name AS role_name, r.permissions AS role_permissions
+           FROM staff s
+           JOIN roles r ON r.id = s.role_id
+           WHERE s.external_id = $1 OR LOWER(s.email) = LOWER($2)"#,
+    )
+    .bind(format!("customer_{}", customer_id))
+    .bind(customer_email.trim())
+    .fetch_all(db)
+    .await?;
+
+    if linked_roles.is_empty() {
+        return Ok(());
+    }
+
+    if block_any_staff_for_non_owner {
+        return Err(ApiError::Forbidden);
+    }
+
+    for lr in linked_roles {
+        crate::routes::admin::staff::ensure_role_name_allowed(&caller_perms, &lr.role_name)?;
+        crate::routes::admin::staff::ensure_role_assignable(&caller_perms, &lr.role_permissions)?;
+    }
+
+    Ok(())
+}
+
 #[derive(Deserialize, IntoParams)]
 pub(crate) struct ListParams {
     status: Option<String>,
@@ -293,6 +341,20 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateCustomer>,
 ) -> Result<Json<Customer>, ApiError> {
     crate::require_permission!(auth, state, "customers.edit");
+    let current_customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("customer not found".into()))?;
+    ensure_caller_can_touch_customer_staff_link(
+        &state.db,
+        auth.0.sub,
+        id,
+        &current_customer.email,
+        false,
+    )
+    .await?;
+
     if let Some(ref email) = payload.email {
         let trimmed = email.trim();
         crate::validation::validate_email(trimmed)?;
@@ -412,6 +474,14 @@ pub(crate) async fn impersonate_customer(
         .map(|c| (c, 1));
 
     let (customer, _) = row.ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+    ensure_caller_can_touch_customer_staff_link(
+        &state.db,
+        auth.0.sub,
+        customer.id,
+        &customer.email,
+        true,
+    )
+    .await?;
     if customer.status != CustomerStatus::Active {
         return Err(ApiError::BadRequest(
             "Cannot impersonate a customer whose account is not active".into(),
@@ -430,9 +500,9 @@ pub(crate) async fn impersonate_customer(
         role: "customer".to_string(),
         audience: crate::auth::Audience::Storefront,
         iat: now,
-        exp: now + 3600,
+        exp: now + 900,
         auth_version: Some(auth_version),
-        jti: Some(Uuid::now_v7().to_string()),
+        jti: Some(format!("impersonate:{}:{}", auth.0.sub, Uuid::now_v7())),
     };
 
     let token = crate::auth::jwt::sign(&claims, &state.config.jwt_secret)?;
@@ -582,6 +652,20 @@ pub(crate) async fn mark_email_verified(
 ) -> Result<Json<Customer>, ApiError> {
     crate::require_permission!(auth, state, "customers.edit");
 
+    let target_customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+    ensure_caller_can_touch_customer_staff_link(
+        &state.db,
+        auth.0.sub,
+        target_customer.id,
+        &target_customer.email,
+        false,
+    )
+    .await?;
+
     let customer: Customer = sqlx::query_as(
         r#"UPDATE customers
            SET email_verified = true,
@@ -687,35 +771,16 @@ pub(crate) async fn promote_to_staff(
         _ => None,
     };
 
-    // 2. Fetch customer
+    // 2. Fetch customer & check any existing staff linkage BEFORE touching password_hash
     let customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
 
-    // Hash password if explicitly supplied, and keep customer + staff credentials shared
-    let explicit_password_hash = match validated_password {
-        Some(pw) => {
-            let hashed =
-                tokio::task::spawn_blocking(move || bcrypt::hash(pw, bcrypt::DEFAULT_COST))
-                    .await
-                    .map_err(|e| ApiError::Internal(e.to_string()))?
-                    .map_err(|e| ApiError::Internal(e.to_string()))?;
-            sqlx::query("UPDATE customers SET password_hash = COALESCE(password_hash, $1), updated_at = now() WHERE id = $2")
-                .bind(&hashed)
-                .bind(customer.id)
-                .execute(&state.db)
-                .await?;
-            Some(hashed)
-        }
-        None => None,
-    };
-
-    let shared_password_hash = explicit_password_hash.or_else(|| customer.password_hash.clone());
     let customer_ext_link = format!("customer_{}", customer.id);
 
-    // 3. Check if staff already exists with this email or customer external_id
+    // 3. Check if staff already exists with this email or customer external_id BEFORE modifying customer password
     let existing_staff: Option<Staff> = sqlx::query_as(
         "SELECT * FROM staff WHERE LOWER(email) = LOWER($1) OR external_id = $2 LIMIT 1",
     )
@@ -724,7 +789,7 @@ pub(crate) async fn promote_to_staff(
     .fetch_optional(&state.db)
     .await?;
 
-    if let Some(existing) = existing_staff {
+    if let Some(ref existing) = existing_staff {
         if existing.id == auth.0.sub && existing.role_id != payload.role_id {
             return Err(ApiError::Forbidden);
         }
@@ -747,6 +812,29 @@ pub(crate) async fn promote_to_staff(
                 )?;
             }
         }
+    }
+
+    // Hash password only after all RBAC & target-staff checks succeed
+    let explicit_password_hash = match validated_password {
+        Some(pw) => {
+            let hashed =
+                tokio::task::spawn_blocking(move || bcrypt::hash(pw, bcrypt::DEFAULT_COST))
+                    .await
+                    .map_err(|e| ApiError::Internal(e.to_string()))?
+                    .map_err(|e| ApiError::Internal(e.to_string()))?;
+            sqlx::query("UPDATE customers SET password_hash = COALESCE(password_hash, $1), updated_at = now() WHERE id = $2")
+                .bind(&hashed)
+                .bind(customer.id)
+                .execute(&state.db)
+                .await?;
+            Some(hashed)
+        }
+        None => None,
+    };
+
+    let shared_password_hash = explicit_password_hash.or_else(|| customer.password_hash.clone());
+
+    if let Some(existing) = existing_staff {
         let updated: Staff = sqlx::query_as(
             r#"UPDATE staff
                SET role_id = $1,
@@ -836,15 +924,26 @@ pub(crate) async fn delete_customer(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if crate::middleware::rbac::check_permission(&auth, &state, "customers.delete").await.is_err()
-        && crate::middleware::rbac::check_permission(&auth, &state, "accounts.delete").await.is_err()
-    {
-        crate::require_permission!(auth, state, "customers.manage");
+    if crate::middleware::rbac::check_permission(&auth, &state, "customers.delete").await.is_err() {
+        crate::require_permission!(auth, state, "accounts.delete");
     }
 
-    let mut tx = state.db.begin().await?;
-
     let customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+    ensure_caller_can_touch_customer_staff_link(
+        &state.db,
+        auth.0.sub,
+        customer.id,
+        &customer.email,
+        false,
+    )
+    .await?;
+
+    let mut tx = state.db.begin().await?;
+    let customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?

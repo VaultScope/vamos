@@ -303,7 +303,7 @@ pub(crate) async fn delete_product(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::require_permission!(auth, state, "products.edit");
+    crate::require_permission!(auth, state, "products.delete");
 
     // Check if any services (active, suspended or pending) reference this product
     let service_count: i64 = sqlx::query_scalar(

@@ -108,7 +108,7 @@ pub(crate) async fn change_password(
     .fetch_optional(&state.db)
     .await?;
 
-    let (email, username, stored_hash, email_verified) =
+    let (email, username, stored_hash, _email_verified) =
         row.ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
 
     if stored_hash.is_some()
@@ -135,14 +135,12 @@ pub(crate) async fn change_password(
     .execute(&state.db)
     .await?;
 
-    // Also update linked CAMOS staff password_hash & increment auth_version if this customer is verified or explicitly linked
+    // Sync password to explicitly linked CAMOS staff account only (never via email collision fallback)
     let _ = sqlx::query(
-        "UPDATE staff SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)",
+        "UPDATE staff SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $2",
     )
     .bind(&new_hash)
-    .bind(&email)
     .bind(format!("customer_{}", auth.0.sub))
-    .bind(email_verified)
     .execute(&state.db)
     .await;
 
@@ -273,9 +271,56 @@ pub(crate) async fn update_profile(
         None => None,
     };
 
-    let normalized_vat_id = payload
-        .vat_id
-        .map(|v| v.trim().to_uppercase().replace([' ', '.', '-'], ""));
+    let validate_optional_text = |raw: Option<&str>, field: &str, max_len: usize| -> Result<Option<String>, ApiError> {
+        match raw {
+            Some(v) => {
+                let trimmed = v.trim();
+                if trimmed.len() > max_len {
+                    return Err(ApiError::BadRequest(format!(
+                        "{field} exceeds maximum length of {max_len} characters"
+                    )));
+                }
+                if trimmed.chars().any(|c| c.is_control()) {
+                    return Err(ApiError::BadRequest(format!(
+                        "{field} contains invalid control characters"
+                    )));
+                }
+                Ok(Some(trimmed.to_string()))
+            }
+            None => Ok(None),
+        }
+    };
+
+    let clean_phone = validate_optional_text(payload.phone.as_deref(), "Phone", 64)?;
+    let clean_company = validate_optional_text(payload.company.as_deref(), "Company", 255)?;
+    let clean_address = validate_optional_text(payload.address.as_deref(), "Address", 500)?;
+    let clean_postal = validate_optional_text(payload.postal_code.as_deref(), "Postal code", 32)?;
+    let clean_city = validate_optional_text(payload.city.as_deref(), "City", 150)?;
+    let clean_country = match validate_optional_text(payload.country.as_deref(), "Country", 100)? {
+        Some(c) if !c.is_empty() => {
+            let upper = c.to_ascii_uppercase();
+            if !crate::routes::auth::EU_MEMBER_STATE_CODES.contains(&upper.as_str()) {
+                return Err(ApiError::BadRequest(
+                    "Service accounts are restricted to European Union (EU) member states.".into(),
+                ));
+            }
+            Some(upper)
+        }
+        other => other,
+    };
+
+    let normalized_vat_id = match payload.vat_id {
+        Some(ref v) => {
+            let norm = v.trim().to_uppercase().replace([' ', '.', '-'], "");
+            if norm.len() > 32 {
+                return Err(ApiError::BadRequest(
+                    "VAT ID exceeds maximum length of 32 characters".into(),
+                ));
+            }
+            Some(norm)
+        }
+        None => None,
+    };
 
     let customer: Customer = sqlx::query_as(
         r#"UPDATE customers
@@ -297,12 +342,12 @@ pub(crate) async fn update_profile(
            RETURNING *"#,
     )
     .bind(trimmed_name)
-    .bind(payload.phone)
-    .bind(payload.company)
-    .bind(payload.address)
-    .bind(payload.postal_code)
-    .bind(payload.city)
-    .bind(payload.country)
+    .bind(clean_phone)
+    .bind(clean_company)
+    .bind(clean_address)
+    .bind(clean_postal)
+    .bind(clean_city)
+    .bind(clean_country)
     .bind(normalized_vat_id)
     .bind(trimmed_username)
     .bind(auth.0.sub)
@@ -833,13 +878,18 @@ pub(crate) async fn enable_mfa(
     .execute(&mut *tx)
     .await?;
 
+    // Sync 2FA only to explicitly linked staff rows that do not already have MFA configured
     sqlx::query(
-        "UPDATE staff SET mfa_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)",
+        r#"UPDATE staff
+           SET mfa_enabled = true,
+               totp_secret = $1,
+               auth_version = auth_version + 1,
+               updated_at = now()
+           WHERE external_id = $2
+             AND (mfa_enabled = false OR totp_secret IS NULL OR length(trim(totp_secret)) = 0)"#,
     )
     .bind(&encrypted_secret)
-    .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
-    .bind(customer.email_verified)
     .execute(&mut *tx)
     .await?;
 
@@ -1130,21 +1180,31 @@ pub(crate) async fn verify_vat(
     }
 }
 
+#[derive(Deserialize, Default, ToSchema)]
+pub(crate) struct DeleteOwnAccountPayload {
+    #[serde(default)]
+    password: Option<String>,
+}
+
 #[utoipa::path(
     delete,
     path = "/",
     tag = "Storefront Profile",
     security(("bearer_auth" = []), ("csrf_token" = [])),
+    request_body(content = Option<DeleteOwnAccountPayload>, description = "Current password confirmation"),
     responses(
         (status = 200, description = "Customer account deleted", body = OkMessageResponse),
-        (status = 400, description = "Active services prevent account deletion", body = ErrorResponse)
+        (status = 400, description = "Active services, unpaid invoices, or invalid password confirmation", body = ErrorResponse)
     )
 )]
 pub(crate) async fn delete_own_account(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    payload: Option<Json<DeleteOwnAccountPayload>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let customer_id = auth.0.sub;
+    let password_input = payload.and_then(|p| p.0.password).unwrap_or_default();
+
     let mut tx = state.db.begin().await?;
 
     let customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1 FOR UPDATE")
@@ -1152,6 +1212,29 @@ pub(crate) async fn delete_own_account(
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
+
+    if customer.password_hash.is_some()
+        && !crate::routes::auth::verify_password_constant_time(
+            &password_input,
+            customer.password_hash.as_deref(),
+        )
+        .await?
+    {
+        return Err(ApiError::BadRequest(
+            "Current password is required to delete your account.".into(),
+        ));
+    }
+
+    let linked_staff: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM staff WHERE external_id = $1 OR LOWER(email) = LOWER($2) LIMIT 1",
+    )
+    .bind(format!("customer_{}", customer_id))
+    .bind(&customer.email)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if linked_staff.is_some() {
+        return Err(ApiError::Forbidden);
+    }
 
     let active_services: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM services WHERE customer_id = $1 AND status IN ('running'::service_status, 'pending'::service_status, 'suspended'::service_status)",
@@ -1187,9 +1270,9 @@ pub(crate) async fn delete_own_account(
     .execute(&mut *tx)
     .await?;
 
-    // Queue provider teardown jobs for any provisioned services not already pending deletion
+    // Queue provider teardown jobs using authoritative product provider (never config override)
     let provisioned_services: Vec<(Uuid, String, String)> = sqlx::query_as(
-        r#"SELECT s.id, s.provider_resource_id, COALESCE(NULLIF(s.config->>'provider', ''), p.provider)
+        r#"SELECT s.id, s.provider_resource_id, p.provider
            FROM services s
            JOIN products p ON p.id = s.product_id
            WHERE s.customer_id = $1

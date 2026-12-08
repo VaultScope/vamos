@@ -25,9 +25,17 @@ fn escape_html(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn is_safe_meta_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 128
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn build_dynamic_seo_image(locale_prefix: &str, section: &str, slug: &str) -> String {
     let clean_slug = slug.trim().trim_matches('/');
-    if clean_slug.is_empty() {
+    if !is_safe_meta_slug(clean_slug) {
         return DEFAULT_OG_IMAGE.to_string();
     }
     format!("{SITE_ORIGIN}/seo{locale_prefix}/{section}/{clean_slug}.png")
@@ -86,6 +94,16 @@ async fn get_partner_meta_inner(
 ) -> Html<String> {
     let clean_slug = slug.trim().to_lowercase();
     let locale_prefix = if is_de { "/de" } else { "" };
+    if !is_safe_meta_slug(&clean_slug) {
+        return Html(render_card(
+            "Exclusive Partner Offer — VaultScope",
+            "Claim exclusive high-performance cloud infrastructure and SFTP storage offers with VaultScope.",
+            &format!("{SITE_ORIGIN}{locale_prefix}/partners"),
+            DEFAULT_OG_IMAGE,
+            "website",
+            None,
+        ));
+    }
     let partner: Option<Partner> = sqlx::query_as(
         "SELECT * FROM partners WHERE LOWER(slug) = LOWER($1) AND active = true",
     )
@@ -203,6 +221,16 @@ async fn get_blog_meta_inner(
 ) -> Html<String> {
     let clean_slug = slug.trim();
     let locale_prefix = if is_de { "/de" } else { "" };
+    if !is_safe_meta_slug(clean_slug) {
+        return Html(render_card(
+            "VaultScope Engineering Blog",
+            "Technical insights, engineering articles, and cloud infrastructure guides from the VaultScope team.",
+            &format!("{SITE_ORIGIN}{locale_prefix}/resources/blog"),
+            DEFAULT_OG_IMAGE,
+            "article",
+            None,
+        ));
+    }
     let post: Option<BlogMetaRow> = sqlx::query_as(
         "SELECT title, slug, excerpt, published_at FROM blog_posts WHERE slug = $1 AND status = 'published'",
     )
@@ -294,11 +322,12 @@ fn render_card(
   <meta name="twitter:image" content="{esc_image}" />
 
   <meta name="robots" content="index, follow" />
+  <meta http-equiv="refresh" content="0;url={esc_url}" />
 </head>
 <body>
   <h1>{esc_title}</h1>
   <p>{esc_desc}</p>
-  <script>window.location.replace("{esc_url}");</script>
+  <p><a href="{esc_url}">Continue to VaultScope</a></p>
 </body>
 </html>"##
     )

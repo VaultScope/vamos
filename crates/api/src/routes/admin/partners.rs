@@ -240,7 +240,7 @@ pub(crate) async fn create(
     State(state): State<AppState>,
     Json(payload): Json<CreatePartner>,
 ) -> Result<Json<Partner>, ApiError> {
-    crate::require_permission!(auth, state, "products.edit");
+    crate::require_permission!(auth, state, "products.create");
 
     let slug = validate_partner_payload(&payload)?;
     let (addon_grant_type, addon_grant_months) = normalize_addon_grant(&payload)?;
@@ -389,7 +389,7 @@ pub(crate) async fn delete(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::require_permission!(auth, state, "products.edit");
+    crate::require_permission!(auth, state, "products.delete");
 
     let rows = sqlx::query("DELETE FROM partners WHERE id = $1")
         .bind(id)

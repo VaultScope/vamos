@@ -278,6 +278,67 @@ pub(crate) struct UpdateInvoice {
     notes: Option<String>,
 }
 
+fn validate_invoice_update(
+    existing_status: &InvoiceStatus,
+    next_status: Option<&InvoiceStatus>,
+    changing_due_date: bool,
+    changing_notes: bool,
+) -> Result<(), ApiError> {
+    if *existing_status != InvoiceStatus::Draft && (changing_due_date || changing_notes) {
+        return Err(ApiError::BadRequest(
+            "Finalized GoBD invoices cannot have due_date or notes modified".into(),
+        ));
+    }
+
+    if matches!(existing_status, InvoiceStatus::Paid | InvoiceStatus::Void) {
+        if let Some(target) = next_status {
+            if target != existing_status {
+                return Err(ApiError::BadRequest(format!(
+                    "Invalid invoice status transition from {:?} to {:?}; finalized GoBD invoices cannot change status",
+                    existing_status, target
+                )));
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(target) = next_status {
+        let allowed = match existing_status {
+            InvoiceStatus::Draft => matches!(
+                target,
+                InvoiceStatus::Draft | InvoiceStatus::Pending | InvoiceStatus::Void
+            ),
+            InvoiceStatus::Pending | InvoiceStatus::Overdue => matches!(
+                target,
+                InvoiceStatus::Pending | InvoiceStatus::Overdue | InvoiceStatus::Paid | InvoiceStatus::Void
+            ),
+            InvoiceStatus::Paid | InvoiceStatus::Void => target == existing_status,
+        };
+        if !allowed {
+            return Err(ApiError::BadRequest(format!(
+                "Invalid invoice status transition from {:?} to {:?}",
+                existing_status, target
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_invoice_deletable(
+    status: &InvoiceStatus,
+    retention_hold: bool,
+) -> Result<(), ApiError> {
+    if retention_hold {
+        return Err(ApiError::Forbidden);
+    }
+    if *status != InvoiceStatus::Draft {
+        return Err(ApiError::BadRequest(
+            "Finalized, paid, overdue, or voided GoBD invoices cannot be deleted; mark void or issue a credit note instead".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     put,
     path = "/{id}",
@@ -301,17 +362,19 @@ pub(crate) async fn update(
         validate_string_length(notes, "Notes", MAX_STRING_LENGTH)?;
     }
 
-    let existing: Invoice = sqlx::query_as("SELECT * FROM invoices WHERE id = $1")
+    let mut tx = state.db.begin().await?;
+    let existing: Invoice = sqlx::query_as("SELECT * FROM invoices WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(ApiError::NotFound("invoice not found".into()))?;
 
-    if existing.status == InvoiceStatus::Draft && payload.status == Some(InvoiceStatus::Paid) {
-        return Err(ApiError::BadRequest(
-            "Draft invoices must be finalized before being marked paid".into(),
-        ));
-    }
+    validate_invoice_update(
+        &existing.status,
+        payload.status.as_ref(),
+        payload.due_date.is_some(),
+        payload.notes.is_some(),
+    )?;
 
     let invoice: Invoice = sqlx::query_as(
         r#"UPDATE invoices
@@ -326,9 +389,11 @@ pub(crate) async fn update(
     .bind(payload.due_date)
     .bind(payload.notes)
     .bind(id)
-    .fetch_optional(&state.db)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound("invoice not found".into()))?;
+
+    tx.commit().await?;
 
     Ok(Json(invoice))
 }
@@ -352,13 +417,16 @@ pub(crate) async fn delete(
     crate::require_permission!(auth, state, "invoices.delete");
 
     let mut tx = state.db.begin().await?;
-    let existing: Option<(String,)> =
-        sqlx::query_as("SELECT invoice_number FROM invoices WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
+    let existing: Option<(String, InvoiceStatus, bool)> = sqlx::query_as(
+        "SELECT invoice_number, status, COALESCE(retention_hold, false) FROM invoices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
 
-    let (invoice_number,) = existing.ok_or_else(|| ApiError::NotFound("invoice not found".into()))?;
+    let (invoice_number, status, retention_hold) =
+        existing.ok_or_else(|| ApiError::NotFound("invoice not found".into()))?;
+    ensure_invoice_deletable(&status, retention_hold)?;
 
     sqlx::query("SET LOCAL vaultscope.allow_admin_invoice_delete = 'true'")
         .execute(&mut *tx)
@@ -515,7 +583,10 @@ The VaultScope Billing Team",
 
     let creds = lettre::transport::smtp::authentication::Credentials::new(smtp_user, smtp_pass);
     let mailer = match lettre::SmtpTransport::relay(&smtp_host) {
-        Ok(b) => b.credentials(creds).build(),
+        Ok(b) => b
+            .credentials(creds)
+            .timeout(Some(std::time::Duration::from_secs(15)))
+            .build(),
         Err(e) => {
             tracing::error!("Failed to build SMTP relay: {:?}", e);
             return Ok(());
@@ -721,22 +792,28 @@ pub(crate) async fn get_comprehensive_stats(
     .fetch_optional(&state.db)
     .await
     {
-        if let Some(key) = key_val.as_str() {
-            if let Ok(client) = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-            {
-                if let Ok(resp) = client
-                    .get("https://api.stripe.com/v1/balance")
-                    .bearer_auth(key)
-                    .send()
-                    .await
+        if let Some(raw_key) = key_val.as_str() {
+            let key = crate::routes::admin::settings::decrypt_setting_secret(
+                &state.config.encryption_key_bytes(),
+                raw_key,
+            );
+            if !key.is_empty() {
+                if let Ok(client) = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .build()
                 {
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(available) = json.get("available").and_then(|a| a.as_array()) {
-                            if let Some(first) = available.first() {
-                                if let Some(amount) = first.get("amount").and_then(|a| a.as_i64()) {
-                                    stripe_balance = rust_decimal::Decimal::new(amount, 2);
+                    if let Ok(resp) = client
+                        .get("https://api.stripe.com/v1/balance")
+                        .bearer_auth(&key)
+                        .send()
+                        .await
+                    {
+                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                            if let Some(available) = json.get("available").and_then(|a| a.as_array()) {
+                                if let Some(first) = available.first() {
+                                    if let Some(amount) = first.get("amount").and_then(|a| a.as_i64()) {
+                                        stripe_balance = rust_decimal::Decimal::new(amount, 2);
+                                    }
                                 }
                             }
                         }
@@ -895,4 +972,30 @@ pub(crate) async fn download_pdf(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_gobd_invoice_status_transitions_and_delete_guards() {
+        assert!(validate_invoice_update(&InvoiceStatus::Draft, Some(&InvoiceStatus::Pending), true, true).is_ok());
+        assert!(validate_invoice_update(&InvoiceStatus::Draft, Some(&InvoiceStatus::Void), false, false).is_ok());
+        assert!(validate_invoice_update(&InvoiceStatus::Draft, Some(&InvoiceStatus::Paid), false, false).is_err());
+
+        assert!(validate_invoice_update(&InvoiceStatus::Pending, Some(&InvoiceStatus::Paid), false, false).is_ok());
+        assert!(validate_invoice_update(&InvoiceStatus::Pending, None, false, true).is_err());
+        assert!(validate_invoice_update(&InvoiceStatus::Pending, None, true, false).is_err());
+        assert!(validate_invoice_update(&InvoiceStatus::Pending, Some(&InvoiceStatus::Draft), false, false).is_err());
+        assert!(validate_invoice_update(&InvoiceStatus::Void, Some(&InvoiceStatus::Paid), false, false).is_err());
+        assert!(validate_invoice_update(&InvoiceStatus::Paid, Some(&InvoiceStatus::Void), false, false).is_err());
+        assert!(validate_invoice_update(&InvoiceStatus::Paid, None, true, false).is_err());
+
+        assert!(ensure_invoice_deletable(&InvoiceStatus::Draft, false).is_ok());
+        assert!(ensure_invoice_deletable(&InvoiceStatus::Draft, true).is_err());
+        assert!(ensure_invoice_deletable(&InvoiceStatus::Pending, false).is_err());
+        assert!(ensure_invoice_deletable(&InvoiceStatus::Paid, false).is_err());
+        assert!(ensure_invoice_deletable(&InvoiceStatus::Void, false).is_err());
+    }
 }

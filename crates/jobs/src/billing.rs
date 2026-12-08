@@ -317,6 +317,73 @@ impl BillingRunner {
                 continue;
             }
 
+            // Enforce non-payment suspension: lock any overdue invoice rows > 7 days so a concurrent
+            // payment marking the invoice paid serializes cleanly against suspension.
+            let severely_overdue_invoice: Option<Uuid> = sqlx::query_scalar(
+                r#"
+                SELECT i.id
+                FROM invoice_line_items ili
+                JOIN invoices i ON i.id = ili.invoice_id
+                WHERE ili.service_id = $1
+                  AND i.status = 'overdue'::invoice_status
+                  AND i.due_date < CURRENT_DATE - 7
+                LIMIT 1
+                FOR UPDATE OF i
+                "#,
+            )
+            .bind(row.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if severely_overdue_invoice.is_some() {
+                tracing::warn!("service {} has an invoice overdue > 7 days; suspending service", row.id);
+                sqlx::query("UPDATE services SET status = 'suspended'::service_status WHERE id = $1")
+                    .bind(row.id)
+                    .execute(&mut *tx)
+                    .await?;
+
+                if !row.provider_resource_id.is_empty() {
+                    let stop_already_queued: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT EXISTS (
+                            SELECT 1 FROM jobs
+                            WHERE service_id = $1
+                              AND task = 'power_action'
+                              AND COALESCE(request_payload->>'action', '') = 'stop'
+                              AND status IN ('queued'::job_status, 'in_progress'::job_status)
+                        )
+                        "#,
+                    )
+                    .bind(row.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+
+                    if !stop_already_queued {
+                        let job_id = Uuid::now_v7();
+                        let stop_payload = serde_json::json!({
+                            "resource_id": row.provider_resource_id,
+                            "action": "stop",
+                        });
+                        sqlx::query(
+                            r#"
+                            INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
+                            VALUES ($1, 'power_action', $2, $3, $4, $5, now())
+                            "#,
+                        )
+                        .bind(job_id)
+                        .bind(&row.provider)
+                        .bind(row.customer_id)
+                        .bind(row.id)
+                        .bind(stop_payload)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+
+                tx.commit().await?;
+                continue;
+            }
+
             let mut price = row.price;
             let mut sftp_upgrade = false;
 

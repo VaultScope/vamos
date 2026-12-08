@@ -3,6 +3,8 @@ use axum::middleware::Next;
 use axum::response::Response;
 use axum_csrf::CsrfToken;
 
+use crate::auth::{is_customer_api_key, verify_customer_api_key_db};
+
 /// Validates that a Bearer token is a non-empty three-segment JWT-like string.
 pub fn is_jwt_like(token: &str) -> bool {
     let mut parts = token.split('.');
@@ -26,9 +28,14 @@ pub fn is_jwt_like(token: &str) -> bool {
 #[derive(Clone)]
 pub struct CsrfJwtSecret(pub String);
 
+/// Database pool made available to `csrf_middleware` via an `Extension` layer so
+/// `Authorization: Bearer vs_live_...` customer API keys only bypass CSRF when active in DB.
+#[derive(Clone)]
+pub struct CsrfDbPool(pub sqlx::PgPool);
+
 pub async fn csrf_middleware(
     csrf: CsrfToken,
-    req: Request<axum::body::Body>,
+    mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let method = req.method().clone();
@@ -39,20 +46,32 @@ pub async fn csrf_middleware(
         || method == Method::PATCH
     {
         let secret = req.extensions().get::<CsrfJwtSecret>().cloned();
-        let has_bearer = req
+        let db_pool = req.extensions().get::<CsrfDbPool>().cloned();
+        let bearer_token = req
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .map(|t| {
-                is_jwt_like(t)
-                    && match secret {
-                        Some(ref s) => crate::auth::jwt::verify_any_audience(t, &s.0).is_ok(),
-                        None => true,
+            .map(str::to_string);
+
+        let has_bearer = match bearer_token {
+            Some(ref t) if is_customer_api_key(t) => match db_pool {
+                Some(ref pool) => match verify_customer_api_key_db(&pool.0, t).await {
+                    Ok(verified) => {
+                        req.extensions_mut().insert(verified);
+                        true
                     }
-            })
-            .unwrap_or(false);
+                    Err(_) => false,
+                },
+                None => false,
+            },
+            Some(ref t) if is_jwt_like(t) => match secret {
+                Some(ref s) => crate::auth::jwt::verify_any_audience(t, &s.0).is_ok(),
+                None => true,
+            },
+            _ => false,
+        };
 
         if !has_bearer {
             let token = req

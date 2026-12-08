@@ -1257,7 +1257,19 @@ async fn db_admin_endpoints_and_storefront_partners_hardening() {
         .fetch_one(&state.db)
         .await
         .unwrap();
-    assert_eq!(stored_secret, json!("real-secret-value-xyz"));
+    let stored_str = stored_secret
+        .as_str()
+        .expect("encrypted secret string stored in settings");
+    assert!(
+        stored_str.starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX),
+        "Secret setting must be encrypted at rest"
+    );
+    let decrypted = vaultscope_common::crypto::decrypt_secret_string(
+        &state.config.encryption_key_bytes(),
+        stored_str,
+    )
+    .expect("decrypt secret setting");
+    assert_eq!(decrypted, "real-secret-value-xyz");
 
     // GET /api/admin/settings must mask secret value and return <key>_configured: true
     let get_settings = app

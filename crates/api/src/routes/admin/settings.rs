@@ -137,6 +137,167 @@ pub(crate) struct SettingEntry {
     value: Value,
 }
 
+/// Decrypts a `settings` string value if it carries the `enc:v1:` prefix;
+/// falls back to returning plaintext for legacy unencrypted rows.
+pub fn decrypt_setting_secret(key_bytes: &[u8; 32], raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX) {
+        match vaultscope_common::crypto::decrypt_secret_string(key_bytes, trimmed) {
+            Ok(pt) => pt,
+            Err(e) => {
+                tracing::warn!("Failed to decrypt encrypted setting secret: {}", e);
+                String::new()
+            }
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+        }
+    }
+}
+
+pub fn validate_external_https_url(raw: &str) -> Result<(), ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(ApiError::BadRequest(
+            "External URL must be between 1 and 1024 characters".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ApiError::BadRequest(
+            "External URL must not contain whitespace or control characters".into(),
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| ApiError::BadRequest("Invalid external URL format".into()))?;
+    if parsed.scheme() != "https" {
+        return Err(ApiError::BadRequest(
+            "External service URLs must use https://".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ApiError::BadRequest(
+            "External URLs must not contain embedded credentials".into(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("External URL must include a valid host".into()))?;
+    let host_unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    let host_lower = host_unbracketed.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err(ApiError::BadRequest(
+            "Loopback and internal hosts are not allowed for external service URLs".into(),
+        ));
+    }
+    if let Ok(ip) = host_unbracketed.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(ApiError::BadRequest(
+                "Private, loopback, and link-local IP addresses are not allowed for external service URLs".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an external HTTPS URL syntactically AND resolves DNS to ensure every
+/// resolved IP address is public/routable (SSRF protection against internal hostnames).
+pub async fn resolve_and_validate_external_https_url(raw: &str) -> Result<(), ApiError> {
+    validate_external_https_url(raw)?;
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| ApiError::BadRequest("Invalid external URL format".into()))?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim().trim_start_matches('[').trim_end_matches(']'))
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("External URL must include a valid host".into()))?;
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_disallowed_ip(ip) {
+            return Err(ApiError::BadRequest(
+                "Private, loopback, and link-local IP addresses are not allowed for external service URLs".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| ApiError::BadRequest("Could not resolve external service URL host".into()))?;
+    validate_resolved_ips(addrs.map(|a| a.ip()))
+}
+
+fn validate_resolved_ips<I>(addrs: I) -> Result<(), ApiError>
+where
+    I: IntoIterator<Item = std::net::IpAddr>,
+{
+    let mut resolved_any = false;
+    for ip in addrs {
+        resolved_any = true;
+        if is_disallowed_ip(ip) {
+            return Err(ApiError::BadRequest(
+                "External URL resolves to a disallowed private, loopback, or link-local IP address".into(),
+            ));
+        }
+    }
+    if !resolved_any {
+        return Err(ApiError::BadRequest(
+            "External URL host resolved to no IP addresses".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_pelican_url_change_requirements(entries: &[SettingEntry]) -> Result<bool, ApiError> {
+    let supplies_new_pelican_key = entries.iter().any(|e| {
+        e.key.trim() == "pelican_app_api_key" && !is_empty_or_masked_secret(&e.value)
+    });
+    if !supplies_new_pelican_key {
+        return Err(ApiError::BadRequest(
+            "Changing pelican_url requires explicitly providing a new pelican_app_api_key in the same request".into(),
+        ));
+    }
+    let supplies_new_client_key = entries.iter().any(|e| {
+        e.key.trim() == "pelican_client_api_key" && !is_empty_or_masked_secret(&e.value)
+    });
+    Ok(!supplies_new_client_key)
+}
+
 #[utoipa::path(
     put,
     path = "/",
@@ -151,7 +312,40 @@ pub(crate) async fn update_batch(
     Json(entries): Json<Vec<SettingEntry>>,
 ) -> Result<Json<Value>, ApiError> {
     crate::require_permission!(auth, state, "settings.manage");
+    let enc_key = state.config.encryption_key_bytes();
+
+    // Pre-validate pelican_url changes to prevent SSRF or exfiltration of masked pelican_app_api_key.
+    let submitted_pelican_url = entries
+        .iter()
+        .rfind(|e| e.key.trim() == "pelican_url")
+        .and_then(|e| e.value.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut clear_retained_pelican_client_key = false;
+    if let Some(ref new_pelican_url) = submitted_pelican_url {
+        let current_db_pelican_url: Option<Value> =
+            sqlx::query_scalar("SELECT value FROM settings WHERE key = 'pelican_url'")
+                .fetch_optional(&state.db)
+                .await?;
+        let effective_current = current_db_pelican_url
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| state.config.pelican_url.clone());
+
+        if new_pelican_url.trim_end_matches('/') != effective_current.trim().trim_end_matches('/') {
+            resolve_and_validate_external_https_url(new_pelican_url).await?;
+            clear_retained_pelican_client_key = check_pelican_url_change_requirements(&entries)?;
+        }
+    }
+
     let mut tx = state.db.begin().await?;
+    if clear_retained_pelican_client_key {
+        sqlx::query("DELETE FROM settings WHERE key = 'pelican_client_api_key'")
+            .execute(&mut *tx)
+            .await?;
+    }
+    let mut updated_keys: Vec<String> = Vec::new();
 
     for entry in &entries {
         let key = entry.key.trim();
@@ -162,13 +356,40 @@ pub(crate) async fn update_batch(
             continue;
         }
 
+        let stored_value = if is_secret_setting_key(key) {
+            if let Some(raw_secret) = entry.value.as_str() {
+                let trimmed = raw_secret.trim();
+                if trimmed.starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX) {
+                    Value::String(trimmed.to_string())
+                } else {
+                    let encrypted =
+                        vaultscope_common::crypto::encrypt_secret_string(&enc_key, trimmed)
+                            .map_err(|e| {
+                                ApiError::Internal(format!(
+                                    "Failed to encrypt setting '{}': {}",
+                                    key, e
+                                ))
+                            })?;
+                    Value::String(encrypted)
+                }
+            } else {
+                entry.value.clone()
+            }
+        } else {
+            entry.value.clone()
+        };
+
         sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, now()) ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = now()"
         )
         .bind(key)
-        .bind(&entry.value)
+        .bind(&stored_value)
         .execute(&mut *tx)
         .await?;
+
+        if !updated_keys.contains(&key.to_string()) {
+            updated_keys.push(key.to_string());
+        }
     }
 
     // If ReliableSite FX rate, auto-FX toggle, or markup changed, recompute retail EUR prices from wholesale cost
@@ -235,6 +456,20 @@ pub(crate) async fn update_batch(
 
     tx.commit().await?;
 
+    if !updated_keys.is_empty() {
+        let keys_summary = updated_keys.join(", ");
+        crate::activity::spawn_record(
+            state.db.clone(),
+            Some(auth.0.sub),
+            vaultscope_db::models::ActorType::Staff,
+            auth.0.email.clone(),
+            "settings".to_string(),
+            "settings_updated".to_string(),
+            "platform_settings".to_string(),
+            format!("Admin {} updated settings keys: {}", auth.0.email, keys_summary),
+        );
+    }
+
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -258,5 +493,105 @@ mod tests {
         assert_eq!(masked[0].value["host"], json!("smtp.example.com"));
         assert_eq!(masked[0].value["smtp_password"], json!(""));
         assert_eq!(masked[0].value["webhook"]["signing_secret"], json!(""));
+    }
+
+    #[test]
+    fn test_decrypt_setting_secret_supports_encrypted_and_legacy_plaintext() {
+        let key = [0x42u8; 32];
+        let encrypted =
+            vaultscope_common::crypto::encrypt_secret_string(&key, "peli_app_secret_123").unwrap();
+        assert!(encrypted.starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX));
+        assert_eq!(decrypt_setting_secret(&key, &encrypted), "peli_app_secret_123");
+        assert_eq!(decrypt_setting_secret(&key, "legacy_plain_val"), "legacy_plain_val");
+        assert_eq!(decrypt_setting_secret(&key, "enc:v1:corrupted"), "");
+    }
+
+    #[test]
+    fn test_validate_external_https_url_blocks_ssrf_targets() {
+        assert!(validate_external_https_url("https://panel.vaultscope.de").is_ok());
+        assert!(validate_external_https_url("https://pelican.example.com:8443/panel").is_ok());
+
+        for bad in [
+            "http://panel.vaultscope.de",
+            "https://localhost/api",
+            "https://sub.localhost/api",
+            "https://panel.local",
+            "https://metadata.internal",
+            "https://127.0.0.1",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.5",
+            "https://172.16.0.10",
+            "https://192.168.1.1",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://user:pass@panel.vaultscope.de",
+        ] {
+            assert!(
+                validate_external_https_url(bad).is_err(),
+                "Expected SSRF/insecure URL {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_resolved_ips_blocks_private_loopback_and_empty_dns_results() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        assert!(validate_resolved_ips(std::iter::empty()).is_err());
+        assert!(validate_resolved_ips([IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))]).is_err());
+        assert!(validate_resolved_ips([IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8))]).is_err());
+        assert!(validate_resolved_ips([IpAddr::V6(Ipv6Addr::LOCALHOST)]).is_err());
+        assert!(validate_resolved_ips([
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        ])
+        .is_err());
+        assert!(validate_resolved_ips([IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]).is_ok());
+    }
+
+    #[test]
+    fn test_pelican_url_change_requires_app_key_and_clears_stale_client_key() {
+        // Missing pelican_app_api_key is rejected
+        assert!(check_pelican_url_change_requirements(&[SettingEntry {
+            key: "pelican_url".to_string(),
+            value: json!("https://new.example.com"),
+        }])
+        .is_err());
+
+        // App key provided without new client key -> clears retained client key (true)
+        assert_eq!(
+            check_pelican_url_change_requirements(&[
+                SettingEntry {
+                    key: "pelican_url".to_string(),
+                    value: json!("https://new.example.com"),
+                },
+                SettingEntry {
+                    key: "pelican_app_api_key".to_string(),
+                    value: json!("plcn_new_app_key"),
+                },
+            ])
+            .unwrap(),
+            true
+        );
+
+        // Both new app key and client key provided -> preserves new client key (false)
+        assert_eq!(
+            check_pelican_url_change_requirements(&[
+                SettingEntry {
+                    key: "pelican_url".to_string(),
+                    value: json!("https://new.example.com"),
+                },
+                SettingEntry {
+                    key: "pelican_app_api_key".to_string(),
+                    value: json!("plcn_new_app_key"),
+                },
+                SettingEntry {
+                    key: "pelican_client_api_key".to_string(),
+                    value: json!("plcn_new_client_key"),
+                },
+            ])
+            .unwrap(),
+            false
+        );
     }
 }

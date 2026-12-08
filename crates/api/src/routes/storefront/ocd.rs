@@ -21,7 +21,7 @@ use vaultscope_connectors::ocd_engine::{
 };
 use vaultscope_db::models::{
     OcdAppTemplate, OcdDomain, OcdDomainAddon, OcdGroup, OcdMigration, OcdTargetNode, Product,
-    Service,
+    Service, ServiceStatus,
 };
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -45,11 +45,17 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_instance_databases, create_instance_database))
         .routes(routes!(reset_instance_database_password, delete_instance_database))
         .routes(routes!(list_ocd_domains, create_ocd_domain))
-        .routes(routes!(ocd_ingress_sync))
-        .routes(routes!(ocd_tls_ask))
         .routes(routes!(verify_ocd_domain, delete_ocd_domain))
         .routes(routes!(create_ocd_domain_addon_payment_intent))
         .routes(routes!(activate_ocd_domain_addon, cancel_ocd_domain_addon))
+}
+
+/// Internal proxy sync & On-Demand TLS `ask` routes (`GET /api/storefront/ocd/domains/{ingress-sync,tls-ask}`).
+/// Mounted separately from the storefront 120/min customer limiter so unauthenticated SNI floods cannot starve TLS/ingress.
+pub fn ingress_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(ocd_ingress_sync))
+        .routes(routes!(ocd_tls_ask))
 }
 
 #[derive(Deserialize, Default, IntoParams)]
@@ -173,7 +179,7 @@ pub(crate) fn check_product_specs_meet_ocd_template(
     Ok(())
 }
 
-fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
+pub(crate) fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
     let key = raw_key.trim();
     if key.is_empty() || key.len() > 64 {
         return true;
@@ -192,6 +198,8 @@ fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
     if matches!(
         upper.as_str(),
         "OCD_APP_SLUG"
+            | "APP_IMAGE"
+            | "STARTUP_COMMAND"
             | "DOCKER_HOST"
             | "DOCKER_TLS_VERIFY"
             | "DOCKER_CERT_PATH"
@@ -211,6 +219,186 @@ fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
         || upper.starts_with("ALLOCATION_")
         || upper.starts_with("NODE_")
         || upper.starts_with("PELICAN_")
+}
+
+/// Validates and sanitizes customer-supplied `config.env` maps for initial OCD order creation.
+pub(crate) fn sanitize_ocd_order_env(
+    raw_env: Option<&Value>,
+    template: Option<&OcdAppTemplate>,
+    allow_custom_keys: bool,
+) -> Result<serde_json::Map<String, Value>, ApiError> {
+    let mut sanitized = serde_json::Map::new();
+    let Some(env_val) = raw_env else {
+        return Ok(sanitized);
+    };
+    let env_obj = env_val.as_object().ok_or_else(|| {
+        ApiError::BadRequest("OCD environment config must be a JSON object.".into())
+    })?;
+    if env_obj.len() > 64 {
+        return Err(ApiError::BadRequest(
+            "Maximum of 64 environment variables per container allowed.".into(),
+        ));
+    }
+
+    let mut allowed_schema_keys: HashSet<String> = HashSet::new();
+    if let Some(tpl) = template {
+        if let Some(arr) = tpl.env_schema.as_array() {
+            for item in arr {
+                if let Some(k) = item
+                    .get("key")
+                    .or_else(|| item.get("env_variable"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    allowed_schema_keys.insert(k.to_string());
+                }
+            }
+        }
+    }
+
+    for (raw_k, raw_v) in env_obj {
+        let key = raw_k.trim();
+        if is_disallowed_ocd_env_key(key) {
+            return Err(ApiError::BadRequest(format!(
+                "Environment variable '{}' is reserved or invalid.",
+                key
+            )));
+        }
+        let val_str = match raw_v {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "Environment variable '{}' must be a scalar value.",
+                    key
+                )));
+            }
+        };
+        if val_str.len() > 8192 {
+            return Err(ApiError::BadRequest(format!(
+                "Value for environment variable '{}' exceeds 8192 characters.",
+                key
+            )));
+        }
+        if !allow_custom_keys && !allowed_schema_keys.is_empty() && !allowed_schema_keys.contains(key)
+        {
+            return Err(ApiError::BadRequest(format!(
+                "Environment variable '{}' is not defined in the selected application template schema.",
+                key
+            )));
+        }
+        sanitized.insert(key.to_string(), Value::String(val_str));
+    }
+
+    Ok(sanitized)
+}
+
+/// Validates a customer-supplied `target_port` strictly against the non-privileged ports
+/// actually allocated to the OCD service (`1024..=65535`).
+pub(crate) fn collect_stored_ocd_ports(srv: &Service) -> Vec<i32> {
+    let mut allocated_ports = Vec::new();
+    if let Some(p) = srv
+        .config
+        .get("raw_response")
+        .and_then(|r| r.get("assigned_port"))
+        .and_then(|v| v.as_i64())
+        .and_then(|p| i32::try_from(p).ok())
+    {
+        if (1024..=65535).contains(&p) && !allocated_ports.contains(&p) {
+            allocated_ports.push(p);
+        }
+    }
+    if let Some(p) = srv
+        .ip
+        .split_once(':')
+        .and_then(|(_, port)| port.parse::<i32>().ok())
+    {
+        if (1024..=65535).contains(&p) && !allocated_ports.contains(&p) {
+            allocated_ports.push(p);
+        }
+    }
+    if let Some(p) = srv
+        .hostname
+        .split_once(':')
+        .and_then(|(_, port)| port.parse::<i32>().ok())
+    {
+        if (1024..=65535).contains(&p) && !allocated_ports.contains(&p) {
+            allocated_ports.push(p);
+        }
+    }
+    allocated_ports
+}
+
+pub(crate) fn select_authoritative_ocd_ports(
+    live_ports: Option<Vec<i32>>,
+    stored_ports: Vec<i32>,
+) -> Vec<i32> {
+    live_ports.unwrap_or(stored_ports)
+}
+
+pub(crate) fn resolve_verified_ocd_target_port(
+    allocated_ports: &[i32],
+    requested_port: Option<i32>,
+) -> Result<i32, ApiError> {
+    let valid_ports: Vec<i32> = allocated_ports
+        .iter()
+        .copied()
+        .filter(|p| (1024..=65535).contains(p))
+        .collect();
+    let Some(&default_port) = valid_ports.first() else {
+        return Err(ApiError::BadRequest(
+            "This OCD instance does not have an assigned container port yet. Please wait for provisioning to complete."
+                .into(),
+        ));
+    };
+    match requested_port {
+        Some(p) if valid_ports.contains(&p) => Ok(p),
+        Some(_) => Err(ApiError::BadRequest(
+            "Requested target_port is not allocated to this OCD instance.".into(),
+        )),
+        None => Ok(default_port),
+    }
+}
+
+async fn require_running_ocd_service(
+    db: &sqlx::PgPool,
+    service_id: Uuid,
+    customer_id: Uuid,
+) -> Result<(Service, Product), ApiError> {
+    let srv: Service = sqlx::query_as(
+        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
+    )
+    .bind(service_id)
+    .bind(customer_id)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+
+    let product: Product = sqlx::query_as("SELECT * FROM products WHERE id = $1")
+        .bind(srv.product_id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("Associated product plan not found".into()))?;
+
+    let is_ocd_service = matches!(product.category.to_lowercase().as_str(), "odp" | "ocd")
+        || product.provider == "ocd_engine"
+        || (srv.ocd_template_slug.is_some() && srv.ocd_target_node_id.is_some());
+    if !is_ocd_service {
+        return Err(ApiError::BadRequest(
+            "Operation is only supported for OCD container instances.".into(),
+        ));
+    }
+
+    if srv.status != ServiceStatus::Running {
+        return Err(ApiError::BadRequest(
+            "OCD instance must be running to perform this action.".into(),
+        ));
+    }
+
+    Ok((srv, product))
 }
 
 /// Publicly accessible Docker App Store catalog with SPDX license & compliance metadata.
@@ -443,7 +631,21 @@ pub(crate) async fn create_group(
     if let Some(ref sids) = payload.service_ids {
         for sid in sids {
             sqlx::query(
-                "UPDATE services SET ocd_group_id = $1, ocd_target_node_id = COALESCE($2, ocd_target_node_id), updated_at = now() WHERE id = $3 AND customer_id = $4",
+                r#"UPDATE services
+                   SET ocd_group_id = $1,
+                       ocd_target_node_id = COALESCE($2, ocd_target_node_id),
+                       updated_at = now()
+                   WHERE id = $3
+                     AND customer_id = $4
+                     AND status != 'terminated'::service_status
+                     AND (
+                         (services.ocd_template_slug IS NOT NULL AND services.ocd_target_node_id IS NOT NULL)
+                         OR EXISTS (
+                             SELECT 1 FROM products p
+                             WHERE p.id = services.product_id
+                               AND (p.provider = 'ocd_engine' OR LOWER(p.category) IN ('odp', 'ocd'))
+                         )
+                     )"#,
             )
             .bind(group.id)
             .bind(payload.target_node_id)
@@ -1392,7 +1594,17 @@ pub(crate) async fn assign_service_group(
         r#"UPDATE services
            SET ocd_group_id = $1,
                updated_at = now()
-           WHERE id = $2 AND customer_id = $3
+           WHERE id = $2
+             AND customer_id = $3
+             AND status != 'terminated'::service_status
+             AND (
+                 (services.ocd_template_slug IS NOT NULL AND services.ocd_target_node_id IS NOT NULL)
+                 OR EXISTS (
+                     SELECT 1 FROM products p
+                     WHERE p.id = services.product_id
+                       AND (p.provider = 'ocd_engine' OR LOWER(p.category) IN ('odp', 'ocd'))
+                 )
+             )
            RETURNING *"#,
     )
     .bind(payload.group_id)
@@ -1433,30 +1645,7 @@ pub(crate) async fn update_instance_env(
         ));
     }
 
-    let existing: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
-
-    let product: Product = sqlx::query_as("SELECT * FROM products WHERE id = $1")
-        .bind(existing.product_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::BadRequest("Associated product plan not found".into()))?;
-
-    let is_ocd_service = matches!(product.category.to_lowercase().as_str(), "odp" | "ocd")
-        || product.provider == "ocd_engine"
-        || existing.ocd_template_slug.is_some()
-        || existing.ocd_target_node_id.is_some();
-    if !is_ocd_service {
-        return Err(ApiError::BadRequest(
-            "Environment updates are only supported for OCD container instances.".into(),
-        ));
-    }
+    let (existing, product) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let is_byo_vps = existing.ocd_target_node_id.is_some() && product.provider != "ocd_engine";
 
@@ -1735,14 +1924,7 @@ pub(crate) async fn get_instance_logs(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let container = if !srv.provider_resource_id.is_empty() {
         srv.provider_resource_id.clone()
@@ -1864,14 +2046,7 @@ pub(crate) async fn reinstall_pelican_instance(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
@@ -1963,14 +2138,7 @@ pub(crate) async fn create_instance_database(
     Path(id): Path<Uuid>,
     Json(payload): Json<CreateInstanceDatabasePayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let db_name: String = payload
         .database
@@ -2062,14 +2230,7 @@ pub(crate) async fn reset_instance_database_password(
     State(state): State<AppState>,
     Path((id, db_id)): Path<(Uuid, i64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
@@ -2102,14 +2263,7 @@ pub(crate) async fn delete_instance_database(
     State(state): State<AppState>,
     Path((id, db_id)): Path<(Uuid, i64)>,
 ) -> Result<Json<Value>, ApiError> {
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2",
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
@@ -2155,14 +2309,13 @@ async fn count_customer_active_ocd_services(
     let count: i64 = sqlx::query_scalar(
         r#"SELECT COUNT(*)
            FROM services s
-           LEFT JOIN products p ON s.product_id = p.id
+           JOIN products p ON s.product_id = p.id
            WHERE s.customer_id = $1
              AND s.status != 'terminated'::service_status
              AND (
                  LOWER(COALESCE(p.category, '')) IN ('odp', 'ocd')
                  OR COALESCE(p.provider, '') = 'ocd_engine'
-                 OR s.ocd_template_slug IS NOT NULL
-                 OR s.ocd_group_id IS NOT NULL
+                 OR (s.ocd_template_slug IS NOT NULL AND s.ocd_target_node_id IS NOT NULL)
              )"#,
     )
     .bind(customer_id)
@@ -2745,15 +2898,8 @@ pub(crate) async fn create_ocd_domain(
     State(state): State<AppState>,
     Json(payload): Json<CreateOcdDomainPayload>,
 ) -> Result<Json<OcdDomain>, ApiError> {
-    // 1. Verify the target OCD service belongs to this customer
-    let srv: Service = sqlx::query_as(
-        "SELECT * FROM services WHERE id = $1 AND customer_id = $2 AND status != 'terminated'::service_status",
-    )
-    .bind(payload.service_id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("Target OCD instance not found".into()))?;
+    // 1. Verify the target service belongs to this customer, is an OCD product, and is actively running
+    let (srv, _product) = require_running_ocd_service(&state.db, payload.service_id, auth.0.sub).await?;
 
     let dtype = payload.domain_type.trim().to_ascii_lowercase();
     if dtype != "vaultscope_subdomain" && dtype != "custom_domain" {
@@ -2882,23 +3028,41 @@ pub(crate) async fn create_ocd_domain(
         fqdn
     };
 
-    // 4. Determine default container port from service allocation or payload
-    let default_allocated_port = srv
-        .config
-        .get("raw_response")
-        .and_then(|r| r.get("assigned_port"))
-        .and_then(|v| v.as_i64())
-        .map(|p| p as i32)
-        .or_else(|| {
-            srv.hostname
-                .split_once(':')
-                .and_then(|(_, p)| p.parse::<i32>().ok())
-        })
-        .unwrap_or(80);
-    let target_port = payload
-        .target_port
-        .unwrap_or(default_allocated_port)
-        .clamp(1, 65535);
+    // 4. Derive and verify target container port from live Pelican allocations when available,
+    //    ignoring stale DB-cached ports if Pelican reports the server's current allocations.
+    let stored_ports = collect_stored_ocd_ports(&srv);
+    let live_ports = if engine.is_live_pelican() {
+        if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
+            if let Ok(p_srv) = engine.get_server(pid).await {
+                if let Some(alloc_id) = p_srv.allocation {
+                    match engine.list_node_allocations(p_srv.node).await {
+                        Ok(allocs) => {
+                            let mut ports = Vec::new();
+                            if let Some(alloc) = allocs.into_iter().find(|a| a.id == alloc_id) {
+                                if let Ok(p) = i32::try_from(alloc.port) {
+                                    if (1024..=65535).contains(&p) {
+                                        ports.push(p);
+                                    }
+                                }
+                            }
+                            Some(ports)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    Some(Vec::new())
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let allocated_ports = select_authoritative_ocd_ports(live_ports, stored_ports);
+    let target_port = resolve_verified_ocd_target_port(&allocated_ports, payload.target_port)?;
 
     // 5. Generate high-entropy CSPRNG verification token (32 chars = ~190 bits of entropy)
     let token_secret = vaultscope_common::crypto::generate_random_secret(32).to_ascii_lowercase();
@@ -3088,27 +3252,54 @@ pub(crate) async fn verify_ocd_domain(
 
     let expected_cname_target = format!("fsn1.{}", engine.base_domain);
 
-    let (verified, dns_observations) = if dom.domain_type == "vaultscope_subdomain" {
-        // Explicit verification step for VaultScope Subdomain (`<prefix>.vaultscope.dev` -> `fsn1.vaultscope.dev:<port>`)
-        (
-            true,
-            vec![
-                format!("Subdomain {} verified under VaultScope DNS zone ({})", dom.domain, engine.base_domain),
-                format!("Ingress route bound to {}", dom.routing_target),
-            ],
-        )
-    } else {
-        // Live DNS-over-HTTPS verification for Custom Domain (`TXT _vaultscope-challenge.<domain>` + `CNAME`/`A`)
-        let (dns_ok, obs) = engine
-            .verify_custom_domain_dns(
-                &dom.domain,
-                &dom.verification_record_name,
-                &dom.verification_record_value,
-                &expected_cname_target,
-            )
-            .await;
-        (dns_ok, obs)
-    };
+    let (verified, dns_observations, mut newly_cf_id): (bool, Vec<String>, Option<String>) =
+        if dom.domain_type == "vaultscope_subdomain" {
+            if dom.dns_verified && dom.cloudflare_record_id.is_some() {
+                (
+                    true,
+                    vec![
+                        format!("Subdomain {} verified under VaultScope DNS zone ({})", dom.domain, engine.base_domain),
+                        format!("Ingress route bound to {}", dom.routing_target),
+                    ],
+                    None,
+                )
+            } else {
+                match engine.upsert_cloudflare_subdomain_record(&dom.domain).await {
+                    Ok(Some(cf_id)) => (
+                        true,
+                        vec![
+                            format!("Subdomain {} synced to Cloudflare DNS ({})", dom.domain, engine.base_domain),
+                            format!("Ingress route bound to {}", dom.routing_target),
+                        ],
+                        Some(cf_id),
+                    ),
+                    Ok(None) => (
+                        false,
+                        vec!["Cloudflare DNS token is not configured for subdomain verification.".into()],
+                        None,
+                    ),
+                    Err(err) => {
+                        tracing::warn!(domain = %dom.domain, "Cloudflare DNS upsert failed during verify: {err}");
+                        (
+                            false,
+                            vec![format!("Cloudflare DNS provisioning failed for {}.", dom.domain)],
+                            None,
+                        )
+                    }
+                }
+            }
+        } else {
+            // Live DNS-over-HTTPS verification for Custom Domain (`TXT _vaultscope-challenge.<domain>` + `CNAME`/`A`)
+            let (dns_ok, obs) = engine
+                .verify_custom_domain_dns(
+                    &dom.domain,
+                    &dom.verification_record_name,
+                    &dom.verification_record_value,
+                    &expected_cname_target,
+                )
+                .await;
+            (dns_ok, obs, None)
+        };
 
     if !verified {
         let updated: OcdDomain = sqlx::query_as(
@@ -3149,6 +3340,7 @@ pub(crate) async fn verify_ocd_domain(
         r#"UPDATE ocd_domains
            SET dns_verified = true,
                tls_status = 'active',
+               cloudflare_record_id = COALESCE($2, cloudflare_record_id),
                verified_at = COALESCE(verified_at, now()),
                last_checked_at = now(),
                updated_at = now()
@@ -3156,6 +3348,7 @@ pub(crate) async fn verify_ocd_domain(
            RETURNING *"#,
     )
     .bind(dom.id)
+    .bind(newly_cf_id.take())
     .fetch_one(&state.db)
     .await?;
 
@@ -3281,7 +3474,6 @@ where
 #[derive(Deserialize, Default, IntoParams)]
 pub(crate) struct TlsAskQuery {
     domain: Option<String>,
-    token: Option<String>,
 }
 
 fn verify_sync_secret(provided: &str, expected: &str) -> bool {
@@ -3290,7 +3482,7 @@ fn verify_sync_secret(provided: &str, expected: &str) -> bool {
     a.len() == b.len() && bool::from(a.ct_eq(b))
 }
 
-fn extract_ingress_token_from_headers<'a>(headers: &'a HeaderMap) -> Option<&'a str> {
+fn extract_ingress_token_from_headers(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("x-ingress-token")
         .and_then(|v| v.to_str().ok())
@@ -3345,7 +3537,22 @@ pub(crate) async fn ocd_ingress_sync(
            FROM ocd_domains d
            JOIN services s ON s.id = d.service_id
            WHERE d.dns_verified = true
-             AND s.status != 'terminated'::service_status
+             AND s.status = 'running'::service_status
+             AND (
+                 d.domain_type != 'custom_domain'
+                 OR EXISTS (
+                     SELECT 1 FROM ocd_domain_addons a
+                     WHERE a.customer_id = d.customer_id AND LOWER(a.status) = 'active'
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM partner_addon_grants g
+                     JOIN services gs ON gs.id = g.service_id
+                     WHERE g.customer_id = d.customer_id
+                       AND g.addon_type = 'ocd_domain'
+                       AND g.expires_at > now()
+                       AND gs.status != 'terminated'::service_status
+                 )
+             )
            ORDER BY d.domain ASC"#,
     )
     .fetch_all(&state.db)
@@ -3400,7 +3607,7 @@ pub(crate) async fn ocd_ingress_sync(
 }
 
 /// On-Demand TLS `ask` check endpoint for Caddy on the Wings edge proxy (`200` if verified, `403` otherwise).
-/// Requires `OCD_INGRESS_SYNC_TOKEN` via `X-Ingress-Token`, Bearer header, or `?token=`.
+/// Requires `OCD_INGRESS_SYNC_TOKEN` via `X-Ingress-Token` or Bearer header.
 #[utoipa::path(
     get,
     path = "/domains/tls-ask",
@@ -3416,9 +3623,7 @@ pub(crate) async fn ocd_tls_ask(
     let Some(expected) = state.config.ocd_ingress_sync_token(Some(&state.db)).await else {
         return Err(ApiError::Unauthorized);
     };
-    let provided = extract_ingress_token_from_headers(&headers)
-        .or_else(|| query.token.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-    let Some(provided) = provided else {
+    let Some(provided) = extract_ingress_token_from_headers(&headers) else {
         return Err(ApiError::Unauthorized);
     };
     if !verify_sync_secret(provided, &expected) {
@@ -3434,7 +3639,22 @@ pub(crate) async fn ocd_tls_ask(
            JOIN services s ON s.id = d.service_id
            WHERE LOWER(d.domain) = LOWER($1)
              AND d.dns_verified = true
-             AND s.status != 'terminated'::service_status
+             AND s.status = 'running'::service_status
+             AND (
+                 d.domain_type != 'custom_domain'
+                 OR EXISTS (
+                     SELECT 1 FROM ocd_domain_addons a
+                     WHERE a.customer_id = d.customer_id AND LOWER(a.status) = 'active'
+                 )
+                 OR EXISTS (
+                     SELECT 1 FROM partner_addon_grants g
+                     JOIN services gs ON gs.id = g.service_id
+                     WHERE g.customer_id = d.customer_id
+                       AND g.addon_type = 'ocd_domain'
+                       AND g.expires_at > now()
+                       AND gs.status != 'terminated'::service_status
+                 )
+             )
            LIMIT 1"#,
     )
     .bind(&domain)
@@ -3543,10 +3763,47 @@ mod tests {
         assert!(check_product_specs_meet_ocd_template(&pro_prod, &heavy_app).is_ok());
 
         assert!(is_disallowed_ocd_env_key("OCD_APP_SLUG"));
+        assert!(is_disallowed_ocd_env_key("APP_IMAGE"));
+        assert!(is_disallowed_ocd_env_key("STARTUP_COMMAND"));
         assert!(is_disallowed_ocd_env_key("LD_PRELOAD"));
         assert!(is_disallowed_ocd_env_key("P_SERVER_UUID"));
         assert!(is_disallowed_ocd_env_key("VAULTSCOPE_SECRET"));
         assert!(is_disallowed_ocd_env_key("BAD KEY"));
         assert!(!is_disallowed_ocd_env_key("POSTGRES_PASSWORD"));
+    }
+
+    #[test]
+    fn test_resolve_verified_ocd_target_port_blocks_arbitrary_ports() {
+        assert_eq!(resolve_verified_ocd_target_port(&[3005], None).unwrap(), 3005);
+        assert_eq!(resolve_verified_ocd_target_port(&[3005, 3006], Some(3006)).unwrap(), 3006);
+        // Reject unallocated / privileged / cross-tenant ports
+        assert!(resolve_verified_ocd_target_port(&[3005], Some(2019)).is_err());
+        assert!(resolve_verified_ocd_target_port(&[3005], Some(8080)).is_err());
+        assert!(resolve_verified_ocd_target_port(&[3005], Some(22)).is_err());
+        // Reject when no non-privileged allocated port exists
+        assert!(resolve_verified_ocd_target_port(&[], None).is_err());
+        assert!(resolve_verified_ocd_target_port(&[80, 443], Some(80)).is_err());
+    }
+
+    #[test]
+    fn live_pelican_ports_override_stale_stored_db_ports() {
+        let authoritative = select_authoritative_ocd_ports(Some(vec![4012]), vec![3005]);
+        assert_eq!(authoritative, vec![4012]);
+        assert_eq!(
+            resolve_verified_ocd_target_port(&authoritative, Some(4012)).unwrap(),
+            4012
+        );
+        assert!(resolve_verified_ocd_target_port(&authoritative, Some(3005)).is_err());
+
+        // Empty authoritative live result also rejects stale stored DB port
+        let empty_live = select_authoritative_ocd_ports(Some(vec![]), vec![3005]);
+        assert!(resolve_verified_ocd_target_port(&empty_live, Some(3005)).is_err());
+
+        // Only when live Pelican wasn't queried does stored DB list serve as fallback
+        let fallback = select_authoritative_ocd_ports(None, vec![3005]);
+        assert_eq!(
+            resolve_verified_ocd_target_port(&fallback, Some(3005)).unwrap(),
+            3005
+        );
     }
 }

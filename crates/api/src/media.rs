@@ -218,8 +218,29 @@ pub async fn validate_and_save_ticket_attachment(
     save_optimized_image(data, "tickets", 2048).await
 }
 
-/// Validates a ticket attachment URL, permitting only `/uploads/...`, `https://...`,
-/// or `http://...` and explicitly rejecting scriptable/dangerous schemes.
+/// Extracts the safe stored filename if `raw_url` points to `/uploads/tickets/<filename>`
+/// or `/api/uploads/tickets/<filename>`.
+pub fn extract_ticket_attachment_filename(raw_url: &str) -> Option<&str> {
+    let trimmed = raw_url.trim();
+    let filename = trimmed
+        .strip_prefix("/uploads/tickets/")
+        .or_else(|| trimmed.strip_prefix("/api/uploads/tickets/"))?;
+    if !filename.is_empty()
+        && filename.len() <= 128
+        && !filename.starts_with('.')
+        && !filename.contains("..")
+        && filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        Some(filename)
+    } else {
+        None
+    }
+}
+
+/// Validates a ticket attachment URL, restricting ticket attachments strictly to
+/// local `/uploads/tickets/<filename>` or `/api/uploads/tickets/<filename>` paths.
 pub fn validate_attachment_url(raw_url: &str) -> Result<String, ApiError> {
     if raw_url.chars().any(|c| c.is_control()) {
         return Err(ApiError::BadRequest(
@@ -234,53 +255,18 @@ pub fn validate_attachment_url(raw_url: &str) -> Result<String, ApiError> {
         ));
     }
 
-    let lower = url.to_ascii_lowercase();
-    for dangerous in [
-        "javascript:",
-        "data:",
-        "vbscript:",
-        "file:",
-        "blob:",
-        "about:",
-    ] {
-        if lower.starts_with(dangerous) {
-            return Err(ApiError::BadRequest(
-                "Disallowed URI scheme in attachment URL".into(),
-            ));
-        }
-    }
-
-    if url.starts_with("/uploads/") {
-        if url.starts_with("//")
-            || url.contains("..")
-            || url.contains('\\')
-            || url.len() <= "/uploads/".len()
-        {
-            return Err(ApiError::BadRequest(
-                "Invalid local attachment upload path".into(),
-            ));
-        }
-        return Ok(url.to_string());
-    }
-
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        let parsed = reqwest::Url::parse(url).map_err(|_| {
-            ApiError::BadRequest("Invalid HTTP(S) attachment URL".into())
-        })?;
-        if (parsed.scheme() != "https" && parsed.scheme() != "http")
-            || parsed.host_str().is_none()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return Err(ApiError::BadRequest(
-                "Invalid HTTP(S) attachment URL".into(),
-            ));
-        }
-        return Ok(url.to_string());
+    if let Some(filename) = extract_ticket_attachment_filename(url) {
+        let canonical = if url.starts_with("/api/uploads/tickets/") {
+            format!("/api/uploads/tickets/{filename}")
+        } else {
+            format!("/uploads/tickets/{filename}")
+        };
+        return Ok(canonical);
     }
 
     Err(ApiError::BadRequest(
-        "Attachment URL must start with https://, http://, or /uploads/".into(),
+        "Attachment URL must reference a local /uploads/tickets/ or /api/uploads/tickets/ upload"
+            .into(),
     ))
 }
 

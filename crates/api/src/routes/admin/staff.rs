@@ -32,7 +32,7 @@ pub fn ensure_role_assignable(
 
 /// Reserved role names that `check_permission` treats as implicit superusers.
 /// Only callers holding the `"*"` wildcard may create, rename to, or modify such roles.
-fn ensure_role_name_allowed(caller_perms: &[String], name: &str) -> Result<(), ApiError> {
+pub(crate) fn ensure_role_name_allowed(caller_perms: &[String], name: &str) -> Result<(), ApiError> {
     let n = name.trim();
     let reserved = n.eq_ignore_ascii_case("Owner") || n.eq_ignore_ascii_case("Super Admin");
     if reserved && !caller_perms.iter().any(|p| p == "*") {
@@ -73,7 +73,7 @@ async fn ensure_unique_staff_email(
     Ok(())
 }
 
-async fn fetch_caller_permissions(
+pub(crate) async fn fetch_caller_permissions(
     db: &sqlx::PgPool,
     staff_id: Uuid,
 ) -> Result<Vec<String>, ApiError> {
@@ -475,11 +475,23 @@ pub(crate) async fn create_staff(
         .fetch_optional(&state.db)
         .await?
         .ok_or_else(|| ApiError::BadRequest("Invalid role_id".into()))?;
+    ensure_role_name_allowed(&caller_perms, &target_role.name)?;
     ensure_role_assignable(&caller_perms, &target_role.permissions)?;
 
     validate_required_string(&payload.username, "Username")?;
     let email = payload.email.trim().to_string();
     validate_email(&email)?;
+
+    if let Some(ref raw_ext) = payload.external_id {
+        let trimmed = raw_ext.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("customer_") || lower.starts_with("local_") {
+            return Err(ApiError::BadRequest(
+                "Reserved external_id prefixes ('customer_', 'local_') are managed by the server."
+                    .into(),
+            ));
+        }
+    }
 
     // If a VaultScope customer account with this email exists, share its credentials & 2FA
     let linked_customer: Option<(Uuid, Option<String>, bool, bool, Option<String>)> =
@@ -493,34 +505,76 @@ pub(crate) async fn create_staff(
         .fetch_optional(&state.db)
         .await?;
 
-    let ext_id = payload
+    if let Some((cid, _, _, _, _)) = linked_customer {
+        crate::routes::admin::customers::ensure_caller_can_touch_customer_staff_link(
+            &state.db,
+            auth.0.sub,
+            cid,
+            &email,
+            false,
+        )
+        .await?;
+    }
+
+    let custom_ext_id = payload
         .external_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| linked_customer.as_ref().map(|(cid, _, _, _, _)| format!("customer_{cid}")))
-        .unwrap_or_else(|| format!("local_{}", Uuid::now_v7()));
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     let explicit_password_hash = match payload.password {
         Some(pw) if !pw.is_empty() => Some(hash_staff_password(pw).await?),
         _ => None,
     };
 
-    let (password_hash, email_verified, mfa_enabled, totp_secret) =
+    let mut tx = state.db.begin().await?;
+
+    let (ext_id, password_hash, email_verified, mfa_enabled, totp_secret) =
         if let Some((cid, cust_pw, cust_verified, cust_2fa, cust_totp)) = linked_customer {
             if let Some(ref new_hash) = explicit_password_hash {
-                let _ = sqlx::query("UPDATE customers SET password_hash = COALESCE(password_hash, $1), updated_at = now() WHERE id = $2")
-                    .bind(new_hash)
-                    .bind(cid)
-                    .execute(&state.db)
-                    .await;
+                sqlx::query(
+                    "UPDATE customers
+                     SET password_hash = COALESCE(password_hash, $1), updated_at = now()
+                     WHERE id = $2",
+                )
+                .bind(new_hash)
+                .bind(cid)
+                .execute(&mut *tx)
+                .await?;
             }
             (
+                custom_ext_id.unwrap_or_else(|| format!("customer_{cid}")),
                 explicit_password_hash.or(cust_pw),
                 cust_verified,
                 cust_2fa,
                 cust_totp,
             )
         } else {
-            (explicit_password_hash, false, false, None)
+            // Auto-provision a verified paired customer account so staff can enroll mandatory
+            // TOTP MFA at /dashboard/profile/mfa without weakening public registration rules.
+            let cid = Uuid::now_v7();
+            let full_name = format!("{} {}", payload.first_name.trim(), payload.last_name.trim())
+                .trim()
+                .to_string();
+            let cust_ext_id = format!("staff_{cid}");
+            sqlx::query(
+                "INSERT INTO customers (id, external_id, name, email, password_hash, email_verified, two_factor_enabled)
+                 VALUES ($1, $2, $3, $4, $5, true, false)",
+            )
+            .bind(cid)
+            .bind(&cust_ext_id)
+            .bind(&full_name)
+            .bind(&email)
+            .bind(explicit_password_hash.as_deref())
+            .execute(&mut *tx)
+            .await?;
+
+            (
+                custom_ext_id.unwrap_or_else(|| format!("customer_{cid}")),
+                explicit_password_hash,
+                true,
+                false,
+                None,
+            )
         };
 
     let staff: Staff = sqlx::query_as(
@@ -539,8 +593,10 @@ pub(crate) async fn create_staff(
     .bind(password_hash)
     .bind(mfa_enabled)
     .bind(totp_secret)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+
+    tx.commit().await?;
 
     Ok(Json(staff))
 }
@@ -588,6 +644,7 @@ pub(crate) async fn update_staff(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::Forbidden)?;
+    ensure_role_name_allowed(&caller_perms, &existing_role.name)?;
     ensure_role_assignable(&caller_perms, &existing_role.permissions)?;
 
     if let Some(new_role_id) = payload.role_id {
@@ -599,6 +656,7 @@ pub(crate) async fn update_staff(
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| ApiError::BadRequest("Invalid role_id".into()))?;
+        ensure_role_name_allowed(&caller_perms, &target_role.name)?;
         ensure_role_assignable(&caller_perms, &target_role.permissions)?;
     }
 
@@ -665,7 +723,7 @@ pub(crate) async fn update_staff(
 
     if let Some(ref new_hash) = password_hash {
         let _ = sqlx::query(
-            "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE LOWER(email) = LOWER($2) OR ('customer_' || id::text) = $3",
+            "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $3 OR (LOWER(email) = LOWER($2) AND email_verified = true)",
         )
         .bind(new_hash)
         .bind(&staff.email)
@@ -694,10 +752,8 @@ pub(crate) async fn delete_staff(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<()>, ApiError> {
-    if crate::middleware::rbac::check_permission(&auth, &state, "staff.delete").await.is_err()
-        && crate::middleware::rbac::check_permission(&auth, &state, "accounts.delete").await.is_err()
-    {
-        crate::require_permission!(auth, state, "staff.manage");
+    if crate::middleware::rbac::check_permission(&auth, &state, "staff.delete").await.is_err() {
+        crate::require_permission!(auth, state, "accounts.delete");
     }
 
     if id == auth.0.sub {
@@ -716,6 +772,7 @@ pub(crate) async fn delete_staff(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::Forbidden)?;
+    ensure_role_name_allowed(&caller_perms, &target_role.name)?;
     ensure_role_assignable(&caller_perms, &target_role.permissions)?;
 
     let result = sqlx::query("DELETE FROM staff WHERE id = $1")
@@ -851,6 +908,7 @@ pub(crate) async fn upload_avatar(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::Forbidden)?;
+        ensure_role_name_allowed(&caller_perms, &target_role.name)?;
         ensure_role_assignable(&caller_perms, &target_role.permissions)?;
     }
 

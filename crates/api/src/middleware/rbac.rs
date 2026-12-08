@@ -45,7 +45,7 @@ pub fn permission_satisfies(held_permissions: &[String], required_perm: &str) ->
             has("tickets.manage")
         }
         "forms.manage" => has("products.manage"),
-        "customers.impersonate" => has("customers.manage") || has("customers.edit"),
+        "customers.impersonate" => has("customers.manage"),
         "customers.delete" => has("accounts.delete"),
         "staff.delete" => has("accounts.delete"),
         "staff.view" => has("staff.manage") || has("rbac.manage"),
@@ -79,10 +79,7 @@ pub async fn check_permission(
         .await?
         .ok_or(ApiError::Forbidden)?;
 
-    if role.name.eq_ignore_ascii_case("Owner")
-        || role.name.eq_ignore_ascii_case("Super Admin")
-        || permission_satisfies(&role.permissions, required_perm)
-    {
+    if permission_satisfies(&role.permissions, required_perm) {
         return Ok(());
     }
 

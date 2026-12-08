@@ -96,9 +96,16 @@ async fn get_stripe_key(state: &AppState) -> Result<String, ApiError> {
             .fetch_optional(&state.db)
             .await?;
 
-    let stripe_key = stripe_key_val
+    let stripe_key_raw = stripe_key_val
         .and_then(|v| v.as_str().map(|s| s.to_string()))
         .ok_or_else(|| ApiError::Internal("Stripe key not configured".into()))?;
+    let stripe_key = crate::routes::admin::settings::decrypt_setting_secret(
+        &state.config.encryption_key_bytes(),
+        &stripe_key_raw,
+    );
+    if stripe_key.is_empty() {
+        return Err(ApiError::Internal("Stripe key not configured".into()));
+    }
 
     Ok(stripe_key)
 }

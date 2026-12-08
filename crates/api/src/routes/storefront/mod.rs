@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod api_keys;
 pub mod billing;
 pub mod blog;
 pub mod catalog;
@@ -14,13 +15,89 @@ pub mod profile;
 pub mod services;
 pub mod tickets;
 
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header::AUTHORIZATION, Request};
+use axum::middleware::Next;
+use axum::response::Response;
 use utoipa_axum::router::OpenApiRouter;
 
+use crate::auth::{
+    is_api_key_authorized, permissions, is_impersonated_route_allowed, is_impersonated_session, jwt,
+    verify_customer_api_key_db, Audience, AuthenticatedApiKey, CUSTOMER_API_KEY_PREFIX,
+};
+use crate::error::ApiError;
 use crate::state::AppState;
 
-pub fn routes() -> OpenApiRouter<AppState> {
+async fn api_key_scope_middleware(
+    State(state): State<AppState>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Result<Response, ApiError> {
+    let cached = req.extensions().get::<AuthenticatedApiKey>().cloned();
+    let verified = if let Some(v) = cached {
+        Some(v)
+    } else {
+        let token = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| t.starts_with(CUSTOMER_API_KEY_PREFIX))
+            .map(str::to_string);
+
+        if let Some(tok) = token {
+            let v = verify_customer_api_key_db(&state.db, &tok).await?;
+            req.extensions_mut().insert(v.clone());
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    if let Some(v) = verified {
+        let via_mcp = permissions::is_mcp_gateway_request(
+            req.headers()
+                .get(permissions::MCP_GATEWAY_HEADER)
+                .and_then(|h| h.to_str().ok()),
+        );
+        if !permissions::channel_allowed(&v.channels, via_mcp) {
+            return Err(ApiError::ForbiddenMsg(if via_mcp {
+                "This API key is not enabled for MCP. Enable the MCP channel on the key under Dashboard > API keys.".into()
+            } else {
+                "This API key is restricted to the VaultScope MCP server and cannot call the REST API directly.".into()
+            }));
+        }
+        if !is_api_key_authorized(req.method(), req.uri().path(), &v.scopes) {
+            return Err(ApiError::ForbiddenMsg(
+                "This API key does not have the permission required for this request.".into(),
+            ));
+        }
+    } else if let Some(tok) = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.starts_with(CUSTOMER_API_KEY_PREFIX))
+    {
+        if let Ok(claims) = jwt::verify(tok, &state.config.jwt_secret, Audience::Storefront) {
+            if is_impersonated_session(&claims)
+                && !is_impersonated_route_allowed(req.method(), req.uri().path())
+            {
+                return Err(ApiError::Forbidden);
+            }
+        }
+    }
+
+    Ok(next.run(req).await)
+}
+
+pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .nest("/activity", activity::routes())
+        .nest("/api-keys", api_keys::routes())
         .nest("/billing", billing::routes())
         .nest("/blog", blog::routes())
         .nest("/catalog", catalog::routes())
@@ -36,4 +113,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/profile", profile::routes())
         .nest("/services", services::routes())
         .nest("/tickets", tickets::routes())
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            api_key_scope_middleware,
+        ))
 }

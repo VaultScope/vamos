@@ -162,6 +162,14 @@ pub(crate) async fn create_ticket(
 
     let initial_attachments =
         crate::media::validate_ticket_attachments(payload.attachments.as_ref())?;
+    if initial_attachments
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        return Err(ApiError::BadRequest(
+            "Attachments must be uploaded after creating the ticket.".into(),
+        ));
+    }
 
     let ticket_id = Uuid::now_v7();
     let id_str = ticket_id.to_string();
@@ -286,6 +294,18 @@ pub(crate) async fn upload_attachment(
         )
         .await?;
 
+        sqlx::query(
+            r#"INSERT INTO ticket_attachments (id, filename, ticket_id, uploaded_by, uploaded_by_type, is_internal)
+               VALUES ($1, $2, $3, $4, $5::actor_type, false)"#,
+        )
+        .bind(processed.id)
+        .bind(&processed.filename)
+        .bind(id)
+        .bind(auth.0.sub)
+        .bind(ActorType::Customer)
+        .execute(&state.db)
+        .await?;
+
         return Ok(Json(AttachmentResponse {
             id: processed.id,
             filename: safe_filename,
@@ -333,6 +353,29 @@ pub(crate) async fn add_message(
     }
 
     let mut tx = state.db.begin().await?;
+
+    if let Some(items) = attachments.as_array() {
+        for item in items {
+            let fname = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(crate::media::extract_ticket_attachment_filename)
+                .ok_or_else(|| ApiError::BadRequest("Invalid ticket attachment reference".into()))?;
+            let owns_uploaded: bool = sqlx::query_scalar(
+                r#"SELECT EXISTS (
+                       SELECT 1 FROM ticket_attachments
+                       WHERE filename = $1 AND ticket_id = $2 AND is_internal = false
+                   )"#,
+            )
+            .bind(fname)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !owns_uploaded {
+                return Err(ApiError::Forbidden);
+            }
+        }
+    }
 
     let message: TicketMessage = sqlx::query_as(
         "INSERT INTO ticket_messages (id, ticket_id, author_id, author_type, content, internal, attachments)

@@ -612,7 +612,15 @@ async fn test_staff_mfa_and_customer_encrypted_totp_secret() {
         staff_email.clone(),
     )
     .unwrap();
-    let code = totp.generate_current().unwrap();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = totp.generate(now_secs);
+    let mut login_code = totp.generate(now_secs + 30);
+    if login_code == code {
+        login_code = totp.generate(now_secs.saturating_sub(30));
+    }
 
     let enable_resp = app
         .clone()
@@ -651,13 +659,31 @@ async fn test_staff_mfa_and_customer_encrypted_totp_secret() {
             .unwrap();
     assert_eq!(challenge_json["mfa_required"], true);
 
-    // 5. Staff login with valid TOTP code succeeds and updates last_login_ip
+    // 4b. Replaying the code used for MFA activation MUST fail (anti-replay)
+    let replay_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "email": staff_email.to_lowercase(), "password": pw, "audience": "admin", "totp_code": code })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Staff login with next-window valid TOTP code succeeds and updates last_login_ip
     let mut mfa_login_req = Request::builder()
         .method("POST")
         .uri("/api/auth/login")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(
-            json!({ "email": staff_email.to_lowercase(), "password": pw, "audience": "admin", "totp_code": code })
+            json!({ "email": staff_email.to_lowercase(), "password": pw, "audience": "admin", "totp_code": login_code })
                 .to_string(),
         ))
         .unwrap();
@@ -842,6 +868,7 @@ async fn test_ticket_attachment_access_control_and_headers() {
 
     let pub_filename = format!("att_pub_{owner_short}.webp");
     let int_filename = format!("att_int_{owner_short}.webp");
+    let orphan_filename = format!("att_orphan_{owner_short}.webp");
 
     // Create dummy files on disk under uploads/tickets
     let tickets_dir = vaultscope_api::media::get_uploads_root().join("tickets");
@@ -850,6 +877,9 @@ async fn test_ticket_attachment_access_control_and_headers() {
         .await
         .unwrap();
     tokio::fs::write(tickets_dir.join(&int_filename), b"RIFF0000WEBPsecret")
+        .await
+        .unwrap();
+    tokio::fs::write(tickets_dir.join(&orphan_filename), b"RIFF0000WEBPorphan")
         .await
         .unwrap();
 
@@ -875,6 +905,22 @@ async fn test_ticket_attachment_access_control_and_headers() {
     .bind(ticket_id)
     .bind(owner_id)
     .bind(json!([{ "url": format!("/uploads/tickets/{int_filename}") }]))
+    .execute(&state.db)
+    .await
+    .unwrap();
+
+    // Index authorized ticket attachments (unindexed orphan files on disk must fail closed)
+    sqlx::query(
+        "INSERT INTO ticket_attachments (id, filename, ticket_id, uploaded_by, uploaded_by_type, is_internal)
+         VALUES ($1, $2, $3, $4, 'customer', false),
+                ($5, $6, $3, $4, 'staff', true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(&pub_filename)
+    .bind(ticket_id)
+    .bind(owner_id)
+    .bind(Uuid::now_v7())
+    .bind(&int_filename)
     .execute(&state.db)
     .await
     .unwrap();
@@ -945,6 +991,20 @@ async fn test_ticket_attachment_access_control_and_headers() {
         .await
         .unwrap();
     assert_eq!(internal_resp.status(), StatusCode::FORBIDDEN);
+
+    // 4b. Unindexed orphan file on disk without ticket_attachments row returns 403 Forbidden
+    let orphan_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/uploads/tickets/{orphan_filename}"))
+                .header(header::AUTHORIZATION, format!("Bearer {owner_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(orphan_resp.status(), StatusCode::FORBIDDEN);
 
     // 5. Owning customer downloads public attachment with safe headers
     let ok_resp = app
@@ -1044,6 +1104,8 @@ async fn test_ticket_attachment_access_control_and_headers() {
 
     let _ = tokio::fs::remove_file(tickets_dir.join(&pub_filename)).await;
     let _ = tokio::fs::remove_file(tickets_dir.join(&int_filename)).await;
+    let _ = tokio::fs::remove_file(tickets_dir.join(&orphan_filename)).await;
+    let _ = sqlx::query("DELETE FROM ticket_attachments WHERE ticket_id = $1").bind(ticket_id).execute(&state.db).await;
     let _ = sqlx::query("DELETE FROM ticket_messages WHERE ticket_id = $1").bind(ticket_id).execute(&state.db).await;
     let _ = sqlx::query("DELETE FROM tickets WHERE id = $1").bind(ticket_id).execute(&state.db).await;
     let _ = sqlx::query("DELETE FROM customers WHERE id IN ($1, $2)").bind(owner_id).bind(other_id).execute(&state.db).await;

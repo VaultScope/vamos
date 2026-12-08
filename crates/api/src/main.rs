@@ -196,11 +196,16 @@ async fn async_main() {
         .expect("failed to run migrations");
 
     if let Some(ref pelican_key) = config.pelican_app_api_key {
+        let encrypted_key = vaultscope_common::crypto::encrypt_secret_string(
+            &config.encryption_key_bytes(),
+            pelican_key,
+        )
+        .expect("failed to encrypt pelican_app_api_key for settings storage");
         let _ = sqlx::query(
             "INSERT INTO settings (key, value, updated_at) VALUES ('pelican_url', $1, now()), ('pelican_app_api_key', $2, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
         )
         .bind(serde_json::Value::String(config.pelican_url.clone()))
-        .bind(serde_json::Value::String(pelican_key.clone()))
+        .bind(serde_json::Value::String(encrypted_key))
         .execute(&pool)
         .await;
     }
@@ -290,6 +295,7 @@ async fn async_main() {
         state: state.clone(),
     }));
     tokio::spawn(billing_runner.run(shutdown_rx.clone()));
+    tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
 
     axum::serve(
         listener,

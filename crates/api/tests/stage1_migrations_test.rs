@@ -290,8 +290,14 @@ async fn test_vaultscope_test_migrations_through_0035_and_seeded_preservation() 
     .fetch_one(&pool)
     .await
     .expect("query _sqlx_migrations");
-    assert_eq!(max_ver, Some(42));
-    assert_eq!(count, 40); // 0001..0005, 0007..0035, 0037..0042 (no 0006 or 0036 file in repo)
+    // Every migration file in the repo is applied (there is no 0006 or 0036 file).
+    let files: Vec<i64> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../db/migrations"))
+        .expect("read migrations dir")
+        .filter_map(|e| e.ok()?.file_name().to_str()?.split('_').next()?.parse().ok())
+        .collect();
+    assert_eq!(max_ver, files.iter().copied().max());
+    assert_eq!(count, files.len() as i64);
+    assert!(max_ver >= Some(42));
     assert_eq!(failed_count, 0);
 
     // 2. Verify idx_invoices_stripe_payment_intent_id is now active and valid via 0038

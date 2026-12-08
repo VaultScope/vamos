@@ -27,7 +27,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(power_kill))
         .routes(routes!(reinstall))
         .routes(routes!(vnc_console))
-        .routes(routes!(ipmi_access, ipmi_access_get))
+        .routes(routes!(ipmi_access))
         .routes(routes!(cancel_service))
         .routes(routes!(uncancel_service))
 }
@@ -58,6 +58,7 @@ pub struct JobQueuedResponse {
 pub(crate) async fn list_mine(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Vec<Service>>, ApiError> {
     let services: Vec<Service> =
         sqlx::query_as("SELECT * FROM services WHERE customer_id = $1 ORDER BY created_at DESC")
@@ -68,8 +69,17 @@ pub(crate) async fn list_mine(
         services
             .into_iter()
             .map(crate::reliablesite_catalog::sanitize_service_for_storefront)
+            .map(|s| redact_for_key(s, api_key.as_deref()))
             .collect(),
     ))
+}
+
+/// API keys without `ocd:manage` never receive OCD environment values or inline Compose files.
+fn redact_for_key(mut service: Service, api_key: Option<&crate::auth::AuthenticatedApiKey>) -> Service {
+    if let Some(key) = api_key {
+        crate::auth::permissions::redact_service_config_for_key(&mut service.config, &key.scopes);
+    }
+    service
 }
 
 #[utoipa::path(
@@ -87,6 +97,7 @@ pub(crate) async fn get_one(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Service>, ApiError> {
     let service: Service =
         sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
@@ -95,9 +106,10 @@ pub(crate) async fn get_one(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
-    Ok(Json(
+    Ok(Json(redact_for_key(
         crate::reliablesite_catalog::sanitize_service_for_storefront(service),
-    ))
+        api_key.as_deref(),
+    )))
 }
 
 #[utoipa::path(
@@ -254,11 +266,6 @@ async fn get_service_provider(db: &sqlx::PgPool, service: &Service) -> String {
     if let Some((p,)) = prod_provider {
         if !p.trim().is_empty() {
             return p;
-        }
-    }
-    if let Some(p) = service.config.get("provider").and_then(|v| v.as_str()) {
-        if !p.trim().is_empty() {
-            return p.to_string();
         }
     }
     if service.name.to_lowercase().contains("dedicated") {
@@ -805,25 +812,6 @@ pub(crate) async fn ipmi_access(
     ipmi_access_inner(&state, &service, client_ip.as_deref()).await
 }
 
-#[utoipa::path(
-    get,
-    path = "/{id}/ipmi",
-    tag = "Storefront Services",
-    security(("bearer_auth" = [])),
-    params(("id" = Uuid, Path, description = "Service ID")),
-    responses(
-        (status = 200, description = "IPMI / KVM session details", body = Value),
-        (status = 404, description = "Service not found", body = ErrorResponse)
-    )
-)]
-pub(crate) async fn ipmi_access_get(
-    auth: AuthCustomer,
-    State(state): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Value>, ApiError> {
-    ipmi_access(auth, State(state), Path(id), None).await
-}
-
 async fn ipmi_access_inner(
     state: &AppState,
     service: &Service,
@@ -867,6 +855,10 @@ pub(crate) async fn vnc_console(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
+    if crate::auth::is_api_key_session(&auth.0) || crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
+
     let service: Service =
         sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
             .bind(id)
@@ -874,13 +866,6 @@ pub(crate) async fn vnc_console(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
-
-    let provider = get_service_provider(&state.db, &service).await;
-    if provider != "reliablesite" {
-        return Err(ApiError::BadRequest(
-            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
-        ));
-    }
 
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest("Service must be running to access the console".into()));

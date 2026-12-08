@@ -15,6 +15,7 @@ pub mod notifications;
 pub mod ocd;
 pub mod partners;
 pub mod products;
+pub mod providers;
 pub mod reliablesite;
 pub mod service_forms;
 pub mod services;
@@ -45,6 +46,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/ocd", ocd::routes())
         .nest("/partners", partners::routes())
         .nest("/products", products::routes())
+        .nest("/providers", providers::routes())
         .nest("/reliablesite", reliablesite::routes())
         .nest("/services", services::routes())
         .nest("/service-forms", service_forms::routes())

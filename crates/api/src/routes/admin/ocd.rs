@@ -13,6 +13,7 @@ use crate::openapi::OkResponse;
 use crate::state::AppState;
 use vaultscope_connectors::ocd_engine::{
     evaluate_spdx_license_compliance_with_grant, sanitize_compose_identifier,
+    validate_compose_mount_target,
 };
 use vaultscope_db::models::OcdAppTemplate;
 
@@ -138,6 +139,55 @@ fn validate_optional_source_url(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+fn validate_volumes_schema(val: Option<&Value>) -> Result<(), ApiError> {
+    let Some(v) = val else {
+        return Ok(());
+    };
+    let arr = v.as_array().ok_or_else(|| {
+        ApiError::BadRequest("volumes_schema must be a JSON array of volume objects.".into())
+    })?;
+    if arr.len() > 32 {
+        return Err(ApiError::BadRequest(
+            "volumes_schema supports at most 32 volume entries per template.".into(),
+        ));
+    }
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            ApiError::BadRequest(
+                "Each entry in volumes_schema must be an object with 'name' and 'mount'.".into(),
+            )
+        })?;
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ApiError::BadRequest("volumes_schema entry requires a non-empty 'name'.".into())
+            })?;
+        if name.len() > 64
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || !name
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphanumeric())
+                .unwrap_or(false)
+        {
+            return Err(ApiError::BadRequest(
+                "volumes_schema entry 'name' must start with ASCII alphanumeric and contain only [A-Za-z0-9_-]."
+                    .into(),
+            ));
+        }
+        let mount = obj.get("mount").and_then(|v| v.as_str()).ok_or_else(|| {
+            ApiError::BadRequest("volumes_schema entry requires a string 'mount' path.".into())
+        })?;
+        validate_compose_mount_target(mount).map_err(ApiError::BadRequest)?;
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/templates",
@@ -154,6 +204,7 @@ pub(crate) async fn create_template(
     crate::require_permission!(auth, state, "products.create");
 
     let source_url = validate_optional_source_url(&payload.source_code_url)?;
+    validate_volumes_schema(payload.volumes_schema.as_ref())?;
 
     let verdict = evaluate_spdx_license_compliance_with_grant(
         &payload.spdx_license,
@@ -230,6 +281,7 @@ pub(crate) async fn update_template(
     crate::require_permission!(auth, state, "products.edit");
 
     let source_url = validate_optional_source_url(&payload.source_code_url)?;
+    validate_volumes_schema(payload.volumes_schema.as_ref())?;
 
     let verdict = evaluate_spdx_license_compliance_with_grant(
         &payload.spdx_license,
@@ -397,7 +449,21 @@ pub(crate) async fn pelican_import_egg(
     State(state): State<AppState>,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
-    crate::require_permission!(auth, state, "products.create");
+    crate::require_permission!(auth, state, "ocd.eggs.import");
+    let Some(obj) = payload.as_object() else {
+        return Err(ApiError::BadRequest(
+            "Pelican Egg payload must be a JSON object.".into(),
+        ));
+    };
+    let egg_name = obj
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("Pelican Egg payload must include a non-empty 'name' field.".into())
+        })?
+        .to_string();
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if !engine.is_live_pelican() {
         return Err(ApiError::BadRequest(
@@ -408,5 +474,53 @@ pub(crate) async fn pelican_import_egg(
         .import_egg(&payload)
         .await
         .map_err(|e| ApiError::BadRequest(format!("Pelican Egg import failed: {e}")))?;
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(auth.0.sub),
+        vaultscope_db::models::ActorType::Staff,
+        auth.0.email.clone(),
+        "ocd".to_string(),
+        "pelican_egg_imported".to_string(),
+        egg_name.clone(),
+        format!("Admin {} imported Pelican egg '{}'", auth.0.email, egg_name),
+    );
     Ok(Json(serde_json::to_value(imported).unwrap_or_else(|_| json!({}))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_volumes_schema;
+    use serde_json::json;
+
+    #[test]
+    fn validate_volumes_schema_accepts_valid_entries_and_rejects_malicious_mounts() {
+        assert!(validate_volumes_schema(None).is_ok());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "app_data", "mount": "/var/lib/app"},
+            {"name": "media-store", "mount": "/mnt/my media"}
+        ])))
+        .is_ok());
+
+        assert!(validate_volumes_schema(Some(&json!("not-an-array"))).is_err());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "../bad", "mount": "/data"}
+        ])))
+        .is_err());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "app_data", "mount": "/data/../etc"}
+        ])))
+        .is_err());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "app_data", "mount": "relative/data"}
+        ])))
+        .is_err());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "app_data", "mount": "/data:ro"}
+        ])))
+        .is_err());
+        assert!(validate_volumes_schema(Some(&json!([
+            {"name": "app_data", "mount": "/data\nprivileged: true"}
+        ])))
+        .is_err());
+    }
 }

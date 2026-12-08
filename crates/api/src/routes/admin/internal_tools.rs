@@ -58,12 +58,22 @@ pub(crate) async fn list(
     auth: AuthAdmin,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<InternalTool>>, ApiError> {
-    // Basic auth check
     crate::require_permission!(auth, state, "internal_tools.view");
     let tools: Vec<InternalTool> = sqlx::query_as("SELECT * FROM internal_tools ORDER BY name ASC")
         .fetch_all(&state.db)
         .await?;
-    Ok(Json(tools))
+    let mut visible = Vec::with_capacity(tools.len());
+    for tool in tools {
+        let req_perm = tool.required_permission.trim();
+        if req_perm.is_empty()
+            || crate::middleware::rbac::check_permission(&auth, &state, req_perm)
+                .await
+                .is_ok()
+        {
+            visible.push(tool);
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[utoipa::path(
@@ -88,6 +98,10 @@ pub(crate) async fn get_one(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound("Internal tool not found".into()))?;
+    let req_perm = tool.required_permission.trim();
+    if !req_perm.is_empty() {
+        crate::middleware::rbac::check_permission(&auth, &state, req_perm).await?;
+    }
     Ok(Json(tool))
 }
 

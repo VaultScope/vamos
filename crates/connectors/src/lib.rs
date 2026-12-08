@@ -1,3 +1,4 @@
+pub mod catalog;
 pub mod hetzner_cloud;
 pub mod ocd_engine;
 pub mod reliablesite;

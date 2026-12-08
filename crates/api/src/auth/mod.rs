@@ -1,15 +1,82 @@
 pub mod jwt;
+pub mod permissions;
 
 use axum::extract::{FromRef, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::ApiError;
 use crate::state::{AppState, SseTicketEntry};
+
+pub const CUSTOMER_API_KEY_PREFIX: &str = "vs_live_";
+const API_KEY_JTI_PREFIX: &str = "api_key:";
+const IMPERSONATE_JTI_PREFIX: &str = "impersonate:";
+
+/// Validated customer API key identity, granted permissions and channels attached to request extensions.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedApiKey {
+    pub claims: Claims,
+    pub key_id: Uuid,
+    pub name: String,
+    pub scopes: Vec<String>,
+    pub channels: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Validates, deduplicates, and canonicalizes requested customer API key permissions
+/// (granular permissions or the legacy `read`/`services`/`support`/`full` bundles).
+pub fn normalize_api_key_scopes(requested: Option<&[String]>) -> Result<Vec<String>, ApiError> {
+    permissions::normalize_grants(requested)
+}
+
+/// Enforces least-privilege permissions for customer API keys on `/api/storefront/*` routes.
+/// Interactive-only account, security, credential, and billing-email actions remain forbidden for static API keys.
+pub fn is_api_key_authorized(
+    method: &axum::http::Method,
+    storefront_subpath: &str,
+    scopes: &[String],
+) -> bool {
+    permissions::is_authorized(method, storefront_subpath, scopes)
+}
+
+/// Returns true when `Claims` represent a CAMOS staff impersonation session.
+pub fn is_impersonated_session(claims: &Claims) -> bool {
+    claims
+        .jti
+        .as_deref()
+        .is_some_and(|j| j.starts_with(IMPERSONATE_JTI_PREFIX))
+}
+
+/// Enforces security boundaries for CAMOS staff impersonation tokens on `/api/storefront/*` routes.
+pub fn is_impersonated_route_allowed(
+    method: &axum::http::Method,
+    storefront_subpath: &str,
+) -> bool {
+    let sub = storefront_subpath.strip_prefix("/api/storefront").unwrap_or(storefront_subpath);
+    let sub = if sub.is_empty() { "/" } else { sub };
+    let is_read = *method == axum::http::Method::GET || *method == axum::http::Method::HEAD;
+
+    if (sub == "/api-keys" || sub.starts_with("/api-keys/")) && !is_read {
+        return false;
+    }
+    if (sub == "/profile" || sub.starts_with("/profile/")) && !is_read {
+        return false;
+    }
+    if sub.starts_with("/services/")
+        && (sub.ends_with("/credentials") || sub.ends_with("/ipmi") || sub.ends_with("/console"))
+    {
+        return false;
+    }
+    if sub == "/ocd/export" {
+        return false;
+    }
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Claims {
@@ -70,7 +137,9 @@ where
         if claims.audience != Audience::Storefront {
             return Err(ApiError::Forbidden);
         }
-        verify_customer_live(&app_state, &claims).await?;
+        if !is_api_key_session(&claims) {
+            verify_customer_live(&app_state, &claims).await?;
+        }
         Ok(AuthCustomer(claims))
     }
 }
@@ -109,7 +178,142 @@ pub async fn verify_customer_live(state: &AppState, claims: &Claims) -> Result<(
     Ok(())
 }
 
-/// Authenticates a Bearer JWT of either Admin or Storefront audience against the live database.
+/// Returns true when a Bearer string matches the VaultScope customer API key format.
+pub fn is_customer_api_key(token: &str) -> bool {
+    let Some(suffix) = token.strip_prefix(CUSTOMER_API_KEY_PREFIX) else {
+        return false;
+    };
+    suffix.len() >= 16
+        && suffix.len() <= 120
+        && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Computes the hex-encoded SHA-256 hash stored for API key verification.
+pub fn hash_api_key(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// Returns true when `Claims` were minted from a customer API key rather than an interactive JWT.
+pub fn is_api_key_session(claims: &Claims) -> bool {
+    claims
+        .jti
+        .as_deref()
+        .is_some_and(|j| j.starts_with(API_KEY_JTI_PREFIX))
+}
+
+#[derive(sqlx::FromRow)]
+struct CustomerApiKeyAuthRow {
+    key_id: Uuid,
+    customer_id: Uuid,
+    email: String,
+    key_name: String,
+    scopes: Vec<String>,
+    channels: Vec<String>,
+    status: String,
+    lifecycle_state: String,
+    auth_version: i64,
+    expires_at: Option<DateTime<Utc>>,
+    revoked_at: Option<DateTime<Utc>>,
+    last_used_at: Option<DateTime<Utc>>,
+}
+
+/// Authenticates a customer API key against PostgreSQL and updates `last_used_at` at most once per minute.
+pub async fn verify_customer_api_key_db(
+    pool: &sqlx::PgPool,
+    raw_token: &str,
+) -> Result<AuthenticatedApiKey, ApiError> {
+    if !is_customer_api_key(raw_token) {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let key_hash = hash_api_key(raw_token);
+    let row = sqlx::query_as::<_, CustomerApiKeyAuthRow>(
+        r#"SELECT k.id AS key_id,
+                  k.customer_id,
+                  c.email,
+                  k.name AS key_name,
+                  k.scopes,
+                  k.channels,
+                  c.status::text AS status,
+                  c.lifecycle_state,
+                  c.auth_version,
+                  k.expires_at,
+                  k.revoked_at,
+                  k.last_used_at
+           FROM customer_api_keys k
+           JOIN customers c ON c.id = k.customer_id
+           WHERE k.key_hash = $1"#,
+    )
+    .bind(&key_hash)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(ApiError::Unauthorized);
+    };
+
+    let now = Utc::now();
+    if row.revoked_at.is_some()
+        || row.expires_at.is_some_and(|exp| exp <= now)
+        || row.status != "active"
+        || row.lifecycle_state != "active"
+    {
+        return Err(ApiError::Unauthorized);
+    }
+
+    let should_touch_last_used = row
+        .last_used_at
+        .is_none_or(|prev| now.signed_duration_since(prev) > Duration::seconds(60));
+    if should_touch_last_used {
+        let pool = pool.clone();
+        let key_id = row.key_id;
+        tokio::spawn(async move {
+            let _ = sqlx::query(
+                r#"UPDATE customer_api_keys
+                   SET last_used_at = $1
+                   WHERE id = $2
+                     AND (last_used_at IS NULL OR last_used_at < $1 - interval '60 seconds')"#,
+            )
+            .bind(now)
+            .bind(key_id)
+            .execute(&pool)
+            .await;
+        });
+    }
+
+    let exp = row
+        .expires_at
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|| (now + Duration::days(365)).timestamp());
+
+    Ok(AuthenticatedApiKey {
+        claims: Claims {
+            sub: row.customer_id,
+            email: row.email,
+            role: "customer".to_string(),
+            audience: Audience::Storefront,
+            exp,
+            iat: now.timestamp(),
+            auth_version: Some(row.auth_version),
+            jti: Some(format!("{}{}", API_KEY_JTI_PREFIX, row.key_id)),
+        },
+        key_id: row.key_id,
+        name: row.key_name,
+        scopes: row.scopes,
+        channels: row.channels,
+        expires_at: row.expires_at,
+    })
+}
+
+/// Authenticates a customer API key using `AppState`.
+pub async fn authenticate_customer_api_key(
+    state: &AppState,
+    raw_token: &str,
+) -> Result<Claims, ApiError> {
+    Ok(verify_customer_api_key_db(&state.db, raw_token).await?.claims)
+}
+
+/// Authenticates a Bearer JWT or customer API key against the live database.
 pub async fn authenticate_any_bearer(
     headers: &HeaderMap,
     state: &AppState,
@@ -120,7 +324,12 @@ pub async fn authenticate_any_bearer(
         .ok_or(ApiError::Unauthorized)?;
     let token = auth_header
         .strip_prefix("Bearer ")
+        .map(str::trim)
         .ok_or(ApiError::Unauthorized)?;
+
+    if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
+        return authenticate_customer_api_key(state, token).await;
+    }
 
     let claims = jwt::verify_any_audience(token, &state.config.jwt_secret)?;
     match claims.audience {
@@ -135,6 +344,13 @@ async fn extract_claims(
     state: &AppState,
     expected_audience: Audience,
 ) -> Result<Claims, ApiError> {
+    if let Some(verified) = parts.extensions.get::<AuthenticatedApiKey>() {
+        if expected_audience != Audience::Storefront {
+            return Err(ApiError::Forbidden);
+        }
+        return Ok(verified.claims.clone());
+    }
+
     if let Some(header) = parts
         .headers
         .get(AUTHORIZATION)
@@ -142,7 +358,14 @@ async fn extract_claims(
     {
         let token = header
             .strip_prefix("Bearer ")
+            .map(str::trim)
             .ok_or(ApiError::Unauthorized)?;
+        if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
+            if expected_audience != Audience::Storefront {
+                return Err(ApiError::Forbidden);
+            }
+            return authenticate_customer_api_key(state, token).await;
+        }
         return jwt::verify(token, &state.config.jwt_secret, expected_audience);
     }
 
@@ -223,4 +446,127 @@ async fn consume_sse_ticket(
         auth_version: entry.auth_version,
         jti: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_customer_api_key_format_and_hashing() {
+        let valid = "vs_live_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_customer_api_key(valid));
+        assert!(!is_customer_api_key("vs_live_short"));
+        assert!(!is_customer_api_key("vs_test_0123456789abcdef0123456789abcdef"));
+        assert!(!is_customer_api_key("vs_live_zzzzzzzzzzzzzzzzzzzz"));
+
+        let h1 = hash_api_key(valid);
+        let h2 = hash_api_key(valid);
+        assert_eq!(h1.len(), 64);
+        assert_eq!(h1, h2);
+        assert_ne!(h1, valid);
+    }
+
+    #[test]
+    fn detects_api_key_session_claims() {
+        let base = Claims {
+            sub: Uuid::nil(),
+            email: "user@example.com".into(),
+            role: "customer".into(),
+            audience: Audience::Storefront,
+            exp: 0,
+            iat: 0,
+            auth_version: Some(1),
+            jti: Some("api_key:00000000-0000-0000-0000-000000000001".into()),
+        };
+        assert!(is_api_key_session(&base));
+
+        let jwt_claims = Claims {
+            jti: Some("normal-jwt-jti".into()),
+            ..base
+        };
+        assert!(!is_api_key_session(&jwt_claims));
+    }
+
+    #[test]
+    fn normalizes_and_validates_api_key_scopes() {
+        assert_eq!(normalize_api_key_scopes(None).unwrap(), vec!["full"]);
+        assert_eq!(
+            normalize_api_key_scopes(Some(&[
+                " READ ".into(),
+                "Services".into(),
+                "read".into(),
+            ]))
+            .unwrap(),
+            vec!["read", "services"]
+        );
+        assert_eq!(
+            normalize_api_key_scopes(Some(&["read".into(), "full".into()])).unwrap(),
+            vec!["full"]
+        );
+        assert!(normalize_api_key_scopes(Some(&[])).is_err());
+        assert!(normalize_api_key_scopes(Some(&["admin".into()])).is_err());
+    }
+
+    #[test]
+    fn enforces_api_key_scope_and_sensitive_route_matrix() {
+        use axum::http::Method;
+
+        let read_only = vec!["read".to_string()];
+        assert!(is_api_key_authorized(&Method::GET, "/services", &read_only));
+        assert!(is_api_key_authorized(&Method::GET, "/profile", &read_only));
+        assert!(is_api_key_authorized(&Method::GET, "/api-keys", &read_only));
+        assert!(!is_api_key_authorized(&Method::GET, "/services/1/credentials", &read_only));
+        assert!(!is_api_key_authorized(&Method::GET, "/services/1/ipmi", &read_only));
+        assert!(!is_api_key_authorized(&Method::GET, "/ocd/export", &read_only));
+        assert!(!is_api_key_authorized(&Method::POST, "/services/1/start", &read_only));
+        assert!(!is_api_key_authorized(&Method::POST, "/tickets", &read_only));
+        assert!(!is_api_key_authorized(&Method::POST, "/orders", &read_only));
+
+        let services = vec!["services".to_string()];
+        assert!(is_api_key_authorized(&Method::GET, "/billing", &services));
+        assert!(is_api_key_authorized(&Method::GET, "/ocd/export", &services));
+        assert!(is_api_key_authorized(&Method::POST, "/services/1/start", &services));
+        assert!(is_api_key_authorized(&Method::POST, "/ocd/instances/1/env", &services));
+        assert!(!is_api_key_authorized(&Method::GET, "/services/1/credentials", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/services/1/ipmi", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/services/1/console", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/ocd/domains/addon", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/ocd/domains/addon/payment-intent", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/tickets", &services));
+        assert!(!is_api_key_authorized(&Method::POST, "/orders", &services));
+
+        let support = vec!["support".to_string()];
+        assert!(is_api_key_authorized(&Method::GET, "/tickets", &support));
+        assert!(is_api_key_authorized(&Method::POST, "/tickets/1/messages", &support));
+        assert!(!is_api_key_authorized(&Method::GET, "/profile", &support));
+        assert!(!is_api_key_authorized(&Method::GET, "/billing", &support));
+        assert!(!is_api_key_authorized(&Method::GET, "/services/1/credentials", &support));
+        assert!(!is_api_key_authorized(&Method::POST, "/services/1/start", &support));
+
+        let full = vec!["full".to_string()];
+        assert!(is_api_key_authorized(&Method::POST, "/services/1/start", &full));
+        assert!(is_api_key_authorized(&Method::POST, "/tickets", &full));
+        assert!(is_api_key_authorized(&Method::POST, "/orders", &full));
+        assert!(is_api_key_authorized(&Method::POST, "/ocd/domains/addon", &full));
+        // Interactive-only security & credential actions remain forbidden even for 'full'
+        assert!(!is_api_key_authorized(&Method::GET, "/services/1/credentials", &full));
+        assert!(!is_api_key_authorized(&Method::POST, "/services/1/ipmi", &full));
+        assert!(!is_api_key_authorized(&Method::POST, "/api-keys", &full));
+        assert!(!is_api_key_authorized(&Method::DELETE, "/api-keys/123", &full));
+        assert!(!is_api_key_authorized(&Method::DELETE, "/profile", &full));
+        assert!(!is_api_key_authorized(&Method::PUT, "/profile", &full));
+        assert!(!is_api_key_authorized(&Method::POST, "/profile/password", &full));
+        assert!(!is_api_key_authorized(&Method::POST, "/profile/mfa/disable", &full));
+
+        // Impersonation route boundaries
+        assert!(is_impersonated_route_allowed(&Method::GET, "/services"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/credentials"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/ipmi"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/console"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/export"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/api-keys"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/profile/password"));
+        assert!(!is_impersonated_route_allowed(&Method::DELETE, "/profile"));
+    }
 }

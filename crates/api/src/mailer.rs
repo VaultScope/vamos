@@ -54,7 +54,10 @@ pub async fn send_email(
 
     let creds = lettre::transport::smtp::authentication::Credentials::new(smtp_user, smtp_pass);
     let mailer = match lettre::SmtpTransport::relay(&smtp_host) {
-        Ok(builder) => builder.credentials(creds).build(),
+        Ok(builder) => builder
+            .credentials(creds)
+            .timeout(Some(std::time::Duration::from_secs(15)))
+            .build(),
         Err(e) => {
             tracing::warn!("Failed to resolve SMTP relay {}: {}", smtp_host, e);
             let _ = record_email_log(state, to_email, &safe_subject, template_id, EmailDeliveryStatus::Failed, Some(&e.to_string())).await;

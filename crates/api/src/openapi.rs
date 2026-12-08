@@ -23,7 +23,10 @@ impl Modify for SecurityAddon {
                 SecurityScheme::Http(
                     Http::builder()
                         .scheme(HttpAuthScheme::Bearer)
-                        .bearer_format("JWT")
+                        .bearer_format("JWT or vs_live_ API Key")
+                        .description(Some(
+                            "Authenticate with an interactive JWT or a scoped customer API key (vs_live_...).",
+                        ))
                         .build(),
                 ),
             );
