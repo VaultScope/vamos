@@ -33,6 +33,7 @@ pub const EVENTS: &[EventDef] = &[
     ev("ticket.customer_reply", "Support", "Customer replied", "A customer replied to a ticket."),
     ev("provider.sync_failed", "Providers", "Provider sync failed", "A provider catalog sync (manual or scheduled) failed."),
     ev("provider.price_changed", "Providers", "Provider prices changed", "A provider sync found new prices for offers."),
+    ev("blog.published", "Blog", "Blog post published", "A blog post went live for the first time (sent once per post)."),
 ];
 
 pub fn is_known_event(id: &str) -> bool {
@@ -63,6 +64,22 @@ pub struct WebhookMessage {
     pub admin_path: Option<String>,
     #[serde(default)]
     pub severity: Severity,
+    /// Absolute `https://` URL on the public website; shown as a second link button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
+    /// Absolute `https://` image URL; shown as a picture in Discord messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+}
+
+/// Accepts only absolute `https://` URLs without whitespace, quotes or angle brackets.
+pub fn safe_https_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let ok = s.len() <= 1000
+        && s.starts_with("https://")
+        && s.len() > "https://".len()
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`'));
+    ok.then(|| s.to_string())
 }
 
 impl WebhookMessage {
@@ -85,6 +102,18 @@ impl WebhookMessage {
 
     pub fn severity(mut self, severity: Severity) -> Self {
         self.severity = severity;
+        self
+    }
+
+    /// Link button to the public website. Ignored unless it is a plain `https://` URL.
+    pub fn public_link(mut self, url: &str) -> Self {
+        self.public_url = safe_https_url(url);
+        self
+    }
+
+    /// Picture for the message. Ignored unless it is a plain `https://` URL.
+    pub fn image(mut self, url: &str) -> Self {
+        self.image_url = safe_https_url(url);
         self
     }
 }
@@ -137,5 +166,19 @@ mod tests {
         assert_eq!(m.admin_path.as_deref(), Some("/x"));
         let v = serde_json::to_value(&m).unwrap();
         assert_eq!(v["severity"], "info");
+        assert!(v.get("public_url").is_none() && v.get("image_url").is_none());
+    }
+
+    #[test]
+    fn links_and_images_must_be_plain_https() {
+        let m = WebhookMessage::new("T", "").public_link(" https://vaultscope.de/blog/x ").image("https://cdn.example/a.webp");
+        assert_eq!(m.public_url.as_deref(), Some("https://vaultscope.de/blog/x"));
+        assert_eq!(m.image_url.as_deref(), Some("https://cdn.example/a.webp"));
+        for bad in ["http://x.io/a", "javascript:alert(1)", "/uploads/a.webp", "https://", "https://x.io/a b", "https://x.io/<a>"] {
+            assert!(safe_https_url(bad).is_none(), "{bad}");
+        }
+        // Old queued payloads without the new keys still parse.
+        let old: WebhookMessage = serde_json::from_value(serde_json::json!({"title": "T"})).unwrap();
+        assert!(old.public_url.is_none());
     }
 }

@@ -230,6 +230,12 @@ pub fn sample_message(event: &str) -> WebhookMessage {
             .field("Offers", "26 seen, 2 new, 1 gone")
             .link("/providers")
             .severity(Severity::Warning),
+        "blog.published" => WebhookMessage::new("Introducing SFTP storage", "Fast, private file storage with flexible plans.")
+            .field("Author", "Jane Doe")
+            .field("Tags", "Product, Storage")
+            .link("/blog")
+            .public_link("https://vaultscope.de/blog")
+            .image("https://vaultscope.de/seo/home.png"),
         other => WebhookMessage::new(format!("Test event: {other}"), "This is a test from CAMOS."),
     }
 }

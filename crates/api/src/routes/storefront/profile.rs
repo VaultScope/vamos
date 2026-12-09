@@ -144,31 +144,38 @@ pub(crate) async fn change_password(
     .execute(&state.db)
     .await;
 
-    // Synchronize the new password, username, and email to the externally-managed Pelican OCD account
-    {
-        let state_bg = state.clone();
-        let cid_str = auth.0.sub.to_string();
-        let email_bg = email.clone();
-        let user_bg = if username.trim().is_empty() {
-            email.split('@').next().unwrap_or("vsuser").to_string()
-        } else {
-            username
-        };
-        let pw_bg = payload.new_password.clone();
-        tokio::spawn(async move {
-            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
-            if engine.is_live_pelican() {
-                let _ = engine
-                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
-                    .await;
-            }
-        });
-    }
+    spawn_pelican_password_sync(&state, auth.0.sub, email, username, payload.new_password.clone());
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "message": "Password updated and synchronized across VaultScope and Pelican OCD."
     })))
+}
+
+/// Pushes a new customer password (with username and email) to the linked Pelican OCD account
+/// in the background. Used by password change and password reset.
+pub(crate) fn spawn_pelican_password_sync(
+    state: &AppState,
+    customer_id: uuid::Uuid,
+    email: String,
+    username: String,
+    password: String,
+) {
+    let state_bg = state.clone();
+    let cid_str = customer_id.to_string();
+    let user_bg = if username.trim().is_empty() {
+        email.split('@').next().unwrap_or("vsuser").to_string()
+    } else {
+        username
+    };
+    tokio::spawn(async move {
+        let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+        if engine.is_live_pelican() {
+            let _ = engine
+                .sync_user_credentials(&cid_str, &email, &user_bg, Some(&password), Some("en"))
+                .await;
+        }
+    });
 }
 
 /// A filtered response that does NOT expose internal admin fields

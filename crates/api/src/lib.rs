@@ -7,6 +7,7 @@ pub mod media;
 pub mod middleware;
 pub mod openapi;
 pub mod outbound_webhooks;
+pub mod payments;
 pub mod pdf;
 pub mod reliablesite_catalog;
 pub mod routes;

@@ -653,7 +653,7 @@ pub(crate) async fn mark_paid(
     .ok_or(ApiError::NotFound("invoice not found".into()))?;
 
     if existing.status != InvoiceStatus::Paid {
-        crate::outbound_webhooks::emit_invoice_paid(&state, invoice.id, "Marked paid by staff");
+        crate::payments::spawn_after_invoice_paid(&state, invoice.id, "Marked paid by staff");
     }
     Ok(Json(invoice))
 }

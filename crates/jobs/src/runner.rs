@@ -226,13 +226,16 @@ async fn execute_and_persist_job(
 
     match result {
         Ok(response) => {
-            let sanitized_response = if job.task == "provision" {
+            // Provisioning and reinstalls can return a root password: it is stored encrypted on the
+            // service only, never in the job history.
+            let returns_password = job.task == "provision" || job.task == "reinstall";
+            let sanitized_response = if returns_password {
                 strip_provision_passwords(&response)
             } else {
                 response.clone()
             };
 
-            let encrypted_password: Option<String> = if job.task == "provision" {
+            let encrypted_password: Option<String> = if returns_password {
                 match extract_provision_password(&response) {
                     Some(pw) => match encryption_key {
                         Some(ref key) => match vaultscope_common::crypto::encrypt_secret_string(key, &pw) {
@@ -273,6 +276,19 @@ async fn execute_and_persist_job(
             .await
             {
                 error!("Failed to update completed job {}: {}", job.id, e);
+            }
+
+            if job.task == "reinstall" {
+                if let (Some(service_id), Some(enc)) = (job.service_id, encrypted_password.as_deref()) {
+                    if let Err(e) = sqlx::query("UPDATE services SET encrypted_password = $1, updated_at = now() WHERE id = $2")
+                        .bind(enc)
+                        .bind(service_id)
+                        .execute(&mut *tx)
+                        .await
+                    {
+                        error!("Failed to store new root password after reinstall of {}: {}", service_id, e);
+                    }
+                }
             }
 
             if job.task == "provision" {

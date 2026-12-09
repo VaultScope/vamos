@@ -44,7 +44,18 @@ pub trait ProvisioningProvider: Send + Sync {
     async fn delete(&self, resource_id: &str) -> ConnectorResult<()>;
 
     async fn reinstall(&self, resource_id: &str, params: &ReinstallParams) -> ConnectorResult<()>;
-    
+
+    /// Like [`reinstall`](Self::reinstall), but returns the new root password when the provider
+    /// generates one (Hetzner does when no SSH key is set). Providers that keep or never return
+    /// a password use this default.
+    async fn reinstall_returning_password(
+        &self,
+        resource_id: &str,
+        params: &ReinstallParams,
+    ) -> ConnectorResult<Option<String>> {
+        self.reinstall(resource_id, params).await.map(|_| None)
+    }
+
     async fn modify(&self, resource_id: &str, params: &serde_json::Value) -> ConnectorResult<()>;
 
     async fn console(&self, _resource_id: &str) -> ConnectorResult<serde_json::Value> {

@@ -454,6 +454,23 @@ pub async fn send_billing_email_with_cc(
     }
 }
 
+/// The amount sentence of the renewal reminder. Under § 19 UStG no VAT may be shown, so the
+/// net price is the amount due; otherwise VAT is added at the configured rate, rounded like invoices.
+pub fn renewal_amount_line(net_price: rust_decimal::Decimal, policy: &crate::reliablesite_catalog::TaxPolicy) -> String {
+    let net = net_price.round_dp(2);
+    if policy.small_business_exempt || policy.rate_percent <= rust_decimal::Decimal::ZERO {
+        let notice = policy
+            .tax_notice
+            .clone()
+            .unwrap_or_else(|| "Gemäß § 19 UStG wird keine Umsatzsteuer berechnet.".to_string());
+        format!("Estimated amount: €{net:.2}\n{notice}")
+    } else {
+        let rate = policy.rate_percent.normalize();
+        let tax = (net * policy.rate_percent / rust_decimal::Decimal::from(100)).round_dp(2);
+        format!("Estimated amount: €{:.2} (€{net:.2} net + {rate}% VAT)", net + tax)
+    }
+}
+
 /// Sends a reminder 7 days before a service renewal / upcoming payment is required.
 pub fn spawn_upcoming_payment_7d_notification(
     state: AppState,
@@ -475,15 +492,17 @@ pub fn spawn_upcoming_payment_7d_notification(
             return;
         };
 
-        let gross_amount = net_price * rust_decimal::Decimal::new(119, 2);
+        // Same tax policy the renewal invoice will use (CAMOS Settings > Tax).
+        let policy = crate::reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
+        let amount_line = renewal_amount_line(net_price, &policy);
         let billing_url = format!(
             "{}/dashboard/profile/billing",
             state.config.storefront_url.trim_end_matches('/')
         );
         let subject = format!("[VaultScope] Upcoming renewal in 7 days: {}", service_name);
         let body = format!(
-            "Hello {},\n\nThis is a reminder that your next payment / renewal for \"{}\" is scheduled in 7 days (on {}).\n\nEstimated Amount (incl. 19% VAT): €{:.2} (€{:.2} net)\n\nA renewal invoice will be issued on your renewal date. You can review your subscriptions, invoices, or cancel at period end anytime in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
-            name, service_name, due_date, gross_amount, net_price, billing_url
+            "Hello {},\n\nThis is a reminder that your next payment / renewal for \"{}\" is scheduled in 7 days (on {}).\n\n{}\n\nA renewal invoice will be issued on your renewal date. You can review your subscriptions, invoices, or cancel at period end anytime in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
+            name, service_name, due_date, amount_line, billing_url
         );
 
         send_billing_email_with_cc(&state, customer_id, &email, &subject, &body).await;
@@ -720,4 +739,33 @@ pub fn spawn_order_state_updated_notification(
 
         send_billing_email_with_cc(&state, customer_id, &email, &subject, &body).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reliablesite_catalog::TaxPolicy;
+    use rust_decimal::Decimal;
+    use std::str::FromStr;
+
+    #[test]
+    fn renewal_reminder_shows_no_vat_for_small_business() {
+        let line = renewal_amount_line(Decimal::from_str("9.99").unwrap(), &TaxPolicy::default());
+        assert!(line.contains("€9.99"));
+        assert!(line.contains("§ 19 UStG"));
+        assert!(!line.contains("VAT"));
+    }
+
+    #[test]
+    fn renewal_reminder_adds_configured_vat() {
+        let policy = TaxPolicy {
+            tax_mode: "exclusive".into(),
+            rate_percent: Decimal::from(19),
+            small_business_exempt: false,
+            tax_notice: None,
+            seller_tax_id: None,
+        };
+        let line = renewal_amount_line(Decimal::from_str("9.99").unwrap(), &policy);
+        assert_eq!(line, "Estimated amount: €11.89 (€9.99 net + 19% VAT)");
+    }
 }

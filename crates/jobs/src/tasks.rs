@@ -113,8 +113,11 @@ async fn reinstall(
     let params: ReinstallParams = serde_json::from_value(payload["params"].clone())
         .map_err(|e| ConnectorError::Api(e.to_string()))?;
 
-    connector.reinstall(resource_id, &params).await?;
-    Ok(serde_json::json!({"ok": true}))
+    // The runner encrypts a returned password onto the service and strips it from the job record.
+    match connector.reinstall_returning_password(resource_id, &params).await? {
+        Some(password) => Ok(serde_json::json!({"ok": true, "root_password": password})),
+        None => Ok(serde_json::json!({"ok": true})),
+    }
 }
 
 async fn modify_task(

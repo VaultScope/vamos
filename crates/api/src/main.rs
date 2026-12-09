@@ -7,6 +7,7 @@ mod media;
 mod middleware;
 mod openapi;
 mod outbound_webhooks;
+mod payments;
 mod pdf;
 mod reliablesite_catalog;
 mod routes;

@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sha2::Sha256;
 use uuid::Uuid;
 use vaultscope_common::crypto::{decrypt_secret_string, ENCRYPTED_SECRET_PREFIX};
-use vaultscope_db::webhooks::{Severity, WebhookMessage, EVENTS};
+use vaultscope_db::webhooks::{safe_https_url, Severity, WebhookMessage, EVENTS};
 
 use crate::state::AppState;
 
@@ -116,6 +116,9 @@ pub fn discord_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, adm
     if !msg.summary.trim().is_empty() {
         inner.push(json!({ "type": 10, "content": escape_markdown(&truncate(&msg.summary, 1200)) }));
     }
+    if let Some(image) = msg.image_url.as_deref().and_then(safe_https_url) {
+        inner.push(json!({ "type": 12, "items": [{ "media": { "url": image } }] }));
+    }
     if !msg.fields.is_empty() {
         let lines: Vec<String> = msg
             .fields
@@ -132,11 +135,15 @@ pub fn discord_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, adm
     }));
 
     let mut components = vec![json!({ "type": 17, "accent_color": accent(msg.severity), "components": inner })];
+    let mut buttons = Vec::new();
+    if let Some(url) = msg.public_url.as_deref().and_then(safe_https_url) {
+        buttons.push(json!({ "type": 2, "style": 5, "label": "Read post", "url": url }));
+    }
     if let Some(path) = msg.admin_path.as_deref().filter(|p| p.starts_with('/') && !p.starts_with("//")) {
-        components.push(json!({
-            "type": 1,
-            "components": [{ "type": 2, "style": 5, "label": "Open in CAMOS", "url": format!("{admin_base}{path}") }]
-        }));
+        buttons.push(json!({ "type": 2, "style": 5, "label": "Open in CAMOS", "url": format!("{admin_base}{path}") }));
+    }
+    if !buttons.is_empty() {
+        components.push(json!({ "type": 1, "components": buttons }));
     }
     json!({
         "username": "VaultScope",
@@ -157,6 +164,8 @@ pub fn json_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, delive
         "severity": msg.severity,
         "fields": msg.fields.iter().map(|(k, v)| json!({ "name": k, "value": v })).collect::<Vec<_>>(),
         "url": msg.admin_path.as_deref().filter(|p| p.starts_with('/')).map(|p| format!("{admin_base}{p}")),
+        "public_url": msg.public_url.as_deref().and_then(safe_https_url),
+        "image_url": msg.image_url.as_deref().and_then(safe_https_url),
     })
 }
 
@@ -462,15 +471,77 @@ pub async fn queue_invoice_paid(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, 
     }
 }
 
-/// `queue_invoice_paid` for code paths without an open transaction.
-pub fn emit_invoice_paid(state: &AppState, invoice_id: Uuid, via: &'static str) {
-    let pool = state.db.clone();
-    tokio::spawn(async move {
-        if let Ok(mut tx) = pool.begin().await {
-            queue_invoice_paid(&mut tx, invoice_id, via).await;
+
+/// Public URL of a blog post, with the slug safely encoded.
+fn blog_post_url(storefront_base: &str, slug: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(storefront_base).ok()?;
+    url.path_segments_mut().ok()?.pop_if_empty().push("blog").push(slug);
+    Some(url.to_string())
+}
+
+/// Blog images are stored either as absolute URLs or as paths on the website (`/uploads/…`).
+fn blog_image_url(storefront_base: &str, image: &str) -> Option<String> {
+    let image = image.trim();
+    if image.starts_with("https://") {
+        return Some(image.to_string());
+    }
+    if image.starts_with('/') && !image.starts_with("//") {
+        return reqwest::Url::parse(storefront_base).ok()?.join(image).ok().map(|u| u.to_string());
+    }
+    None
+}
+
+/// Announces a blog post via `blog.published`, at most once per post: the post is marked as
+/// announced in the same transaction that queues the deliveries, so concurrent saves, edits of
+/// a live post and unpublish/republish never send it twice.
+pub async fn queue_blog_published(pool: &sqlx::PgPool, storefront_base: &str, post_id: Uuid) {
+    /// title, slug, excerpt, image_url, tags, author name
+    type Announced = (String, String, String, Option<String>, Vec<String>, Option<String>);
+    let Ok(mut tx) = pool.begin().await else { return };
+    let row: Result<Option<Announced>, _> = sqlx::query_as(
+        "UPDATE blog_posts b SET webhook_announced_at = now()
+         WHERE b.id = $1 AND b.status = 'published' AND b.webhook_announced_at IS NULL
+         RETURNING b.title, b.slug, b.excerpt, b.image_url, b.tags,
+                   (SELECT COALESCE(NULLIF(trim(concat_ws(' ', s.first_name, s.last_name)), ''), s.username)
+                    FROM staff s WHERE s.id = b.author_id)",
+    )
+    .bind(post_id)
+    .fetch_optional(&mut *tx)
+    .await;
+    let (title, slug, excerpt, image, tags, author) = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to mark blog post as announced");
+            return;
+        }
+    };
+
+    let mut msg = WebhookMessage::new(title, excerpt)
+        .field("Author", author.unwrap_or_default())
+        .field("Tags", tags.join(", "))
+        .link(format!("/blog/{post_id}"))
+        .severity(Severity::Info);
+    if let Some(url) = blog_post_url(storefront_base, &slug) {
+        msg = msg.public_link(&url);
+    }
+    if let Some(url) = image.as_deref().and_then(|i| blog_image_url(storefront_base, i)) {
+        msg = msg.image(&url);
+    }
+
+    match vaultscope_db::webhooks::enqueue(&mut *tx, "blog.published", &msg).await {
+        Ok(_) => {
             let _ = tx.commit().await;
         }
-    });
+        Err(e) => tracing::warn!(error = %e, "failed to queue blog.published webhook"),
+    }
+}
+
+/// `queue_blog_published` from a request handler, without delaying the response.
+pub fn emit_blog_published(state: &AppState, post_id: Uuid) {
+    let pool = state.db.clone();
+    let base = state.config.storefront_url.trim().trim_end_matches('/').to_string();
+    tokio::spawn(async move { queue_blog_published(&pool, &base, post_id).await });
 }
 
 /// Queues an event from a request handler without delaying the response.
@@ -529,6 +600,47 @@ mod tests {
         assert!(container["components"][4]["content"].as_str().unwrap().contains("<t:1800000000:f>"));
         assert_eq!(v["components"][1]["components"][0]["url"], "https://camos.example/tickets/abc");
         assert_eq!(v["components"][1]["components"][0]["style"], 5);
+    }
+
+    #[test]
+    fn blog_message_has_picture_and_both_buttons() {
+        let msg = WebhookMessage::new("Hello", "Excerpt")
+            .link("/blog/1")
+            .public_link("https://vaultscope.de/blog/hello")
+            .image("https://vaultscope.de/uploads/blog/a.webp");
+        let v = discord_payload("blog.published", &msg, Utc::now(), "https://camos.example", false);
+        let inner = v["components"][0]["components"].as_array().unwrap();
+        assert!(inner.iter().any(|c| c["type"] == 12 && c["items"][0]["media"]["url"] == "https://vaultscope.de/uploads/blog/a.webp"));
+        let buttons = v["components"][1]["components"].as_array().unwrap();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0]["label"], "Read post");
+        assert_eq!(buttons[0]["url"], "https://vaultscope.de/blog/hello");
+        assert_eq!(buttons[1]["url"], "https://camos.example/blog/1");
+        let j = json_payload("blog.published", &msg, Utc::now(), Uuid::nil(), "https://camos.example", false);
+        assert_eq!(j["public_url"], "https://vaultscope.de/blog/hello");
+    }
+
+    #[test]
+    fn unsafe_urls_in_stored_payloads_are_dropped() {
+        let mut msg = WebhookMessage::new("x", "");
+        msg.public_url = Some("javascript:alert(1)".into());
+        msg.image_url = Some("http://insecure.example/a.png".into());
+        let v = discord_payload("blog.published", &msg, Utc::now(), "https://camos.example", false);
+        assert_eq!(v["components"].as_array().unwrap().len(), 1);
+        assert!(!v["components"][0]["components"].as_array().unwrap().iter().any(|c| c["type"] == 12));
+    }
+
+    #[test]
+    fn blog_urls_are_built_on_the_website() {
+        assert_eq!(blog_post_url("https://vaultscope.de", "my-post").as_deref(), Some("https://vaultscope.de/blog/my-post"));
+        assert_eq!(blog_post_url("https://vaultscope.de", "a/b?c").as_deref(), Some("https://vaultscope.de/blog/a%2Fb%3Fc"));
+        assert_eq!(
+            blog_image_url("https://vaultscope.de", "/uploads/blog/x.webp").as_deref(),
+            Some("https://vaultscope.de/uploads/blog/x.webp")
+        );
+        assert_eq!(blog_image_url("https://vaultscope.de", "https://i.example/x.png").as_deref(), Some("https://i.example/x.png"));
+        assert!(blog_image_url("https://vaultscope.de", "//evil.io/x.png").is_none());
+        assert!(blog_image_url("https://vaultscope.de", "http://x.io/a.png").is_none());
     }
 
     #[test]

@@ -214,6 +214,9 @@ pub(crate) async fn create(
     .fetch_one(&state.db)
     .await?;
 
+    if post.status == "published" {
+        crate::outbound_webhooks::emit_blog_published(&state, post.id);
+    }
     Ok(Json(post.into()))
 }
 
@@ -322,6 +325,9 @@ pub(crate) async fn update(
     .fetch_one(&state.db)
     .await?;
 
+    if post.status == "published" {
+        crate::outbound_webhooks::emit_blog_published(&state, post.id);
+    }
     Ok(Json(post.into()))
 }
 

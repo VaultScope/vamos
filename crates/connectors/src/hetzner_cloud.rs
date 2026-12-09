@@ -14,6 +14,14 @@ pub struct HetznerCloud {
     token: String,
 }
 
+/// The new root password from a rebuild response, if Hetzner generated one.
+fn rebuild_root_password(resp: &serde_json::Value) -> Option<String> {
+    resp.get("root_password")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 impl HetznerCloud {
     pub fn new(token: String) -> Self {
         let client = Client::builder()
@@ -215,19 +223,28 @@ impl ProvisioningProvider for HetznerCloud {
     }
 
     async fn reinstall(&self, resource_id: &str, params: &ReinstallParams) -> ConnectorResult<()> {
+        self.reinstall_returning_password(resource_id, params).await.map(|_| ())
+    }
+
+    /// Hetzner answers a rebuild with a fresh `root_password` (null when SSH keys are used).
+    async fn reinstall_returning_password(
+        &self,
+        resource_id: &str,
+        params: &ReinstallParams,
+    ) -> ConnectorResult<Option<String>> {
         let resource_id = Self::validate_server_id(resource_id)?;
         let body = RebuildRequest {
             image: params.image.clone(),
         };
 
-        let _: serde_json::Value = self
+        let resp: serde_json::Value = self
             .request(
                 reqwest::Method::POST,
                 &format!("/servers/{}/actions/rebuild", resource_id),
                 Some(&body),
             )
             .await?;
-        Ok(())
+        Ok(rebuild_root_password(&resp))
     }
 
     async fn modify(&self, _resource_id: &str, _params: &serde_json::Value) -> ConnectorResult<()> {
@@ -248,5 +265,19 @@ impl ProvisioningProvider for HetznerCloud {
             "wss_url": resp.wss_url,
             "password": resp.password,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_password_is_read_from_response() {
+        let with = serde_json::json!({ "action": { "id": 1 }, "root_password": "N3wP4ss" });
+        assert_eq!(rebuild_root_password(&with).as_deref(), Some("N3wP4ss"));
+        let with_keys = serde_json::json!({ "action": { "id": 1 }, "root_password": null });
+        assert!(rebuild_root_password(&with_keys).is_none());
+        assert!(rebuild_root_password(&serde_json::json!({ "root_password": "" })).is_none());
     }
 }

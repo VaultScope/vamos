@@ -428,7 +428,7 @@ pub(crate) async fn pay_invoice(
     })?;
 
     tx.commit().await?;
-    crate::outbound_webhooks::emit_invoice_paid(&state, updated.id, "Stripe");
+    crate::payments::spawn_after_invoice_paid(&state, updated.id, "Stripe");
 
     crate::activity::spawn_record(
         state.db.clone(),

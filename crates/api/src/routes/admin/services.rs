@@ -194,7 +194,7 @@ pub async fn suspend(
     crate::require_permission!(auth, state, "services.suspend");
     let service: Service = sqlx::query_as(
         r#"UPDATE services
-           SET status = 'suspended', updated_at = now()
+           SET status = 'suspended', suspended_for_nonpayment = false, updated_at = now()
            WHERE id = $1 AND status != 'terminated'::service_status
            RETURNING *"#,
     )
@@ -261,7 +261,7 @@ pub async fn reactivate(
     crate::require_permission!(auth, state, "services.suspend");
     let service: Service = sqlx::query_as(
         r#"UPDATE services
-           SET status = 'running', updated_at = now()
+           SET status = 'running', suspended_for_nonpayment = false, updated_at = now()
            WHERE id = $1 AND status != 'terminated'::service_status
            RETURNING *"#,
     )

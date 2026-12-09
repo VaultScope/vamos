@@ -58,6 +58,8 @@ pub fn routes(_state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(register))
         .routes(routes!(verify_email))
         .routes(routes!(resend_verification))
+        .routes(routes!(crate::routes::password_reset::forgot_password))
+        .routes(routes!(crate::routes::password_reset::reset_password))
         .routes(routes!(exchange_impersonation_code))
         .routes(routes!(admin_mfa_setup))
         .routes(routes!(admin_mfa_enable))
@@ -1288,7 +1290,7 @@ pub(crate) async fn register(
     })))
 }
 
-fn dispatch_plain_email(
+pub(crate) fn dispatch_plain_email(
     config: &crate::config::Config,
     db: Option<sqlx::PgPool>,
     to_email: String,

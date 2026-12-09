@@ -339,7 +339,9 @@ impl BillingRunner {
 
             if severely_overdue_invoice.is_some() && policy.auto_suspend {
                 tracing::warn!(grace_days = policy.grace_days, "service {} has an invoice past the grace period; suspending service", row.id);
-                sqlx::query("UPDATE services SET status = 'suspended'::service_status WHERE id = $1")
+                sqlx::query(
+                    "UPDATE services SET status = 'suspended'::service_status, suspended_for_nonpayment = true, updated_at = now() WHERE id = $1",
+                )
                     .bind(row.id)
                     .execute(&mut *tx)
                     .await?;
