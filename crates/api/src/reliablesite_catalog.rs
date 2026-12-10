@@ -1139,6 +1139,7 @@ pub async fn sync_datacenter_to_db_with_policy(
         .map_err(|e| ApiError::Internal(format!("ReliableSite Inventory sync failed: {e}")))?;
 
     let mut tx = db.begin().await?;
+    let price_before = crate::pricing_changes::snapshot(&mut *tx, crate::pricing_changes::Scope::Provider("reliablesite")).await;
     let mut group_ids_seen = std::collections::HashSet::new();
     let mut links_count = 0usize;
     let mut addons_count = 0usize;
@@ -1307,7 +1308,18 @@ pub async fn sync_datacenter_to_db_with_policy(
         }
     }
 
+    let price_after = crate::pricing_changes::snapshot(&mut *tx, crate::pricing_changes::Scope::Provider("reliablesite")).await;
     tx.commit().await?;
+    let price_changes = crate::pricing_changes::diff_products(&price_before, &price_after);
+    let price_affected = crate::pricing_changes::affected_from_snapshot(&price_changes, &price_after);
+    crate::pricing_changes::spawn_record(
+        db.clone(),
+        "product.price_changed",
+        "reliablesite_sync",
+        None,
+        price_changes,
+        price_affected,
+    );
 
     let saved_servers: Vec<ReliableSiteServer> = sqlx::query_as(
         "SELECT * FROM reliablesite_servers WHERE UPPER(data_center) = UPPER($1) ORDER BY product_id ASC",

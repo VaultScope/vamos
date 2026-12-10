@@ -83,7 +83,77 @@ pub async fn reactivate_paid_services(tx: &mut Transaction<'_, Postgres>, invoic
 /// Everything that follows a payment, inside the transaction that marked the invoice paid.
 pub async fn after_invoice_paid(tx: &mut Transaction<'_, Postgres>, invoice_id: Uuid, via: &str) {
     reactivate_paid_services(tx, invoice_id).await;
+    apply_paid_sftp_quota(tx, invoice_id).await;
     crate::outbound_webhooks::queue_invoice_paid(tx, invoice_id, via).await;
+}
+
+/// A converted SFTP trial keeps its trial quota until its first invoice is paid (the renewal
+/// job holds the upgrade back). Once paid, the service gets its plan's quota (the partner's
+/// override, else the product's, else 150 GB) and SFTPGo is updated by a `modify` job.
+///
+/// Runs in a savepoint: a failure here is logged and never rolls back the payment itself.
+pub async fn apply_paid_sftp_quota(tx: &mut Transaction<'_, Postgres>, invoice_id: Uuid) {
+    let Ok(mut sp) = tx.begin().await else { return };
+    let rows: Vec<(Uuid, Uuid, String, Option<String>, i32)> = match sqlx::query_as(
+        "WITH target AS (
+             SELECT s.id, GREATEST(COALESCE(part.quota_gb_override, p.quota_gb, 150), 1) AS gb
+             FROM services s
+             JOIN products p ON p.id = s.product_id
+             LEFT JOIN partners part ON part.id = s.partner_id
+             WHERE p.category = 'sftp'
+               AND NOT s.is_trial
+               AND s.id IN (SELECT li.service_id FROM invoice_line_items li WHERE li.invoice_id = $1 AND li.service_id IS NOT NULL)
+               AND EXISTS (SELECT 1 FROM invoices i WHERE i.id = $1 AND i.status = 'paid'::invoice_status))
+         UPDATE services s SET quota_gb = t.gb, updated_at = now()
+         FROM target t
+         WHERE s.id = t.id AND COALESCE(s.quota_gb, 0) < t.gb
+         RETURNING s.id, s.customer_id, s.provider_resource_id,
+                   (SELECT p.provider FROM products p WHERE p.id = s.product_id), t.gb",
+    )
+    .bind(invoice_id)
+    .fetch_all(&mut *sp)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(%invoice_id, error = %e, "could not apply the paid SFTP quota");
+            return;
+        }
+    };
+    for (service_id, customer_id, resource_id, provider, gb) in &rows {
+        let Some(provider) = provider.as_deref().filter(|p| !p.is_empty() && *p != "manual") else { continue };
+        if resource_id.is_empty() {
+            continue;
+        }
+        let quota_size = (*gb as u64).saturating_mul(1024 * 1024 * 1024);
+        let payload = serde_json::json!({
+            "resource_id": resource_id,
+            "provider_resource_id": resource_id,
+            "quota_size": quota_size,
+        });
+        if let Err(e) = sqlx::query(
+            "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
+             VALUES ($1, 'modify', $2, $3, $4, $5, now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(provider)
+        .bind(customer_id)
+        .bind(service_id)
+        .bind(payload)
+        .execute(&mut *sp)
+        .await
+        {
+            tracing::warn!(%invoice_id, %service_id, error = %e, "could not queue the SFTP quota upgrade");
+            return;
+        }
+    }
+    if let Err(e) = sp.commit().await {
+        tracing::warn!(%invoice_id, error = %e, "could not commit the SFTP quota upgrade");
+        return;
+    }
+    for (service_id, _, _, _, gb) in &rows {
+        tracing::info!(%invoice_id, %service_id, quota_gb = gb, "SFTP quota raised to the paid plan");
+    }
 }
 
 /// [`after_invoice_paid`] for code paths that already committed the payment.

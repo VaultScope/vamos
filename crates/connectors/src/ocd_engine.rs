@@ -1289,23 +1289,10 @@ impl OcdEngine {
             safe_username = format!("vs_{}_{}", safe_username, suffix);
         }
 
-        // Only match by exact `external_id` or by exact email on a non-admin account that has no conflicting `external_id`.
-        // NEVER match by `username` alone to prevent account takeover via username collision.
-        let existing = match self.get_user_by_external_id(external_id).await {
-            Ok(Some(u)) => Some(u),
-            _ => {
-                if let Ok(users) = self.list_users().await {
-                    users.into_iter().find(|u| {
-                        u.external_id.as_deref() == Some(external_id)
-                            || (!u.root_admin
-                                && u.external_id.is_none()
-                                && u.email.eq_ignore_ascii_case(email))
-                    })
-                } else {
-                    None
-                }
-            }
-        };
+        // Match only by our own `external_id`. Matching by email (or username) would let a
+        // customer with an unverified address take over a panel account created by hand,
+        // because the password sync below overwrites its password.
+        let existing = self.get_user_by_external_id(external_id).await?;
 
         if let Some(user) = existing {
             if user.root_admin
@@ -1348,10 +1335,37 @@ impl OcdEngine {
             "language": language.unwrap_or("en"),
             "timezone": "Europe/Berlin"
         });
-        let created: PelicanObject<PelicanUserAttributes> = self
-            .app_request_json(reqwest::Method::POST, "/users", Some(&create_body))
-            .await?;
-        Ok(created.attributes)
+        self.create_user_or_fetch_existing(external_id, &create_body).await
+    }
+
+    /// Creates a panel user, or returns the one another request just created for the same
+    /// `external_id`. Two orders from a new customer arrive at the same time often enough that
+    /// the second `POST /users` hits Pelican's unique constraint (a 500), which used to fail
+    /// that order's provisioning.
+    async fn create_user_or_fetch_existing(
+        &self,
+        external_id: &str,
+        body: &serde_json::Value,
+    ) -> ConnectorResult<PelicanUserAttributes> {
+        static CREATE_USER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = CREATE_USER_LOCK.lock().await;
+        if let Some(existing) = self.get_user_by_external_id(external_id).await? {
+            return Ok(existing);
+        }
+        match self
+            .app_request_json::<PelicanObject<PelicanUserAttributes>>(
+                reqwest::Method::POST,
+                "/users",
+                Some(body),
+            )
+            .await
+        {
+            Ok(created) => Ok(created.attributes),
+            Err(e) => match self.get_user_by_external_id(external_id).await {
+                Ok(Some(existing)) => Ok(existing),
+                _ => Err(e),
+            },
+        }
     }
 
     pub async fn delete_user_by_external_id(&self, external_id: &str) -> ConnectorResult<()> {
@@ -1377,20 +1391,10 @@ impl OcdEngine {
         password: Option<&str>,
         language: Option<&str>,
     ) -> ConnectorResult<PelicanUserAttributes> {
-        if let Ok(Some(existing)) = self.get_user_by_external_id(external_id).await {
+        // Only our own `external_id` identifies the customer's panel account (see
+        // `sync_user_credentials` for why email matching is not allowed).
+        if let Some(existing) = self.get_user_by_external_id(external_id).await? {
             return Ok(existing);
-        }
-
-        // Also check by email in case user already exists on Pelican panel without external_id
-        if let Ok(users) = self.list_users().await {
-            if let Some(found) = users.into_iter().find(|u| {
-                u.external_id.as_deref() == Some(external_id)
-                    || (!u.root_admin
-                        && u.external_id.is_none()
-                        && u.email.eq_ignore_ascii_case(email))
-            }) {
-                return Ok(found);
-            }
         }
 
         let mut safe_username = sanitize_compose_identifier(username, "vsuser").replace('-', "_");
@@ -1411,10 +1415,7 @@ impl OcdEngine {
             "timezone": "Europe/Berlin"
         });
 
-        let created: PelicanObject<PelicanUserAttributes> = self
-            .app_request_json(reqwest::Method::POST, "/users", Some(&payload))
-            .await?;
-        Ok(created.attributes)
+        self.create_user_or_fetch_existing(external_id, &payload).await
     }
 
     // =========================================================================
@@ -1567,6 +1568,41 @@ impl OcdEngine {
                 action, status, txt
             )))
         }
+    }
+
+    /// Reads a small text file from a server's volume through Wings
+    /// (`GET /api/servers/<uuid>/files/contents?file=`). `Ok(None)` when the file doesn't exist.
+    pub async fn wings_read_small_file(&self, server_id: i64, path: &str) -> ConnectorResult<Option<String>> {
+        let (scheme, fqdn, port, srv_uuid, wings_token) =
+            self.resolve_wings_connection(server_id).await?;
+        let url = format!("{}://{}:{}/api/servers/{}/files/contents", scheme, fqdn, port, srv_uuid);
+        let resp = self
+            .client
+            .get(&url)
+            .query(&[("file", path)])
+            .header("Authorization", format!("Bearer {}", wings_token))
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(crate::ConnectorError::Api(format!(
+                "Pelican Wings file read failed ({})",
+                resp.status()
+            )));
+        }
+        // The customer controls this file, so read at most 4 KB of it instead of the whole body.
+        const MAX: usize = 4096;
+        let mut resp = resp;
+        let mut buf: Vec<u8> = Vec::with_capacity(512);
+        while buf.len() < MAX {
+            match resp.chunk().await? {
+                Some(chunk) => buf.extend_from_slice(&chunk[..chunk.len().min(MAX - buf.len())]),
+                None => break,
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
     }
 
     pub async fn list_nodes(&self) -> ConnectorResult<Vec<serde_json::Value>> {
@@ -2122,12 +2158,13 @@ impl OcdEngine {
         environment: &BTreeMap<String, String>,
         egg_id: i64,
         docker_image: Option<&str>,
-        skip_scripts: bool,
     ) -> ConnectorResult<PelicanServerAttributes> {
+        // `skip_scripts` is stored on the server: `true` would make every later reinstall skip
+        // the egg's install script (reinstall and version updates would then do nothing).
         let mut body = serde_json::json!({
             "environment": environment,
             "egg": egg_id,
-            "skip_scripts": skip_scripts,
+            "skip_scripts": false,
         });
         if let Some(obj) = body.as_object_mut() {
             if let Some(st) = startup.filter(|s| !s.is_empty()) {
@@ -2204,6 +2241,16 @@ impl OcdEngine {
     }
 
     pub async fn reinstall_server(&self, server_id: i64) -> ConnectorResult<()> {
+        // Servers changed by older versions may have install scripts switched off, which turns
+        // a reinstall into a plain restart. Switch them back on first (same environment).
+        let current = self.get_server(server_id).await?;
+        let env: BTreeMap<String, String> = current
+            .container
+            .get("environment")
+            .and_then(|e| e.as_object())
+            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .unwrap_or_default();
+        self.update_server_startup(server_id, None, &env, current.egg, None).await?;
         self.app_request_no_content(
             reqwest::Method::POST,
             &format!("/servers/{}/reinstall", server_id),
@@ -2623,6 +2670,11 @@ impl ProvisioningProvider for OcdEngine {
                         .collect()
                 })
                 .unwrap_or_default();
+            let template_image = params
+                .extra
+                .get("docker_image")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty());
 
             let requested_yolk = specs
                 .get("pelican_yolk_image")
@@ -2636,22 +2688,19 @@ impl ProvisioningProvider for OcdEngine {
                 "forgejo" | "gitea" | "pocketbase" | "filebrowser" | "minio" | "ntfy" | "caddy"
             );
 
+            // The image map is keyed by label, so its first entry is alphabetical, not the newest
+            // or the egg's default. Prefer an explicitly requested image, then the catalog image,
+            // then the egg's own default (see `egg_env::choose_egg_image`).
             let docker_image = match requested_yolk {
-                Some(ref img) if !egg_allowed_images.is_empty() && egg_allowed_images.contains(img) => {
-                    Some(img.clone())
-                }
+                Some(ref img) if egg_allowed_images.contains(img) => Some(img.clone()),
                 _ if prefers_debian_runtime => egg_allowed_images
                     .iter()
                     .find(|img| img.contains("debian"))
                     .cloned()
-                    .or_else(|| egg_allowed_images.first().cloned()),
-                _ => egg_allowed_images.first().cloned().or_else(|| {
-                    egg_raw
-                        .as_ref()
-                        .and_then(|e| e.get("docker_image"))
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                }),
+                    .or_else(|| egg_raw.as_ref().and_then(|e| crate::egg_env::choose_egg_image(e, None))),
+                _ => egg_raw
+                    .as_ref()
+                    .and_then(|e| crate::egg_env::choose_egg_image(e, template_image)),
             };
 
             let cfg_env_map = cfg.get("env").and_then(|v| v.as_object());
@@ -2677,35 +2726,10 @@ impl ProvisioningProvider for OcdEngine {
                 &generated_pw,
             );
 
+            // Single-binary apps start through the egg's own `entrypoint.sh`, which knows the app
+            // and its installed version, so only MariaDB needs a startup of its own (it creates
+            // the customer's login on first boot).
             let app_runtime_startup = match app_slug {
-                "pocketbase" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./pocketbase serve --http=0.0.0.0:{{SERVER_PORT}} --dir=/home/container/data'"
-                        .to_string(),
-                ),
-                "forgejo" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./forgejo web --port {{SERVER_PORT}}'"
-                        .to_string(),
-                ),
-                "gitea" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./gitea web --port {{SERVER_PORT}}'"
-                        .to_string(),
-                ),
-                "caddy" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./caddy file-server --listen 0.0.0.0:{{SERVER_PORT}} --root /home/container/public'"
-                        .to_string(),
-                ),
-                "ntfy" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./ntfy serve --listen-http 0.0.0.0:{{SERVER_PORT}}'"
-                        .to_string(),
-                ),
-                "filebrowser" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./filebrowser -a 0.0.0.0 -p {{SERVER_PORT}} -r /home/container/data -d /home/container/data/filebrowser.db'"
-                        .to_string(),
-                ),
-                "minio" => Some(
-                    "sh -c 'echo \"VaultScope OCD Ready\" && exec ./minio server /home/container/data --address 0.0.0.0:{{SERVER_PORT}}'"
-                        .to_string(),
-                ),
                 "mariadb" | "mariadb-11.4" | "mariadb-11.5" | "mariadb-10.3" => {
                     Some(build_mariadb_startup_command(&mdb_user, &mdb_pass, &mdb_db))
                 }
@@ -2721,143 +2745,33 @@ impl ProvisioningProvider for OcdEngine {
                     .map(str::to_string)
             });
 
-            let mut env_obj = serde_json::Map::new();
-            // Seed Egg default variables first so Pelican's validator never fails on missing required variables
-            if let Some(vars) = egg_raw
-                .as_ref()
-                .and_then(|e| e.get("relationships"))
-                .and_then(|r| r.get("variables"))
-                .and_then(|v| v.get("data"))
-                .and_then(|d| d.as_array())
-            {
-                for v in vars {
-                    if let Some(attr) = v.get("attributes") {
-                        if let Some(env_key) = attr.get("env_variable").and_then(|k| k.as_str()) {
-                            let def_val = attr
-                                .get("default_value")
-                                .and_then(|dv| {
-                                    dv.as_str()
-                                        .map(str::to_string)
-                                        .or_else(|| dv.as_i64().map(|n| n.to_string()))
-                                })
-                                .unwrap_or_default();
-                            let resolved_val = if def_val.is_empty() {
-                                match env_key {
-                                    "APP_IMAGE" => params
-                                        .extra
-                                        .get("docker_image")
-                                        .and_then(|x| x.as_str())
-                                        .unwrap_or("alpine:latest")
-                                        .to_string(),
-                                    "Startup_Command" => {
-                                        "echo \"VaultScope OCD Container Ready\"".to_string()
-                                    }
-                                    "MAIN_FILE" => "index.js".to_string(),
-                                    "PY_FILE" => "app.py".to_string(),
-                                    "JARFILE" | "SERVER_JARFILE" => "server.jar".to_string(),
-                                    "EXECUTABLE" => "app".to_string(),
-                                    "GO_PACKAGE" => "main".to_string(),
-                                    "LUA_FILE" => "app.lua".to_string(),
-                                    "JS_FILE" => "bot.js".to_string(),
-                                    "MONGO_USER_PASS" | "MARIADB_PASSWORD" => generated_pw.clone(),
-                                    "COMPOSE_SERVICES" => app_slug.to_string(),
-                                    _ => String::new(),
-                                }
-                            } else {
-                                def_val
-                            };
-                            env_obj.insert(
-                                env_key.to_string(),
-                                serde_json::Value::String(resolved_val),
-                            );
-                        }
-                    }
+            let env_obj = build_egg_environment(
+                egg_raw.as_ref(),
+                app_slug,
+                cfg.get("env").and_then(|v| v.as_object()),
+                template_image,
+                &generated_pw,
+            );
+            let mut env_obj = env_obj;
+            if let Some(ref raw) = egg_raw {
+                // The installed release is chosen by VaultScope (the catalog's latest), never by
+                // the order, so nobody can pin a server to an old, vulnerable release.
+                if crate::egg_env::egg_variables(raw).iter().any(|v| v.env_variable == "APP_VERSION") {
+                    let version = params
+                        .extra
+                        .get("app_version")
+                        .and_then(|v| v.as_str())
+                        .map(|v| v.trim().trim_start_matches('v'))
+                        .filter(|v| crate::egg_env::is_valid_app_version(v))
+                        .unwrap_or("");
+                    env_obj.insert("APP_VERSION".into(), serde_json::Value::String(version.to_string()));
                 }
             }
-
-            if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
-                for (k, v) in env_map {
-                    let key_trimmed = k.trim();
-                    let upper = key_trimmed.to_ascii_uppercase();
-                    if key_trimmed.is_empty()
-                        || upper == "APP_IMAGE"
-                        || upper == "OCD_APP_SLUG"
-                        || upper == "STARTUP"
-                        || upper == "STARTUP_COMMAND"
-                        || upper == "LD_PRELOAD"
-                        || upper == "LD_LIBRARY_PATH"
-                        || upper == "DOCKER_HOST"
-                        || upper.starts_with("VAULTSCOPE_")
-                        || upper.starts_with("P_SERVER_")
-                        || upper.starts_with("PELICAN_")
-                    {
-                        continue;
-                    }
-                    if let Some(s) = v.as_str() {
-                        env_obj.insert(key_trimmed.to_string(), serde_json::Value::String(s.to_string()));
-                    } else if v.is_number() || v.is_boolean() {
-                        env_obj.insert(key_trimmed.to_string(), serde_json::Value::String(v.to_string()));
-                    }
-                }
-            }
-
-            if let Some(tpl_img) = params.extra.get("docker_image").and_then(|v| v.as_str()) {
-                if env_obj.contains_key("APP_IMAGE") {
-                    env_obj.insert(
-                        "APP_IMAGE".to_string(),
-                        serde_json::Value::String(tpl_img.to_string()),
-                    );
-                }
-            }
-
-            if !app_slug.is_empty() {
-                env_obj.insert(
-                    "OCD_APP_SLUG".to_string(),
-                    serde_json::Value::String(app_slug.to_string()),
-                );
-            }
-            if matches!(app_slug, "postgres" | "postgresql-16" | "postgresql-14") {
-                if let Some(u) = env_obj.get("POSTGRES_USER").cloned() {
-                    env_obj.insert("PGUSER".to_string(), u);
-                }
-                if let Some(p) = env_obj.get("POSTGRES_PASSWORD").cloned() {
-                    env_obj.insert("PGPASSWORD".to_string(), p);
-                }
-                if let Some(p) = env_obj.get("PGPASSWORD").and_then(|v| v.as_str()) {
-                    if p == "Pl3453Ch4n63M3!" || p.is_empty() {
-                        env_obj.insert(
-                            "PGPASSWORD".to_string(),
-                            serde_json::Value::String(generated_pw.clone()),
-                        );
-                    }
-                }
-            }
-            if matches!(app_slug, "redis" | "redis-7" | "redis-6" | "redis-5" | "valkey") {
-                let needs_pw = env_obj
-                    .get("SERVER_PASSWORD")
-                    .and_then(|v| v.as_str())
-                    .map(|p| p == "P@55w0rd" || p.is_empty())
-                    .unwrap_or(false);
-                if needs_pw {
-                    env_obj.insert(
-                        "SERVER_PASSWORD".to_string(),
-                        serde_json::Value::String(generated_pw.clone()),
-                    );
-                }
-            }
-            if matches!(app_slug, "mariadb" | "mariadb-11.4" | "mariadb-11.5" | "mariadb-10.3") {
-                env_obj
-                    .entry("MARIADB_USER".to_string())
-                    .or_insert_with(|| serde_json::Value::String("vaultscope".to_string()));
-                env_obj
-                    .entry("MARIADB_DATABASE".to_string())
-                    .or_insert_with(|| serde_json::Value::String("vaultscope".to_string()));
-                if !env_obj.contains_key("MARIADB_PASSWORD") {
-                    env_obj.insert(
-                        "MARIADB_PASSWORD".to_string(),
-                        serde_json::Value::String(generated_pw.clone()),
-                    );
-                }
+            if let Some(ref raw) = egg_raw {
+                let vars = crate::egg_env::egg_variables(raw);
+                crate::egg_env::validate_egg_environment(&vars, &env_obj).map_err(|msg| {
+                    crate::ConnectorError::Api(format!("Invalid app configuration: {}", msg))
+                })?;
             }
 
             let external_id = params
@@ -2895,8 +2809,22 @@ impl ProvisioningProvider for OcdEngine {
             let mut assigned_endpoint = default_node_endpoint.clone();
             let mut assigned_ip_port = String::from("176.9.0.167");
             let mut assigned_port: Option<i64> = None;
-            if let Some(node_id) = self.default_node_id {
-                if let Ok(Some(free_alloc)) = self.find_first_free_node_allocation(node_id).await {
+            // Every app needs a port: without an allocation Pelican hands the container
+            // SERVER_PORT=0 and apps that listen on it refuse to start. With no configured node
+            // the panel's only node is used; a server is never created without an allocation.
+            let node_for_alloc = match self.default_node_id {
+                Some(n) => Some(n),
+                None => {
+                    let nodes = self.list_nodes().await?;
+                    let ids: Vec<i64> = nodes
+                        .iter()
+                        .filter_map(|n| n.get("id").and_then(|v| v.as_i64()))
+                        .collect();
+                    if ids.len() == 1 { Some(ids[0]) } else { None }
+                }
+            };
+            if let Some(node_id) = node_for_alloc {
+                if let Some(free_alloc) = self.find_first_free_node_allocation(node_id).await? {
                         let host_alias = free_alloc
                             .alias
                             .as_deref()
@@ -2943,17 +2871,15 @@ impl ProvisioningProvider for OcdEngine {
                 if let Some(st) = startup_cmd {
                     obj.insert("startup".to_string(), serde_json::Value::String(st));
                 }
-                if let Some(alloc) = allocation_block {
-                    obj.insert("allocation".to_string(), alloc);
-                } else {
-                    obj.insert(
-                        "deploy".to_string(),
-                        serde_json::json!({
-                            "tags": [],
-                            "dedicated_ip": false,
-                            "port_range": []
-                        }),
-                    );
+                match allocation_block {
+                    Some(alloc) => {
+                        obj.insert("allocation".to_string(), alloc);
+                    }
+                    None => {
+                        return Err(crate::ConnectorError::Api(
+                            "No free port is available on the OCD node right now. Please try again later or contact support.".into(),
+                        ));
+                    }
                 }
             }
 
@@ -3072,6 +2998,15 @@ impl ProvisioningProvider for OcdEngine {
         Ok(())
     }
 
+    async fn release_dns_records(&self, records: &[(String, Option<String>)]) -> ConnectorResult<()> {
+        for (fqdn, record_id) in records {
+            if let Err(e) = self.delete_cloudflare_subdomain_record(fqdn, record_id.as_deref()).await {
+                tracing::warn!(fqdn = %fqdn, error = %e, "could not remove DNS record of a deleted OCD app");
+            }
+        }
+        Ok(())
+    }
+
     async fn reinstall(&self, resource_id: &str, _params: &ReinstallParams) -> ConnectorResult<()> {
         if self.is_live_pelican() {
             if let Some(server_id) = self.parse_pelican_server_id(resource_id) {
@@ -3100,7 +3035,6 @@ impl ProvisioningProvider for OcdEngine {
                         &env_map,
                         current.egg,
                         image,
-                        true,
                     )
                     .await?;
                 }
@@ -3165,6 +3099,115 @@ fn sanitize_sql_secret(raw: &str, fallback: &str) -> String {
 }
 
 /// Build Pelican MariaDB startup command that seeds remote `@'%'` access and forwards `shutdown` on stdin fd 3.
+/// Customer env keys that may never be forwarded to Pelican.
+fn is_reserved_pelican_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    key.is_empty()
+        || matches!(
+            upper.as_str(),
+            "APP_IMAGE"
+                | "OCD_APP_SLUG"
+                | "STARTUP"
+                | "STARTUP_COMMAND"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "DOCKER_HOST"
+                | "APP_VERSION"
+        )
+        || upper.starts_with("VAULTSCOPE_")
+        || upper.starts_with("P_SERVER_")
+        || upper.starts_with("PELICAN_")
+}
+
+/// Builds the `environment` for a new Pelican server: the egg's defaults, then the customer's
+/// values, then catalog aliases, and finally replaces every secret that is empty-but-required
+/// or still the egg's published default. Shared by provisioning and the order-time check so
+/// both see exactly the same values.
+pub fn build_egg_environment(
+    egg_raw: Option<&serde_json::Value>,
+    app_slug: &str,
+    cfg_env: Option<&serde_json::Map<String, serde_json::Value>>,
+    template_image: Option<&str>,
+    generated_pw: &str,
+) -> serde_json::Map<String, serde_json::Value> {
+    use serde_json::Value;
+    let vars = egg_raw.map(crate::egg_env::egg_variables).unwrap_or_default();
+    let mut env = serde_json::Map::new();
+
+    // 1. Egg defaults, with sensible values for empty required file names.
+    for v in &vars {
+        let value = if v.default_value.is_empty() {
+            match v.env_variable.as_str() {
+                "APP_IMAGE" => template_image.unwrap_or("alpine:latest").to_string(),
+                "Startup_Command" => "echo \"VaultScope OCD Container Ready\"".to_string(),
+                "MAIN_FILE" => "index.js".to_string(),
+                "PY_FILE" => "app.py".to_string(),
+                "JARFILE" | "SERVER_JARFILE" => "server.jar".to_string(),
+                "EXECUTABLE" => "app".to_string(),
+                "GO_PACKAGE" => "main".to_string(),
+                "LUA_FILE" => "app.lua".to_string(),
+                "JS_FILE" => "bot.js".to_string(),
+                "COMPOSE_SERVICES" => app_slug.to_string(),
+                _ => String::new(),
+            }
+        } else {
+            v.default_value.clone()
+        };
+        env.insert(v.env_variable.clone(), Value::String(value));
+    }
+
+    // 2. The customer's values. Empty secrets are skipped so step 4 can generate one instead
+    //    of sending "" (which fails `required` and used to break MongoDB orders).
+    if let Some(map) = cfg_env {
+        for (k, v) in map {
+            let key = k.trim();
+            if is_reserved_pelican_env_key(key) {
+                continue;
+            }
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Number(_) | Value::Bool(_) => v.to_string(),
+                _ => continue,
+            };
+            if s.is_empty() && crate::egg_env::is_secret_variable(key) {
+                continue;
+            }
+            env.insert(key.to_string(), Value::String(s));
+        }
+    }
+
+    // 3. Catalog image for generic eggs, app slug, and catalog-to-egg aliases. The aliases
+    //    follow the egg's variables, not the app slug, so every route to a Postgres egg is
+    //    covered.
+    if let Some(img) = template_image {
+        if env.contains_key("APP_IMAGE") {
+            env.insert("APP_IMAGE".into(), Value::String(img.to_string()));
+        }
+    }
+    if !app_slug.is_empty() {
+        env.insert("OCD_APP_SLUG".into(), Value::String(app_slug.to_string()));
+    }
+    let defines = |name: &str| vars.iter().any(|v| v.env_variable == name);
+    for (egg_key, catalog_key) in [("PGUSER", "POSTGRES_USER"), ("PGPASSWORD", "POSTGRES_PASSWORD")] {
+        if defines(egg_key) {
+            if let Some(val) = env
+                .get(catalog_key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                env.insert(egg_key.into(), Value::String(val));
+            }
+        }
+    }
+
+    // 4. No secret may keep an empty-required or published default value.
+    crate::egg_env::harden_egg_secrets(&vars, &mut env, generated_pw, &|len| {
+        vaultscope_common::crypto::generate_random_secret(len)
+    });
+    env
+}
+
 fn build_mariadb_startup_command(user: &str, password: &str, database: &str) -> String {
     let u = sanitize_sql_ident(user, "vaultscope");
     let p = sanitize_sql_secret(password, "vaultscope");
@@ -3344,6 +3387,64 @@ services:
             OcdEngine::extract_cloudflare_zone_name("custom.example.com", "vaultscope.dev"),
             "example.com"
         );
+    }
+
+    fn pg_egg() -> serde_json::Value {
+        serde_json::json!({"relationships":{"variables":{"data":[
+            {"attributes":{"name":"Superuser","env_variable":"PGUSER","default_value":"pelican","rules":["required","string","max:20"]}},
+            {"attributes":{"name":"Superuser Password","env_variable":"PGPASSWORD","default_value":"Pl3453Ch4n63M3!","rules":["required","string","max:20"]}}
+        ]}}})
+    }
+
+    #[test]
+    fn egg_environment_never_keeps_a_published_default_password() {
+        let pw = "Abcdefghij0123456789";
+        // Egg chosen by id with no catalog slug: this is how `pg-live` kept the default.
+        let env = build_egg_environment(Some(&pg_egg()), "", None, None, pw);
+        assert_eq!(env["PGPASSWORD"], serde_json::json!(pw));
+        assert_eq!(env["PGUSER"], serde_json::json!("pelican"));
+
+        // Storefront sends secrets as "" when the customer leaves them blank.
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("POSTGRES_USER".into(), serde_json::json!("vaultscope"));
+        cfg.insert("POSTGRES_PASSWORD".into(), serde_json::json!(""));
+        let env = build_egg_environment(Some(&pg_egg()), "postgres", Some(&cfg), None, pw);
+        assert_eq!(env["PGPASSWORD"], serde_json::json!(pw));
+        assert_eq!(env["PGUSER"], serde_json::json!("vaultscope"));
+
+        // A password the customer typed is kept.
+        cfg.insert("POSTGRES_PASSWORD".into(), serde_json::json!("typed-by-me-42"));
+        let env = build_egg_environment(Some(&pg_egg()), "postgres", Some(&cfg), None, pw);
+        assert_eq!(env["PGPASSWORD"], serde_json::json!("typed-by-me-42"));
+    }
+
+    #[test]
+    fn egg_environment_fills_required_empty_secret_and_flags_overlong_values() {
+        let mongo = serde_json::json!({"relationships":{"variables":{"data":[
+            {"attributes":{"name":"Mongo Admin Password","env_variable":"MONGO_USER_PASS","default_value":"","rules":["required","string"]}}
+        ]}}});
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("MONGO_USER_PASS".into(), serde_json::json!(""));
+        let env = build_egg_environment(Some(&mongo), "mongodb", Some(&cfg), None, "Abcdefghij0123456789");
+        assert_eq!(env["MONGO_USER_PASS"], serde_json::json!("Abcdefghij0123456789"));
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("POSTGRES_PASSWORD".into(), serde_json::json!("x".repeat(28)));
+        let env = build_egg_environment(Some(&pg_egg()), "postgres", Some(&cfg), None, "Abcdefghij0123456789");
+        let vars = crate::egg_env::egg_variables(&pg_egg());
+        let err = crate::egg_env::validate_egg_environment(&vars, &env).unwrap_err();
+        assert!(err.contains("Superuser Password") && err.contains("20"), "{err}");
+    }
+
+    #[test]
+    fn egg_environment_drops_reserved_keys() {
+        let mut cfg = serde_json::Map::new();
+        for k in ["STARTUP", "P_SERVER_UUID", "LD_PRELOAD", "OCD_APP_SLUG", "PELICAN_X"] {
+            cfg.insert(k.into(), serde_json::json!("evil"));
+        }
+        let env = build_egg_environment(None, "caddy", Some(&cfg), None, "pw");
+        assert_eq!(env.len(), 1);
+        assert_eq!(env["OCD_APP_SLUG"], serde_json::json!("caddy"));
     }
 
     #[test]

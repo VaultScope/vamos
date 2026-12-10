@@ -1,0 +1,70 @@
+{
+    "_comment": "VaultScope Apps egg. Source: deploy/pelican/eggs/src/install.sh",
+    "meta": {
+        "version": "PLCN_v3",
+        "update_url": null
+    },
+    "name": "VaultScope Apps",
+    "author": "support@vaultscope.de",
+    "uuid": "6f1d3c2a-8b47-4e59-9a1c-5d7e2b4f8a30",
+    "description": "Single-binary apps installed at a chosen release (Forgejo, Gitea, PocketBase, File Browser, ntfy, Caddy, Uptime Kuma) and a static web container. Reinstalling with a new APP_VERSION updates the app and keeps data/ and public/.",
+    "icon": null,
+    "tags": [
+        "ocd",
+        "vaultscope",
+        "apps"
+    ],
+    "features": [],
+    "docker_images": {
+        "Debian (Default)": "ghcr.io/parkervcp/yolks:debian",
+        "Node.js 22": "ghcr.io/pelican-eggs/yolks:nodejs_22"
+    },
+    "file_denylist": [],
+    "startup_commands": {
+        "Default": "sh ./entrypoint.sh"
+    },
+    "config": {
+        "files": "{}",
+        "startup": "{\n    \"done\": \"VaultScope OCD Ready\"\n}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# VaultScope Apps: installs or updates one app. Data in /home/container/data and the\n# static site in /home/container/public are never removed, so this also runs for updates.\nset -euo pipefail\nexport DEBIAN_FRONTEND=noninteractive\napt-get update -y >/dev/null\napt-get install -y --no-install-recommends curl ca-certificates git tar unzip jq busybox-static >/dev/null\n\nSERVER=/mnt/server\nmkdir -p \"$SERVER/data\" \"$SERVER/public\"\n# Keep the output of the last install next to the app, for support (holds no secrets).\nexec > >(tee \"$SERVER/.vs-install.log\") 2>&1\ntrap 'echo \"==> Install failed at line $LINENO (exit $?)\"' ERR\ncd \"$SERVER\"\ncp /bin/busybox \"$SERVER/busybox\" && chmod +x \"$SERVER/busybox\"\n\ncase \"$(uname -m)\" in x86_64) ARCH=amd64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo \"Unsupported CPU\"; exit 1 ;; esac\nSLUG=\"${OCD_APP_SLUG:-docker-container}\"\nVER=\"${APP_VERSION:-}\"\nVER=\"${VER#v}\"\ncase \"$VER\" in *[!0-9A-Za-z._-]*) echo \"APP_VERSION has invalid characters\"; exit 1 ;; esac\n\ngh_latest() { curl -fsSL --retry 3 \"https://api.github.com/repos/$1/releases/latest\" | jq -r .tag_name | sed 's/^v//'; }\nfetch() { curl -fsSL --retry 3 --retry-delay 2 -o \"$2\" \"$1\"; }\nsha_check() { # file, url of a sha256 file whose first field is the hash\n  fetch \"$2\" \"$TMP/sum\"\n  echo \"$(cut -d' ' -f1 \"$TMP/sum\")  $1\" | sha256sum -c - >/dev/null || { echo \"Checksum mismatch for $1\"; exit 1; }\n}\n# Downloads go to the server disk: the install container's /tmp is a small tmpfs (about 100 MB)\n# and some apps are larger than that.\nrm -rf \"$SERVER\"/.vs-tmp.*\nTMP=$(mktemp -d -p \"$SERVER\" .vs-tmp.XXXXXX)\ntrap 'rm -rf \"$TMP\"' EXIT\n\ncase \"$SLUG\" in\n  forgejo)\n    [ -n \"$VER\" ] || VER=$(curl -fsSL --retry 3 https://codeberg.org/api/v1/repos/forgejo/forgejo/releases/latest | jq -r .tag_name | sed 's/^v//')\n    U=\"https://codeberg.org/forgejo/forgejo/releases/download/v${VER}/forgejo-${VER}-linux-${ARCH}\"\n    fetch \"$U\" \"$TMP/forgejo\"; sha_check \"$TMP/forgejo\" \"$U.sha256\"\n    install -m 755 \"$TMP/forgejo\" \"$SERVER/forgejo\" ;;\n  gitea)\n    [ -n \"$VER\" ] || VER=$(gh_latest go-gitea/gitea)\n    U=\"https://dl.gitea.com/gitea/${VER}/gitea-${VER}-linux-${ARCH}\"\n    fetch \"$U\" \"$TMP/gitea\"; sha_check \"$TMP/gitea\" \"$U.sha256\"\n    install -m 755 \"$TMP/gitea\" \"$SERVER/gitea\" ;;\n  pocketbase)\n    [ -n \"$VER\" ] || VER=$(gh_latest pocketbase/pocketbase)\n    fetch \"https://github.com/pocketbase/pocketbase/releases/download/v${VER}/pocketbase_${VER}_linux_${ARCH}.zip\" \"$TMP/pb.zip\"\n    unzip -o -q \"$TMP/pb.zip\" pocketbase -d \"$TMP\" && install -m 755 \"$TMP/pocketbase\" \"$SERVER/pocketbase\" ;;\n  filebrowser)\n    [ -n \"$VER\" ] || VER=$(gh_latest filebrowser/filebrowser)\n    fetch \"https://github.com/filebrowser/filebrowser/releases/download/v${VER}/linux-${ARCH}-filebrowser.tar.gz\" \"$TMP/fb.tgz\"\n    tar -xzf \"$TMP/fb.tgz\" -C \"$TMP\" filebrowser && install -m 755 \"$TMP/filebrowser\" \"$SERVER/filebrowser\" ;;\n  ntfy)\n    [ -n \"$VER\" ] || VER=$(gh_latest binwiederhier/ntfy)\n    fetch \"https://github.com/binwiederhier/ntfy/releases/download/v${VER}/ntfy_${VER}_linux_${ARCH}.tar.gz\" \"$TMP/ntfy.tgz\"\n    tar -xzf \"$TMP/ntfy.tgz\" -C \"$TMP\" && install -m 755 \"$TMP/ntfy_${VER}_linux_${ARCH}/ntfy\" \"$SERVER/ntfy\" ;;\n  caddy)\n    [ -n \"$VER\" ] || VER=$(gh_latest caddyserver/caddy)\n    fetch \"https://github.com/caddyserver/caddy/releases/download/v${VER}/caddy_${VER}_linux_${ARCH}.tar.gz\" \"$TMP/caddy.tgz\"\n    tar -xzf \"$TMP/caddy.tgz\" -C \"$TMP\" caddy && install -m 755 \"$TMP/caddy\" \"$SERVER/caddy\" ;;\n  uptime-kuma)\n    [ -n \"$VER\" ] || VER=$(gh_latest louislam/uptime-kuma)\n    git clone -q --depth 1 --branch \"$VER\" https://github.com/louislam/uptime-kuma.git \"$TMP/uk\"\n    rm -rf \"$SERVER/node_modules\" \"$SERVER/server\" \"$SERVER/src\" \"$SERVER/dist\" \"$SERVER/db\"\n    (cd \"$TMP/uk\" && rm -rf .git && npm ci --omit=dev --no-audit --no-fund >/dev/null && npm run download-dist >/dev/null)\n    cp -a \"$TMP/uk/.\" \"$SERVER/\" ;;\n  docker-container)\n    VER=\"static\" ;;\n  *)\n    echo \"Unknown app '$SLUG'\"; exit 1 ;;\nesac\nrm -rf \"$TMP\"\nprintf '%s\\n' \"$VER\" > \"$SERVER/.vs-app-version\"\n\nif [ ! -f \"$SERVER/public/index.html\" ]; then\n  cat > \"$SERVER/public/index.html\" <<'HTML'\n<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>It works</title></head>\n<body style=\"font-family:system-ui,sans-serif;background:#09090d;color:#f4f4f6;display:flex;align-items:center;justify-content:center;height:100vh;margin:0\">\n<div><h1>It works</h1><p>Upload your site to <code>public/</code> to replace this page.</p></div></body></html>\nHTML\nfi\n\ncat > \"$SERVER/entrypoint.sh\" <<'SH'\n#!/bin/sh\ncd /home/container\nPORT=\"${SERVER_PORT:-8080}\"\nSLUG=\"${OCD_APP_SLUG:-docker-container}\"\nVER=\"$(cat .vs-app-version 2>/dev/null || echo unknown)\"\necho \"==> ${SLUG} ${VER} on port ${PORT}\"\necho \"VaultScope OCD Ready\"\ncase \"$SLUG\" in\n  forgejo)     export FORGEJO_WORK_DIR=/home/container/data; exec ./forgejo web --port \"$PORT\" ;;\n  gitea)       export GITEA_WORK_DIR=/home/container/data; exec ./gitea web --port \"$PORT\" ;;\n  pocketbase)  exec ./pocketbase serve --http=\"0.0.0.0:${PORT}\" --dir=/home/container/data ;;\n  filebrowser) exec ./filebrowser -a 0.0.0.0 -p \"$PORT\" -r /home/container/data -d /home/container/data/filebrowser.db ;;\n  ntfy)        exec ./ntfy serve --listen-http \"0.0.0.0:${PORT}\" --cache-file /home/container/data/cache.db ;;\n  caddy)       exec ./caddy file-server --listen \"0.0.0.0:${PORT}\" --root /home/container/public ;;\n  uptime-kuma) export DATA_DIR=/home/container/data/; exec node server/server.js --port=\"$PORT\" ;;\n  *)           exec ./busybox httpd -f -p \"0.0.0.0:${PORT}\" -h /home/container/public ;;\nesac\nSH\nchmod +x \"$SERVER/entrypoint.sh\"\necho \"==> Installed ${SLUG} ${VER}\"\n",
+            "container": "node:22-bookworm",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "sort": 1,
+            "name": "App",
+            "description": "Which app this server runs. Set by VaultScope.",
+            "env_variable": "OCD_APP_SLUG",
+            "default_value": "docker-container",
+            "user_viewable": true,
+            "user_editable": false,
+            "rules": [
+                "required",
+                "string",
+                "in:forgejo,gitea,pocketbase,filebrowser,ntfy,caddy,uptime-kuma,docker-container"
+            ]
+        },
+        {
+            "sort": 2,
+            "name": "App version",
+            "description": "Release that gets installed. Empty means the latest release. Changed by VaultScope when you update.",
+            "env_variable": "APP_VERSION",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": false,
+            "rules": [
+                "nullable",
+                "string",
+                "max:32",
+                "regex:/^[0-9A-Za-z._-]*$/"
+            ]
+        }
+    ]
+}

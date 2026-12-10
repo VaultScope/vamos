@@ -639,6 +639,7 @@ pub(crate) async fn apply_costs(
     if payload.product_ids.is_empty() || payload.product_ids.len() > 200 {
         return Err(ApiError::BadRequest("Send between 1 and 200 product ids.".into()));
     }
+    let before = crate::pricing_changes::snapshot(&state.db, crate::pricing_changes::Scope::Ids(&payload.product_ids)).await;
     let mut tx = state.db.begin().await?;
     let rows: Vec<(Uuid, String, Decimal, Decimal, Decimal)> = sqlx::query_as(
         r#"WITH matched AS (
@@ -657,6 +658,17 @@ pub(crate) async fn apply_costs(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let after = crate::pricing_changes::snapshot(&state.db, crate::pricing_changes::Scope::Ids(&payload.product_ids)).await;
+    let changes = crate::pricing_changes::diff_products(&before, &after);
+    let affected = crate::pricing_changes::affected_from_snapshot(&changes, &after);
+    crate::pricing_changes::spawn_record(
+        state.db.clone(),
+        "product.price_changed",
+        "apply_costs",
+        Some(auth.0.email.clone()),
+        changes,
+        affected,
+    );
 
     let applied: Vec<AppliedCost> = rows
         .into_iter()
@@ -737,7 +749,7 @@ pub async fn run_sync(
     .await?;
 
     let outcome = sync_inner(state, provider, data_center).await;
-    let (ok, counts, error) = match outcome {
+    let (ok, mut counts, error) = match outcome {
         Ok(c) => (true, c, None),
         Err(e) => {
             tracing::warn!(provider, error = %e, "provider catalog sync failed");
@@ -773,6 +785,15 @@ pub async fn run_sync(
             .link("/providers")
             .severity(Severity::Critical),
         );
+    } else if !counts.offer_changes.is_empty() {
+        let changes = std::mem::take(&mut counts.offer_changes);
+        let affected = crate::pricing_changes::affected_by_offers(&state.db, provider, &changes).await;
+        let source = if provider == HETZNER_CLOUD { "hetzner_cloud_sync" } else { "hetzner_robot_sync" };
+        let actor: Option<String> = match staff_id {
+            Some(sid) => sqlx::query_scalar("SELECT email FROM staff WHERE id = $1").bind(sid).fetch_optional(&state.db).await.ok().flatten(),
+            None => None,
+        };
+        crate::pricing_changes::spawn_record(state.db.clone(), "provider.price_changed", source, actor, changes, affected);
     } else if run.price_changes > 0 {
         crate::outbound_webhooks::emit(
             state,
@@ -795,6 +816,8 @@ struct SyncCounts {
     added: i32,
     removed: i32,
     price_changes: i32,
+    /// Offers whose monthly price changed, old and new (auctions excluded).
+    offer_changes: Vec<crate::pricing_changes::Change>,
 }
 
 async fn sync_inner(state: &AppState, provider: &str, data_center: Option<String>) -> Result<SyncCounts, String> {
@@ -842,7 +865,7 @@ async fn store_offers(db: &PgPool, provider: &str, offers: &[ProviderOffer]) -> 
     let mut tx = db.begin().await?;
     let mut counts = SyncCounts { seen: offers.len() as i32, ..Default::default() };
     for o in offers {
-        let (inserted, changed): (bool, bool) = sqlx::query_as(
+        let (inserted, changed, old_monthly): (bool, bool, Option<Decimal>) = sqlx::query_as(
             r#"INSERT INTO provider_catalog
                    (provider, offer_id, kind, name, specs, locations, monthly_net, setup_net, hourly_net,
                     currency, prices, available, deprecated, synced_at)
@@ -864,7 +887,7 @@ async fn store_offers(db: &PgPool, provider: &str, offers: &[ProviderOffer]) -> 
                    available = EXCLUDED.available,
                    deprecated = EXCLUDED.deprecated,
                    synced_at = now()
-               RETURNING (xmax = 0) AS inserted, COALESCE(price_changed_at = now(), false) AS changed"#,
+               RETURNING (xmax = 0) AS inserted, COALESCE(price_changed_at = now(), false) AS changed, previous_monthly_net"#,
         )
         .bind(provider)
         .bind(&o.offer_id)
@@ -886,6 +909,16 @@ async fn store_offers(db: &PgPool, provider: &str, offers: &[ProviderOffer]) -> 
         } else if changed && o.kind != "auction" {
             // Auction prices drop on a timer; counting them would drown real changes.
             counts.price_changes += 1;
+            if let (Some(old), Some(new)) = (old_monthly, o.monthly_net) {
+                counts.offer_changes.push(crate::pricing_changes::Change {
+                    kind: "offer",
+                    id: o.offer_id.clone(),
+                    name: if o.name.trim().is_empty() { o.offer_id.clone() } else { format!("{} ({})", o.name, o.offer_id) },
+                    field: "provider_cost",
+                    old: old.round_dp(2),
+                    new: new.round_dp(2),
+                });
+            }
         }
     }
     let seen: Vec<String> = offers.iter().map(|o| o.offer_id.clone()).collect();

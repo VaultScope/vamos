@@ -287,6 +287,14 @@ impl BillingRunner {
                     .execute(&mut *tx)
                     .await?;
 
+                // The delete job also removes the subdomains' DNS records, so none are left behind.
+                let removed: Vec<(String, Option<String>)> = sqlx::query_as(
+                    "DELETE FROM ocd_domains WHERE service_id = $1 AND domain_type = 'vaultscope_subdomain'
+                     RETURNING domain, cloudflare_record_id",
+                )
+                .bind(row.id)
+                .fetch_all(&mut *tx)
+                .await?;
                 sqlx::query("DELETE FROM ocd_domains WHERE service_id = $1")
                     .bind(row.id)
                     .execute(&mut *tx)
@@ -294,8 +302,13 @@ impl BillingRunner {
 
                 if !row.provider_resource_id.is_empty() {
                     let job_id = Uuid::now_v7();
+                    let dns_records: Vec<serde_json::Value> = removed
+                        .iter()
+                        .map(|(d, r)| serde_json::json!({ "domain": d, "record_id": r }))
+                        .collect();
                     let payload = serde_json::json!({
                         "resource_id": row.provider_resource_id,
+                        "dns_records": dns_records,
                     });
 
                     sqlx::query(

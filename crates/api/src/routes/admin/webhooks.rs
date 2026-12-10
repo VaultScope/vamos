@@ -226,10 +226,35 @@ pub fn sample_message(event: &str) -> WebhookMessage {
         "provider.sync_failed" => WebhookMessage::new("Hetzner Cloud sync failed", "The provider did not answer in time.")
             .link("/providers")
             .severity(Severity::Critical),
-        "provider.price_changed" => WebhookMessage::new("Hetzner Cloud: 3 price changes", "Check products that use these offers.")
-            .field("Offers", "26 seen, 2 new, 1 gone")
+        "provider.price_changed" => WebhookMessage::new("Price change: CX22 (cx22) (Hetzner Cloud sync)", "1 change · 1 product affected · 1 now sell at or below cost")
+            .field("Source", "Hetzner Cloud sync")
+            .field("By", "automatic")
+            .block(
+                "Price changes",
+                "diff",
+                "- CX22 (cx22)                       provider       4.59\n+ CX22 (cx22)                       provider       7.10  (+54.7%)\n",
+            )
+            .block(
+                "Affected products",
+                "",
+                "Product                                Price      Cost  Provider    Margin\nVPS S                                   6.99      4.59      7.10     -0.11  ! at/below cost\n",
+            )
             .link("/providers")
             .severity(Severity::Warning),
+        "product.price_changed" => WebhookMessage::new("2 product prices changed (Markup setting)", "2 changes · 2 products affected")
+            .field("Source", "Markup setting")
+            .field("By", "jane@vaultscope.de")
+            .block(
+                "Price changes",
+                "diff",
+                "- AMD Ryzen 9950X 256GB (NL)        price        633.14\n+ AMD Ryzen 9950X 256GB (NL)        price        651.20  (+2.9%)\n- AMD Epyc 4545P 128GB (NL)         price        316.04\n+ AMD Epyc 4545P 128GB (NL)         price        325.10  (+2.9%)\n",
+            )
+            .block(
+                "Affected products",
+                "",
+                "Product                                Price      Cost    Margin\nAMD Epyc 4545P 128GB (NL)             325.10    249.00     76.10\nAMD Ryzen 9950X 256GB (NL)            651.20    499.00    152.20\n",
+            )
+            .link("/products"),
         "blog.published" => WebhookMessage::new("Introducing SFTP storage", "Fast, private file storage with flexible plans.")
             .field("Author", "Jane Doe")
             .field("Tags", "Product, Storage")

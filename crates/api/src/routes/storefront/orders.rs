@@ -975,6 +975,16 @@ pub(crate) async fn place_order(
         })
     };
 
+    // Eggs for the order-time settings check, fetched before the transaction so no network
+    // call happens while the product row is locked.
+    let prefetched_eggs = if matches!(product.category.to_lowercase().as_str(), "odp" | "ocd")
+        || product.provider == "ocd_engine"
+    {
+        crate::routes::storefront::ocd::prefetch_eggs_for_order(&state).await
+    } else {
+        None
+    };
+
     // Execute all order state mutations in one atomic SQL transaction
     let mut tx = state.db.begin().await?;
 
@@ -1172,6 +1182,7 @@ pub(crate) async fn place_order(
     let mut resolved_ocd_app_category: Option<String> = None;
     let mut resolved_ocd_pelican_egg_uuid: Option<String> = None;
     let mut resolved_ocd_pelican_egg_id: Option<i64> = None;
+    let mut resolved_ocd_app_version: Option<String> = None;
     if is_ocd {
         if product.provider == "ocd_engine" {
             // Managed Pelican Cloud containers always run on VaultScope's managed cluster
@@ -1265,11 +1276,34 @@ pub(crate) async fn place_order(
                     t.name, t.spdx_license, t.license_tier
                 )));
             }
+            if is_managed_cloud {
+                if let Some(reason) = crate::routes::storefront::ocd::managed_unavailable_reason(&t) {
+                    return Err(ApiError::BadRequest(format!(
+                        "{} isn't available on managed hosting right now: {}",
+                        t.name, reason
+                    )));
+                }
+                // Without its own egg the app would land on a generic placeholder container.
+                if !crate::routes::storefront::ocd::is_managed_deployable(&t) {
+                    return Err(ApiError::BadRequest(format!(
+                        "{} can't be deployed on managed hosting yet.",
+                        t.name
+                    )));
+                }
+            }
             crate::routes::storefront::ocd::check_product_specs_meet_ocd_template(
                 &product,
                 &t,
             )?;
-            resolved_ocd_docker_image = Some(format!("{}:{}", t.image_repo, t.default_tag));
+            // New servers get the latest version: the newest runtime image, or the latest release
+            // for apps on the VaultScope Apps egg.
+            resolved_ocd_docker_image = Some(
+                crate::ocd_versions::newest_image_for_template(&t, prefetched_eggs.as_deref().unwrap_or(&[]))
+                    .unwrap_or_else(|| format!("{}:{}", t.image_repo, t.default_tag)),
+            );
+            if matches!(crate::ocd_versions::source_of(&t), crate::ocd_versions::VersionSource::Release { .. }) {
+                resolved_ocd_app_version = crate::ocd_versions::latest_releases(&state.db).await.remove(&t.slug);
+            }
             resolved_ocd_app_category = Some(t.category.clone());
             resolved_ocd_pelican_egg_uuid = t
                 .compose_template
@@ -1288,6 +1322,19 @@ pub(crate) async fn place_order(
             active_template.as_ref(),
             ocd_template_slug.as_deref() == Some("custom-compose"),
         )?;
+
+        // Check the values against the egg's own rules now, before payment, using the eggs
+        // fetched before the transaction opened (no network I/O while rows are locked).
+        if is_managed_cloud {
+            crate::routes::storefront::ocd::check_order_env_against_eggs(
+                prefetched_eggs.as_deref(),
+                partner_ocd_egg_uuid.as_deref().or(resolved_ocd_pelican_egg_uuid.as_deref()),
+                resolved_ocd_pelican_egg_id,
+                ocd_template_slug.as_deref().unwrap_or(""),
+                &sanitized_env,
+                resolved_ocd_docker_image.as_deref(),
+            )?;
+        }
         if let Some(obj) = sanitized_config_value.as_object_mut() {
             obj.insert("env".to_string(), Value::Object(sanitized_env));
             if let Some(ref slug) = ocd_template_slug {
@@ -1331,6 +1378,9 @@ pub(crate) async fn place_order(
             );
             if let Some(img) = resolved_ocd_docker_image {
                 extra_obj.insert("docker_image".to_string(), Value::String(img));
+            }
+            if let Some(v) = resolved_ocd_app_version {
+                extra_obj.insert("app_version".to_string(), Value::String(v));
             }
             if let Some(cat) = resolved_ocd_app_category {
                 extra_obj.insert("app_category".to_string(), Value::String(cat));

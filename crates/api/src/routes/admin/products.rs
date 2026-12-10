@@ -175,6 +175,7 @@ pub(crate) async fn update(
 ) -> Result<Json<Product>, ApiError> {
     crate::require_permission!(auth, state, "products.edit");
     validate_product_payload(&payload)?;
+    let before = crate::pricing_changes::snapshot(&state.db, crate::pricing_changes::Scope::Ids(&[id])).await;
     let product: Product = sqlx::query_as(
         r#"UPDATE products SET name=$1, category=$2, provider=$3, target=$4, specs=$5,
         cost=$6, price=$7, setup_fee=$8, billing_cycle=$9::billing_cycle, trial_days=$10,
@@ -199,6 +200,18 @@ pub(crate) async fn update(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("product not found".into()))?;
+
+    let after = crate::pricing_changes::snapshot(&state.db, crate::pricing_changes::Scope::Ids(&[id])).await;
+    let changes = crate::pricing_changes::diff_products(&before, &after);
+    let affected = crate::pricing_changes::affected_from_snapshot(&changes, &after);
+    crate::pricing_changes::spawn_record(
+        state.db.clone(),
+        "product.price_changed",
+        "staff_edit",
+        Some(auth.0.email.clone()),
+        changes,
+        affected,
+    );
 
     Ok(Json(product))
 }

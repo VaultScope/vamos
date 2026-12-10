@@ -1,0 +1,14 @@
+[Unit]
+Description=Push OCD domain routes to the OCD node's Caddy
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/ocd-ingress-push
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ocd-ingress-push
+ReadOnlyPaths=/opt/vaultscope/.env /root/.ssh/ocd_ingress_ed25519

@@ -154,7 +154,7 @@ async fn test_migration_0037_seeds_real_nl_servers_and_addons() {
 
     // Verify corresponding VaultScope catalog products exist
     let rs_products: Vec<Product> = sqlx::query_as(
-        "SELECT * FROM products WHERE provider = 'reliablesite' ORDER BY target ASC",
+        "SELECT * FROM products WHERE provider = 'reliablesite' AND (name LIKE 'Pre-Order - %' OR name LIKE 'Rapid Deploy Server - %') ORDER BY target ASC",
     )
     .fetch_all(&pool)
     .await
@@ -434,8 +434,13 @@ async fn test_orders_out_of_stock_and_sftp_regression_and_admin_sync() {
 
     // Ensure staff user exists for admin sync test
     let staff_id = Uuid::now_v7();
-    let role_id: Uuid = sqlx::query_scalar("SELECT id FROM roles LIMIT 1")
-        .fetch_one(&state.db)
+    // Own role: other tests leave roles behind in the shared test DB, so "any role" may lack the permission.
+    let role_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO roles (id, name, permissions, mapped_group) VALUES ($1, $2, ARRAY['products.manage']::text[], $3)")
+        .bind(role_id)
+        .bind(format!("rs-sync-{}", role_id.simple()))
+        .bind(format!("grp-rs-sync-{}", role_id.simple()))
+        .execute(&state.db)
         .await
         .unwrap();
     sqlx::query(

@@ -8,6 +8,8 @@ mod middleware;
 mod openapi;
 mod outbound_webhooks;
 mod payments;
+mod ocd_versions;
+mod pricing_changes;
 mod pdf;
 mod reliablesite_catalog;
 mod routes;
@@ -299,6 +301,7 @@ async fn async_main() {
     tokio::spawn(billing_runner.run(shutdown_rx.clone()));
     tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
     tokio::spawn(outbound_webhooks::run_worker(state.clone(), shutdown_rx.clone()));
+    ocd_versions::spawn_release_refresher(state.db.clone());
 
     axum::serve(
         listener,

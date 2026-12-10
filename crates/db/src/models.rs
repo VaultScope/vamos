@@ -660,7 +660,7 @@ pub struct OcdTargetNode {
     #[serde(default, skip_serializing)]
     pub bootstrap_token_hash: Option<String>,
     pub status: String,
-    pub docker_version: String,
+    pub docker_version: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

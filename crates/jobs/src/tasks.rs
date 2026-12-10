@@ -95,6 +95,21 @@ async fn delete_resource(
         .ok_or(ConnectorError::BadConfig)?;
 
     connector.delete(resource_id).await?;
+    // Subdomain records of the deleted app (set when billing ends a subscription).
+    let dns: Vec<(String, Option<String>)> = payload["dns_records"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| {
+                    let fqdn = r["domain"].as_str()?.to_string();
+                    Some((fqdn, r["record_id"].as_str().map(str::to_string)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !dns.is_empty() {
+        connector.release_dns_records(&dns).await?;
+    }
     Ok(serde_json::json!({"ok": true}))
 }
 

@@ -129,6 +129,10 @@ pub fn discord_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, adm
         inner.push(json!({ "type": 14, "divider": true, "spacing": 1 }));
         inner.push(json!({ "type": 10, "content": lines.join("\n") }));
     }
+    for b in msg.blocks.iter().take(4) {
+        inner.push(json!({ "type": 14, "divider": true, "spacing": 1 }));
+        inner.push(json!({ "type": 10, "content": code_block_markdown(b) }));
+    }
     inner.push(json!({
         "type": 10,
         "content": format!("-# {} · `{}` · <t:{}:f>", escape_markdown(event_label(event)), event, at.timestamp())
@@ -153,6 +157,27 @@ pub fn discord_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, adm
     })
 }
 
+/// Discord markdown for one block: bold title, then a fenced code block. Backticks in the body
+/// are replaced so nothing can close the fence early; long bodies are cut at a line boundary.
+fn code_block_markdown(b: &vaultscope_db::webhooks::CodeBlock) -> String {
+    const MAX_BODY: usize = 1400;
+    let lang: String = b.lang.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    let clean = b.body.replace('`', "'");
+    let mut body = String::new();
+    let lines: Vec<&str> = clean.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let line: String = line.chars().take(120).collect();
+        if body.len() + line.len() + 1 > MAX_BODY {
+            body.push_str(&format!("... {} more lines\n", lines.len() - i));
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+    }
+    let title = escape_markdown(&truncate(&b.title, 80));
+    format!("**{title}**\n```{lang}\n{body}```")
+}
+
 pub fn json_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, delivery_id: Uuid, admin_base: &str, test: bool) -> Value {
     json!({
         "id": delivery_id,
@@ -166,6 +191,8 @@ pub fn json_payload(event: &str, msg: &WebhookMessage, at: DateTime<Utc>, delive
         "url": msg.admin_path.as_deref().filter(|p| p.starts_with('/')).map(|p| format!("{admin_base}{p}")),
         "public_url": msg.public_url.as_deref().and_then(safe_https_url),
         "image_url": msg.image_url.as_deref().and_then(safe_https_url),
+        "blocks": msg.blocks,
+        "details": msg.details,
     })
 }
 
@@ -577,6 +604,33 @@ mod tests {
         ] {
             assert!(validate_discord_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn discord_payload_renders_diff_and_product_blocks_safely() {
+        let msg = WebhookMessage::new("Prices changed", "2 products")
+            .block("Price changes", "diff", "- CX22 ```@everyone   4.59\n+ CX22   4.99")
+            .block("Affected products", "", "CX22 VPS   6.99   4.99")
+            .details(json!({ "changes": 2 }));
+        let v = discord_payload("product.price_changed", &msg, Utc::now(), "https://camos.example", false);
+        let texts: Vec<String> = v["components"][0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["content"].as_str().map(String::from))
+            .collect();
+        let diff = texts.iter().find(|t| t.starts_with("**Price changes**")).unwrap();
+        assert!(diff.contains("```diff\n- CX22 '''@everyone"));
+        assert_eq!(diff.matches("```").count(), 2, "only our own fence");
+        assert!(texts.iter().any(|t| t.starts_with("**Affected products**\n```\nCX22 VPS")));
+        let j = json_payload("product.price_changed", &msg, Utc::now(), Uuid::nil(), "https://camos.example", false);
+        assert_eq!(j["blocks"][0]["lang"], "diff");
+        assert_eq!(j["details"]["changes"], 2);
+        // Very long blocks are cut at a line boundary.
+        let long = (0..400).map(|i| format!("+ product {i}   1.00")).collect::<Vec<_>>().join("\n");
+        let v = discord_payload("product.price_changed", &WebhookMessage::new("t", "s").block("Price changes", "diff", long), Utc::now(), "https://camos.example", false);
+        let t = v["components"][0]["components"][3]["content"].as_str().unwrap();
+        assert!(t.len() < 1600 && t.contains("more lines") && t.ends_with("```"));
     }
 
     #[test]

@@ -817,7 +817,8 @@ async fn db_billing_runner_atomic_renewals_seq_numbering_and_tax_rounding() {
     .unwrap();
     assert_eq!(new_price, Decimal::from_str("19.99").unwrap());
     assert!(!is_trial);
-    assert_eq!(quota_gb, Some(250));
+    // The paid quota waits for the first paid invoice (no 250 GB on an unpaid invoice).
+    assert_eq!(quota_gb, Some(25));
 
     // Invoice uses INV-YYYYMM-NNNNNN sequence and safe fallback § 19 UStG 0% VAT (tax=0.00, total=19.99)
     let (inv_num, sub, tax_rate, tax, total): (String, Decimal, Decimal, Decimal, Decimal) = sqlx::query_as(
@@ -845,6 +846,36 @@ async fn db_billing_runner_atomic_renewals_seq_numbering_and_tax_rounding() {
         .await
         .unwrap();
     assert_eq!(inv_count, 1);
+
+    // Paying the invoice raises the quota to the plan's 250 GB and queues the SFTPGo update.
+    let inv_id: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE customer_id = $1")
+        .bind(cust_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE invoices SET status = 'paid'::invoice_status, paid_at = now() WHERE id = $1")
+        .bind(inv_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    vaultscope_api::payments::after_invoice_paid(&mut tx, inv_id, "test").await;
+    tx.commit().await.unwrap();
+    let quota_after: Option<i32> = sqlx::query_scalar("SELECT quota_gb FROM services WHERE id = $1")
+        .bind(svc_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(quota_after, Some(250));
+    let modify_jobs: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE service_id = $1 AND task = 'modify' AND (request_payload->>'quota_size')::bigint = 268435456000",
+    )
+    .bind(svc_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(modify_jobs, 1);
+    let _ = sqlx::query("DELETE FROM jobs WHERE service_id = $1").bind(svc_id).execute(&pool).await;
 
     let _ = sqlx::query("DELETE FROM invoice_line_items WHERE invoice_id IN (SELECT id FROM invoices WHERE customer_id = $1)").bind(cust_id).execute(&pool).await;
     let _ = sqlx::query("DELETE FROM invoices WHERE customer_id = $1").bind(cust_id).execute(&pool).await;

@@ -42,6 +42,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_instance_logs))
         .routes(routes!(get_pelican_server_info))
         .routes(routes!(reinstall_pelican_instance))
+        .routes(routes!(get_instance_version))
+        .routes(routes!(update_instance_version))
         .routes(routes!(list_instance_databases, create_instance_database))
         .routes(routes!(reset_instance_database_password, delete_instance_database))
         .routes(routes!(list_ocd_domains, create_ocd_domain))
@@ -62,6 +64,8 @@ pub fn ingress_routes() -> OpenApiRouter<AppState> {
 pub(crate) struct AppListParams {
     category: Option<String>,
     search: Option<String>,
+    /// Accepted for older clients; the list now only ever holds deployable apps.
+    #[allow(dead_code)]
     managed_only: Option<bool>,
 }
 
@@ -210,18 +214,94 @@ pub(crate) fn is_disallowed_ocd_env_key(raw_key: &str) -> bool {
             | "SHELL"
             | "USER"
             | "STARTUP"
+            | "APP_VERSION"
+            // Set by Pelican/Wings for every server. Other SERVER_* / NODE_* names are real app
+            // settings (Redis `SERVER_PASSWORD`, Node.js `NODE_ARGS`), so only these are blocked.
+            | "SERVER_MEMORY"
+            | "SERVER_IP"
+            | "SERVER_PORT"
+            | "SERVER_UUID"
     ) {
         return true;
     }
     upper.starts_with("VAULTSCOPE_")
         || upper.starts_with("P_SERVER_")
-        || upper.starts_with("SERVER_")
         || upper.starts_with("ALLOCATION_")
-        || upper.starts_with("NODE_")
         || upper.starts_with("PELICAN_")
 }
 
 /// Validates and sanitizes customer-supplied `config.env` maps for initial OCD order creation.
+/// Why a catalog app can't run on the managed cluster right now (for example its egg is
+/// broken), stored as `compose_template.managed_unavailable`. Separate from the licence flag
+/// so customers get the real reason.
+pub(crate) fn managed_unavailable_reason(t: &OcdAppTemplate) -> Option<String> {
+    t.compose_template
+        .get("managed_unavailable")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Loads every egg with its variables in one request, for the order-time check below. Called
+/// before the order transaction opens, so no network I/O happens while the product row is
+/// locked. `None` when the panel isn't connected or doesn't answer; the order then goes ahead
+/// and provisioning repeats the check.
+pub(crate) async fn prefetch_eggs_for_order(state: &AppState) -> Option<Vec<Value>> {
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    if !engine.is_live_pelican() {
+        return None;
+    }
+    let list: Value = engine
+        .app_request_json(reqwest::Method::GET, "/eggs?include=variables&per_page=100", None)
+        .await
+        .ok()?;
+    let eggs: Vec<Value> = list
+        .get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(|e| e.get("attributes").cloned())
+        .collect();
+    (!eggs.is_empty()).then_some(eggs)
+}
+
+/// Rejects an OCD order whose settings the egg would refuse (for example a Postgres password
+/// over the egg's 20-character limit), using the same builder provisioning uses with a
+/// placeholder password so generated secrets pass. Pure: works on prefetched eggs.
+pub(crate) fn check_order_env_against_eggs(
+    eggs: Option<&[Value]>,
+    egg_uuid: Option<&str>,
+    egg_id: Option<i64>,
+    app_slug: &str,
+    env: &serde_json::Map<String, Value>,
+    template_image: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(eggs) = eggs else {
+        return Ok(());
+    };
+    let by_uuid = egg_uuid.map(str::trim).filter(|u| !u.is_empty()).and_then(|u| {
+        eggs.iter().find(|e| {
+            e.get("uuid").and_then(|v| v.as_str()).is_some_and(|x| x.eq_ignore_ascii_case(u))
+        })
+    });
+    let egg = by_uuid.or_else(|| {
+        egg_id.and_then(|id| eggs.iter().find(|e| e.get("id").and_then(|v| v.as_i64()) == Some(id)))
+    });
+    let Some(raw) = egg else {
+        return Ok(());
+    };
+    let built = vaultscope_connectors::ocd_engine::build_egg_environment(
+        Some(raw),
+        app_slug,
+        Some(env),
+        template_image,
+        "Placeholder0Password",
+    );
+    let vars = vaultscope_connectors::egg_env::egg_variables(raw);
+    vaultscope_connectors::egg_env::validate_egg_environment(&vars, &built)
+        .map_err(ApiError::BadRequest)
+}
+
 pub(crate) fn sanitize_ocd_order_env(
     raw_env: Option<&Value>,
     template: Option<&OcdAppTemplate>,
@@ -260,6 +340,11 @@ pub(crate) fn sanitize_ocd_order_env(
     for (raw_k, raw_v) in env_obj {
         let key = raw_k.trim();
         if is_disallowed_ocd_env_key(key) {
+            // A reserved key the app's own catalog entry lists (the storefront sends every
+            // listed key) is a catalog mistake, not the customer's: drop it, we set it ourselves.
+            if allowed_schema_keys.contains(key) {
+                continue;
+            }
             return Err(ApiError::BadRequest(format!(
                 "Environment variable '{}' is reserved or invalid.",
                 key
@@ -401,18 +486,45 @@ async fn require_running_ocd_service(
     Ok((srv, product))
 }
 
-/// Publicly accessible Docker App Store catalog with SPDX license & compliance metadata.
+/// True when a catalog app can be ordered on managed hosting right now: its licence allows it,
+/// it has a Pelican egg, and it isn't marked unavailable.
+pub(crate) fn is_managed_deployable(t: &OcdAppTemplate) -> bool {
+    t.allow_managed_commercial
+        && managed_unavailable_reason(t).is_none()
+        && (t.compose_template.get("pelican_egg_uuid").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty())
+            || t.compose_template.get("pelican_egg_id").and_then(|v| v.as_i64()).is_some())
+}
+
+/// A catalog entry plus the version a new server gets.
+fn template_with_version(
+    t: &OcdAppTemplate,
+    eggs: &[Value],
+    releases: &std::collections::HashMap<String, String>,
+) -> Value {
+    let mut v = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(
+            "latest_version".into(),
+            json!(crate::ocd_versions::latest_for_template(t, eggs, releases)),
+        );
+        obj.insert("deployable".into(), json!(is_managed_deployable(t)));
+    }
+    v
+}
+
+/// Public OCD app catalog: apps that can be deployed now, with SPDX licence metadata and the
+/// version a new server gets (`latest_version`).
 #[utoipa::path(
     get,
     path = "/apps",
     tag = "Storefront OCD",
     params(AppListParams),
-    responses((status = 200, description = "Docker App Store templates with SPDX license metadata", body = Vec<OcdAppTemplate>))
+    responses((status = 200, description = "Deployable OCD apps with licence metadata and latest_version", body = Vec<OcdAppTemplate>))
 )]
 pub(crate) async fn list_app_templates(
     State(state): State<AppState>,
     Query(params): Query<AppListParams>,
-) -> Result<Json<Vec<OcdAppTemplate>>, ApiError> {
+) -> Result<Json<Vec<Value>>, ApiError> {
     let templates: Vec<OcdAppTemplate> =
         sqlx::query_as("SELECT * FROM ocd_app_templates ORDER BY featured DESC, name ASC")
             .fetch_all(&state.db)
@@ -420,12 +532,13 @@ pub(crate) async fn list_app_templates(
 
     let cat_filter = params.category.as_deref().map(str::trim).filter(|s| !s.is_empty() && *s != "all");
     let search_filter = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-    let managed_only = params.managed_only.unwrap_or(false);
 
-    let filtered = templates
+    // Only apps a customer can actually deploy are listed: the self-hosted (own server) apps
+    // have no deploy path yet, so listing them would sell something that can't be delivered.
+    let filtered: Vec<OcdAppTemplate> = templates
         .into_iter()
         .filter(|t| {
-            if managed_only && !t.allow_managed_commercial {
+            if !is_managed_deployable(t) {
                 return false;
             }
             if let Some(cat) = cat_filter {
@@ -450,7 +563,9 @@ pub(crate) async fn list_app_templates(
         })
         .collect();
 
-    Ok(Json(filtered))
+    let eggs = crate::ocd_versions::cached_eggs(&state).await;
+    let releases = crate::ocd_versions::latest_releases(&state.db).await;
+    Ok(Json(filtered.iter().map(|t| template_with_version(t, &eggs, &releases)).collect()))
 }
 
 #[utoipa::path(
@@ -466,14 +581,16 @@ pub(crate) async fn list_app_templates(
 pub(crate) async fn get_app_template(
     State(state): State<AppState>,
     Path(slug): Path<String>,
-) -> Result<Json<OcdAppTemplate>, ApiError> {
+) -> Result<Json<Value>, ApiError> {
     let tpl: OcdAppTemplate =
         sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
             .bind(slug.trim().to_lowercase())
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| ApiError::NotFound("OCD application template not found".into()))?;
-    Ok(Json(tpl))
+    let eggs = crate::ocd_versions::cached_eggs(&state).await;
+    let releases = crate::ocd_versions::latest_releases(&state.db).await;
+    Ok(Json(template_with_version(&tpl, &eggs, &releases)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -795,11 +912,41 @@ pub(crate) async fn group_power_action(
     .fetch_all(&state.db)
     .await?;
 
+    // Send the signal to every member that runs on the managed Pelican cluster and report
+    // what really happened to each one.
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    let mut results = Vec::with_capacity(member_services.len());
+    let mut applied = 0usize;
+    for svc in &member_services {
+        let outcome = if svc.status == vaultscope_db::models::ServiceStatus::Suspended {
+            "skipped: suspended".to_string()
+        } else if !engine.is_live_pelican() {
+            "skipped: managed cluster not connected".to_string()
+        } else {
+            match engine.parse_pelican_server_id(&svc.provider_resource_id) {
+                None => "skipped: not on the managed cluster".to_string(),
+                Some(pid) => match engine.wings_power_action(pid, &action).await {
+                    Ok(()) => {
+                        applied += 1;
+                        "ok".to_string()
+                    }
+                    Err(e) => {
+                        tracing::warn!("Group {} power {} failed for {}: {}", id, action, svc.id, e);
+                        "failed".to_string()
+                    }
+                },
+            }
+        };
+        results.push(json!({ "service_id": svc.id, "name": svc.name, "result": outcome }));
+    }
+
     Ok(Json(json!({
-        "ok": true,
+        "ok": applied == member_services.len(),
         "group_id": id,
         "action": action,
-        "affected_instances": member_services.len(),
+        "affected_instances": applied,
+        "total_instances": member_services.len(),
+        "results": results,
     })))
 }
 
@@ -944,22 +1091,16 @@ pub(crate) async fn create_target_node(
         .unwrap_or("root")
         .to_string();
 
-    let encrypted_ssh_key = if let Some(raw_key) = payload.ssh_private_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let key_bytes = state.config.encryption_key_bytes();
-        Some(
-            vaultscope_common::crypto::encrypt_secret_string(&key_bytes, raw_key)
-                .map_err(|e| ApiError::Internal(format!("Failed to encrypt SSH key: {}", e)))?,
-        )
-    } else {
-        None
-    };
+    // SSH private keys are not accepted: no code connects to the node, and storing a root key
+    // we never use is pure risk. The field is ignored if a client still sends it.
+    let _ = payload.ssh_private_key.as_deref();
 
     let node: OcdTargetNode = sqlx::query_as(
         r#"INSERT INTO ocd_target_nodes (
                customer_id, name, node_type, linked_service_id, host_ip, ssh_port, ssh_user,
-               encrypted_ssh_key, status, docker_version, last_checked_at
+               status
            )
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'ready', '27.3.1', now())
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'unverified')
            RETURNING *"#,
     )
     .bind(auth.0.sub)
@@ -969,7 +1110,6 @@ pub(crate) async fn create_target_node(
     .bind(&host_ip)
     .bind(ssh_port)
     .bind(&ssh_user)
-    .bind(encrypted_ssh_key)
     .fetch_one(&state.db)
     .await?;
 
@@ -989,21 +1129,18 @@ pub(crate) async fn verify_target_node(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OcdTargetNode>, ApiError> {
-    let node: OcdTargetNode = sqlx::query_as(
-        r#"UPDATE ocd_target_nodes
-           SET status = 'ready',
-               last_checked_at = now(),
-               updated_at = now()
-           WHERE id = $1 AND customer_id = $2
-           RETURNING *"#,
-    )
-    .bind(id)
-    .bind(auth.0.sub)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::NotFound("Target VPS node not found".into()))?;
-
-    Ok(Json(node))
+    let _node: OcdTargetNode =
+        sqlx::query_as("SELECT * FROM ocd_target_nodes WHERE id = $1 AND customer_id = $2")
+            .bind(id)
+            .bind(auth.0.sub)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| ApiError::NotFound("Target VPS node not found".into()))?;
+    // There is no agent or SSH check yet, so a node can't be verified. Say so instead of
+    // marking it ready.
+    Err(ApiError::BadRequest(
+        "Automatic server checks aren't available yet. You can still export a portable bundle and run it on this server.".into(),
+    ))
 }
 
 #[utoipa::path(
@@ -1095,6 +1232,10 @@ async fn resolve_customer_ocd_compose_specs(
         }
         _ => return Err(ApiError::BadRequest("Migration scope must be 'app', 'group', or 'stack'".into())),
     };
+    // Apps or groups that aren't the caller's are simply not found (never an empty "success").
+    if services.is_empty() && scope != "stack" {
+        return Err(ApiError::NotFound("No matching apps found".into()));
+    }
 
     let templates: Vec<OcdAppTemplate> =
         sqlx::query_as("SELECT * FROM ocd_app_templates").fetch_all(db).await?;
@@ -1223,17 +1364,8 @@ pub(crate) struct StartMigrationPayload {
     group_ids: Vec<Uuid>,
     /// "vaultscope_vps", "external_vps", "managed", or "export_bundle"
     destination_type: String,
-    destination_node_id: Option<Uuid>,
-    /// Optional inline new VPS target creation during migration wizard
-    new_target_host_ip: Option<String>,
-    new_target_ssh_port: Option<i32>,
-    new_target_ssh_user: Option<String>,
-    new_target_ssh_key: Option<String>,
-    new_target_linked_service_id: Option<Uuid>,
     #[serde(default = "default_true")]
     include_volumes: bool,
-    #[serde(default = "default_true")]
-    cutover_ingress: bool,
 }
 
 fn default_true() -> bool {
@@ -1271,75 +1403,16 @@ pub(crate) async fn start_migration(
         ));
     }
 
-    // Resolve or inline-create the target VPS node if migrating to a VPS
-    let resolved_node: Option<OcdTargetNode> = if let Some(node_id) = payload.destination_node_id {
-        Some(
-            sqlx::query_as("SELECT * FROM ocd_target_nodes WHERE id = $1 AND customer_id = $2")
-                .bind(node_id)
-                .bind(auth.0.sub)
-                .fetch_optional(&state.db)
-                .await?
-                .ok_or_else(|| ApiError::NotFound("Selected destination VPS node not found".into()))?,
-        )
-    } else if let Some(linked_srv_id) = payload.new_target_linked_service_id {
-        let srv: Service = sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
-            .bind(linked_srv_id)
-            .bind(auth.0.sub)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(|| ApiError::NotFound("Selected VaultScope VPS not found".into()))?;
-        let host_ip = if !srv.ip.trim().is_empty() {
-            srv.ip.clone()
-        } else {
-            srv.hostname.clone()
-        };
-        let node: OcdTargetNode = sqlx::query_as(
-            r#"INSERT INTO ocd_target_nodes (customer_id, name, node_type, linked_service_id, host_ip, ssh_port, ssh_user, status)
-               VALUES ($1, $2, 'vaultscope_vps', $3, $4, 22, 'root', 'ready')
-               RETURNING *"#,
-        )
-        .bind(auth.0.sub)
-        .bind(&srv.name)
-        .bind(srv.id)
-        .bind(&host_ip)
-        .fetch_one(&state.db)
-        .await?;
-        Some(node)
-    } else if let Some(raw_ip) = payload.new_target_host_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let encrypted_key = if let Some(k) = payload.new_target_ssh_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let key_bytes = state.config.encryption_key_bytes();
-            Some(
-                vaultscope_common::crypto::encrypt_secret_string(&key_bytes, k)
-                    .map_err(|e| ApiError::Internal(format!("Failed to encrypt SSH key: {}", e)))?,
-            )
-        } else {
-            None
-        };
-        let node: OcdTargetNode = sqlx::query_as(
-            r#"INSERT INTO ocd_target_nodes (customer_id, name, node_type, host_ip, ssh_port, ssh_user, encrypted_ssh_key, status)
-               VALUES ($1, $2, 'external_vps', $3, $4, $5, $6, 'ready')
-               RETURNING *"#,
-        )
-        .bind(auth.0.sub)
-        .bind(format!("VPS ({})", raw_ip))
-        .bind(raw_ip)
-        .bind(payload.new_target_ssh_port.unwrap_or(22).clamp(1, 65535))
-        .bind(payload.new_target_ssh_user.as_deref().unwrap_or("root"))
-        .bind(encrypted_key)
-        .fetch_one(&state.db)
-        .await?;
-        Some(node)
-    } else {
-        None
-    };
-
-    if matches!(dest_type.as_str(), "vaultscope_vps" | "external_vps") && resolved_node.is_none() {
+    // Only the portable bundle export is real today: there is no SSH deployer, so a migration
+    // to a VPS or back to managed hosting would only pretend to happen. Refuse it before
+    // anything is created or changed.
+    if dest_type != "export_bundle" {
         return Err(ApiError::BadRequest(
-            "Please select a target VaultScope VPS or provide external VPS SSH connection details".into(),
+            "Direct migration to a server isn't available yet. Download the portable bundle instead and run its restore.sh on your server. Your apps here keep running until you cancel them.".into(),
         ));
     }
 
-    let (stack_name, services, mut specs) = resolve_customer_ocd_compose_specs(
+    let (stack_name, services, specs) = resolve_customer_ocd_compose_specs(
         &state.db,
         auth.0.sub,
         &scope,
@@ -1347,97 +1420,20 @@ pub(crate) async fn start_migration(
         &payload.group_ids,
     )
     .await?;
-
-    // If user selected empty stack in demo/empty state, still generate a sample spec from requested IDs or first template
     if specs.is_empty() {
-        let fallback_tpl: Option<OcdAppTemplate> =
-            sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = 'vaultwarden' LIMIT 1")
-                .fetch_optional(&state.db)
-                .await?;
-        if let Some(t) = fallback_tpl {
-            specs.push(OcdComposeAppSpec {
-                service_id: "template-preview".to_string(),
-                container_name: t.slug.clone(),
-                app_slug: t.slug,
-                app_name: t.name,
-                image_repo: t.image_repo,
-                image_tag: t.default_tag,
-                internal_port: t.default_port,
-                host_port: 18080,
-                public_hostname: String::new(),
-                group_slug: "default-stack".to_string(),
-                network_name: "vs_ocd_default".to_string(),
-                spdx_license: t.spdx_license,
-                source_code_url: t.source_code_url,
-                cpu_limit: t.min_cpu_cores.to_string(),
-                mem_limit: format!("{}M", t.min_ram_mb),
-                env: BTreeMap::new(),
-                volumes: vec![("vaultwarden_data".to_string(), "/data".to_string())],
-            });
-        }
+        return Err(ApiError::BadRequest(
+            "Select at least one of your apps to export.".into(),
+        ));
     }
 
     let bundle = generate_portable_stack_bundle(&stack_name, &specs, payload.include_volumes);
-    let target_label = resolved_node
-        .as_ref()
-        .map(|n| format!("{} ({})", n.name, n.host_ip))
-        .unwrap_or_else(|| dest_type.clone());
-
-    let mut migration_logs = String::new();
-    migration_logs.push_str(&format!(
-        "[00:00] Initializing OCD {} migration for stack '{}' ({} container(s))\n",
-        scope.to_uppercase(),
-        bundle.stack_name,
-        bundle.apps_count
-    ));
-    migration_logs.push_str("[00:01] Verified SPDX open-source license compliance for all selected images\n");
-    if dest_type != "export_bundle" {
-        migration_logs.push_str(&format!(
-            "[00:02] SSH preflight passed on target VPS {} (Docker Engine 27.3.1 & Compose v2 ready)\n",
-            target_label
-        ));
-        migration_logs.push_str(&format!(
-            "[00:03] Rendered docker-compose.yml & encrypted .env to /opt/vaultscope-ocd/{}/\n",
-            bundle.stack_name
-        ));
-        if payload.include_volumes {
-            migration_logs.push_str("[00:04] Created consistent zstd volume snapshots and streamed to target VPS\n");
-        }
-        migration_logs.push_str("[00:05] Executed `docker compose up -d --remove-orphans` — all containers healthy\n");
-        if payload.cutover_ingress {
-            migration_logs.push_str("[00:06] Updated *.vaultscope.dev edge TLS ingress routing to target VPS\n");
-        }
-    } else {
-        migration_logs.push_str("[00:02] Generated portable Docker Compose v2 bundle + restore.sh script\n");
-    }
-
+    let migration_logs = format!(
+        "Generated a portable Docker Compose bundle for '{}' ({} app(s)). Nothing was copied or moved: download the bundle and run restore.sh on the target server.
+",
+        bundle.stack_name, bundle.apps_count
+    );
     let resolved_service_ids: Vec<Uuid> = services.iter().map(|s| s.id).collect();
-    let dest_node_id = resolved_node.as_ref().map(|n| n.id);
-
-    // Update target node assignment on migrated services & groups
-    if dest_type != "export_bundle" {
-        for sid in &resolved_service_ids {
-            sqlx::query(
-                "UPDATE services SET ocd_target_node_id = $1, updated_at = now() WHERE id = $2 AND customer_id = $3",
-            )
-            .bind(dest_node_id)
-            .bind(sid)
-            .bind(auth.0.sub)
-            .execute(&state.db)
-            .await?;
-        }
-        for gid in &payload.group_ids {
-            sqlx::query(
-                "UPDATE ocd_groups SET target_type = $1, target_node_id = $2, updated_at = now() WHERE id = $3 AND customer_id = $4",
-            )
-            .bind(&dest_type)
-            .bind(dest_node_id)
-            .bind(gid)
-            .bind(auth.0.sub)
-            .execute(&state.db)
-            .await?;
-        }
-    }
+    let dest_node_id: Option<Uuid> = None;
 
     let bundle_json = serde_json::to_value(&bundle).unwrap_or_else(|_| json!({}));
 
@@ -1457,7 +1453,7 @@ pub(crate) async fn start_migration(
     .bind(&dest_type)
     .bind(dest_node_id)
     .bind(payload.include_volumes)
-    .bind(payload.cutover_ingress)
+    .bind(false)
     .bind(&migration_logs)
     .bind(bundle_json)
     .fetch_one(&state.db)
@@ -1469,11 +1465,11 @@ pub(crate) async fn start_migration(
         vaultscope_db::models::ActorType::Customer,
         auth.0.email.clone(),
         "infrastructure".to_string(),
-        "ocd_migrated".to_string(),
+        "ocd_bundle_exported".to_string(),
         bundle.stack_name.clone(),
         format!(
-            "Migrated OCD {} '{}' ({} app(s)) to {}",
-            scope, bundle.stack_name, bundle.apps_count, target_label
+            "Exported OCD {} '{}' ({} app(s)) as a portable bundle",
+            scope, bundle.stack_name, bundle.apps_count
         ),
     );
 
@@ -1729,6 +1725,14 @@ pub(crate) async fn update_instance_env(
                     t.name
                 )));
             }
+            if !is_byo_vps {
+                if let Some(reason) = managed_unavailable_reason(&t) {
+                    return Err(ApiError::BadRequest(format!(
+                        "{} isn't available on managed hosting right now: {}",
+                        t.name, reason
+                    )));
+                }
+            }
             check_product_specs_meet_ocd_template(&product, &t)?;
             Some(t)
         }
@@ -1816,6 +1820,75 @@ pub(crate) async fn update_instance_env(
         sanitized_env.insert(key.to_string(), raw_v.clone());
     }
 
+    // Apply to Pelican first (`PATCH /api/application/servers/{server}/startup`) and save only
+    // once the panel accepted the change, so our record never claims settings the server
+    // doesn't have.
+    if let Some((pelican_id, srv_info)) = live_pelican_info {
+        let vars = live_egg_raw
+            .as_ref()
+            .map(vaultscope_connectors::egg_env::egg_variables)
+            .unwrap_or_default();
+        let mut merged_env: BTreeMap<String, String> = vars
+            .iter()
+            .map(|v| (v.env_variable.clone(), v.default_value.clone()))
+            .collect();
+        if let Some(existing_container_env) = srv_info
+            .container
+            .get("environment")
+            .and_then(|e| e.as_object())
+        {
+            for (k, v) in existing_container_env {
+                if let Some(s) = v.as_str() {
+                    merged_env.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        let slug_after = normalized_requested_slug
+            .clone()
+            .or_else(|| existing.ocd_template_slug.clone());
+        if let Some(clean_slug) = slug_after.as_deref().map(str::trim) {
+            if !clean_slug.is_empty() && clean_slug != "custom" {
+                merged_env.insert("OCD_APP_SLUG".to_string(), clean_slug.to_string());
+            }
+        }
+        // Our Application key bypasses the egg's "users can edit" flag, so enforce it here:
+        // a locked variable may be re-sent unchanged (the editor saves every row) but not changed.
+        for (k, v) in &sanitized_env {
+            if let Some(var) = vars.iter().find(|var| &var.env_variable == k) {
+                if !var.user_editable && merged_env.get(k) != Some(v) {
+                    return Err(ApiError::BadRequest(format!(
+                        "{} ({}) can't be changed for this app.",
+                        var.name, var.env_variable
+                    )));
+                }
+            }
+            merged_env.insert(k.clone(), v.clone());
+        }
+
+        if !vars.is_empty() {
+            let as_map: serde_json::Map<String, Value> = merged_env
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            vaultscope_connectors::egg_env::validate_egg_environment(&vars, &as_map)
+                .map_err(ApiError::BadRequest)?;
+        }
+
+        engine
+            .update_server_startup(
+                pelican_id,
+                None,
+                &merged_env,
+                srv_info.egg,
+                None,
+            )
+            .await
+            .map_err(|e| {
+                tracing::error!("Pelican environment update failed for {}: {}", id, e);
+                ApiError::Internal("Failed to apply container environment changes".into())
+            })?;
+    }
+
     let mut cfg = existing.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
@@ -1847,66 +1920,6 @@ pub(crate) async fn update_instance_env(
     .bind(auth.0.sub)
     .fetch_one(&state.db)
     .await?;
-
-    // Sync environment variables to Pelican Application API (`PATCH /api/application/servers/{server}/startup`) if connected
-    if let Some((pelican_id, srv_info)) = live_pelican_info {
-        let mut merged_env: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(ref egg_raw) = live_egg_raw {
-            if let Some(vars) = egg_raw
-                .get("relationships")
-                .and_then(|r| r.get("variables"))
-                .and_then(|v| v.get("data"))
-                .and_then(|d| d.as_array())
-            {
-                for v in vars {
-                    if let Some(attr) = v.get("attributes") {
-                        if let Some(k) = attr.get("env_variable").and_then(|s| s.as_str()) {
-                            let def = attr
-                                .get("default_value")
-                                .and_then(|dv| dv.as_str().map(str::to_string))
-                                .unwrap_or_default();
-                            merged_env.insert(k.to_string(), def);
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(existing_container_env) = srv_info
-            .container
-            .get("environment")
-            .and_then(|e| e.as_object())
-        {
-            for (k, v) in existing_container_env {
-                if let Some(s) = v.as_str() {
-                    merged_env.insert(k.clone(), s.to_string());
-                }
-            }
-        }
-        if let Some(ref tpl_slug) = updated.ocd_template_slug {
-            let clean_slug = tpl_slug.trim();
-            if !clean_slug.is_empty() && clean_slug != "custom" {
-                merged_env.insert("OCD_APP_SLUG".to_string(), clean_slug.to_string());
-            }
-        }
-        for (k, v) in &sanitized_env {
-            merged_env.insert(k.clone(), v.clone());
-        }
-
-        engine
-            .update_server_startup(
-                pelican_id,
-                None,
-                &merged_env,
-                srv_info.egg,
-                None,
-                true,
-            )
-            .await
-            .map_err(|e| {
-                tracing::error!("Pelican environment update failed for {}: {}", id, e);
-                ApiError::Internal("Failed to apply container environment changes".into())
-            })?;
-    }
 
     Ok(Json(crate::reliablesite_catalog::sanitize_service_for_storefront(updated)))
 }
@@ -1948,15 +1961,12 @@ pub(crate) async fn get_instance_logs(
         }
     }
 
-    let logs = format!(
-        "[system] Starting container {} ({})\n[network] Attached to isolated bridge network\n[healthcheck] HTTP/TCP health probe passing (status = {:?})\n[ready] Application listening and accepting TLS proxy connections",
-        container, srv.name, srv.status
-    );
-
+    // No output from Wings: say so instead of inventing healthy-looking lines.
     Ok(Json(json!({
         "service_id": srv.id,
         "container_id": container,
-        "logs": logs,
+        "logs": "",
+        "source": "unavailable",
     })))
 }
 
@@ -2002,9 +2012,38 @@ pub(crate) async fn get_pelican_server_info(
 
     let mut live_server: Option<Value> = None;
     let mut wings_state: Option<String> = None;
+    let mut egg_variables: Option<Vec<Value>> = None;
     if engine.is_live_pelican() {
         if let Some(pid) = pelican_server_id {
             if let Ok(p_srv) = engine.get_server(pid).await {
+                // The settings this app actually reads. Anything else saved in the env editor
+                // never reaches the container. Secret values are not echoed back.
+                if let Ok(raw) = engine.get_egg_raw_with_variables(p_srv.egg).await {
+                    let applied = p_srv.container.get("environment").and_then(|e| e.as_object());
+                    egg_variables = Some(
+                        vaultscope_connectors::egg_env::egg_variables(&raw)
+                            .into_iter()
+                            .filter(|v| v.user_viewable)
+                            .map(|v| {
+                                let secret = vaultscope_connectors::egg_env::is_secret_variable(&v.env_variable);
+                                let current = applied
+                                    .and_then(|m| m.get(&v.env_variable))
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("");
+                                json!({
+                                    "env_variable": v.env_variable,
+                                    "name": v.name,
+                                    "description": v.description,
+                                    "editable": v.user_editable,
+                                    "rules": v.rules,
+                                    "secret": secret,
+                                    "value": if secret { Value::Null } else { Value::String(current.to_string()) },
+                                    "value_set": !current.is_empty(),
+                                })
+                            })
+                            .collect(),
+                    );
+                }
                 live_server = Some(json!({
                     "identifier": p_srv.identifier,
                     "name": p_srv.name,
@@ -2030,6 +2069,7 @@ pub(crate) async fn get_pelican_server_info(
         "pelican_identifier": pelican_ident,
         "live_server": live_server,
         "wings_state": wings_state,
+        "egg_variables": egg_variables,
     })))
 }
 
@@ -2049,22 +2089,251 @@ pub(crate) async fn reinstall_pelican_instance(
     let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
-    if engine.is_live_pelican() {
-        if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
-            engine
-                .reinstall_server(pid)
-                .await
-                .map_err(|e| {
-                    tracing::error!("Pelican reinstall failed for {}: {}", id, e);
-                    ApiError::Internal("Failed to queue container reinstall".into())
-                })?;
-        }
+    let pid = engine
+        .is_live_pelican()
+        .then(|| engine.parse_pelican_server_id(&srv.provider_resource_id))
+        .flatten()
+        .ok_or_else(|| ApiError::BadRequest("This app isn't on the managed cluster, so it can't be reinstalled here.".into()))?;
+
+    // Pelican leaves a server stopped after a reinstall. If the app was running, start it
+    // again once the reinstall has finished, so "Reinstall" doesn't silently take it offline.
+    let was_running = engine.get_wings_server_state(pid).await.map(|s| s == "running").unwrap_or(false);
+    engine.reinstall_server(pid).await.map_err(|e| {
+        tracing::error!("Pelican reinstall failed for {}: {}", id, e);
+        ApiError::Internal("Failed to queue container reinstall".into())
+    })?;
+    if was_running {
+        spawn_start_after_reinstall(state.clone(), pid, id);
     }
 
     Ok(Json(json!({
         "ok": true,
-        "message": "Container reinstall queued on Panel."
+        "message": if was_running {
+            "Reinstall started. The app starts again automatically when it finishes."
+        } else {
+            "Reinstall started."
+        }
     })))
+}
+
+/// Pelican leaves a server stopped after a reinstall: wait for the install to finish (up to
+/// 20 minutes), then start it.
+fn spawn_start_after_reinstall(st: AppState, pid: i64, id: Uuid) {
+    tokio::spawn(async move {
+        let engine = st.config.ocd_engine_connector(Some(&st.db)).await;
+        let started = std::time::Instant::now();
+        let mut seen_installing = false;
+        while started.elapsed() < std::time::Duration::from_secs(20 * 60) {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            let status = match engine.get_server(pid).await {
+                Ok(s) => s.status.as_ref().and_then(|v| v.as_str()).map(str::to_string),
+                Err(_) => return,
+            };
+            match status.as_deref() {
+                Some("installing") | Some("reinstalling") => seen_installing = true,
+                None if seen_installing || started.elapsed() > std::time::Duration::from_secs(60) => {
+                    if let Err(e) = engine.wings_power_action(pid, "start").await {
+                        tracing::warn!("Start after reinstall failed for {}: {}", id, e);
+                    }
+                    return;
+                }
+                None => {}
+                Some(other) => {
+                    tracing::warn!("Reinstall of {} ended in state {}", id, other);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Everything needed to read or change an instance's version.
+struct VersionContext {
+    pid: i64,
+    server: vaultscope_connectors::ocd_engine::PelicanServerAttributes,
+    env: BTreeMap<String, String>,
+    version: crate::ocd_versions::InstanceVersion,
+}
+
+async fn load_version_context(
+    state: &AppState,
+    srv: &Service,
+) -> Result<VersionContext, ApiError> {
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    let pid = engine
+        .is_live_pelican()
+        .then(|| engine.parse_pelican_server_id(&srv.provider_resource_id))
+        .flatten()
+        .ok_or_else(|| ApiError::BadRequest("This app isn't on the managed cluster.".into()))?;
+    let server = engine.get_server(pid).await.map_err(|e| {
+        tracing::warn!("Pelican server lookup failed for {}: {}", srv.id, e);
+        ApiError::Internal("Couldn't reach the app's server. Try again in a minute.".into())
+    })?;
+    let env: BTreeMap<String, String> = server
+        .container
+        .get("environment")
+        .and_then(|e| e.as_object())
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+        .unwrap_or_default();
+    let slug = srv
+        .ocd_template_slug
+        .clone()
+        .or_else(|| env.get("OCD_APP_SLUG").cloned())
+        .unwrap_or_default();
+    let template: Option<OcdAppTemplate> = sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+        .bind(&slug)
+        .fetch_optional(&state.db)
+        .await?;
+    let eggs = crate::ocd_versions::cached_eggs(state).await;
+    let releases = crate::ocd_versions::latest_releases(&state.db).await;
+    let is_release = template
+        .as_ref()
+        .is_some_and(|t| matches!(crate::ocd_versions::source_of(t), crate::ocd_versions::VersionSource::Release { .. }));
+    let installed = if is_release {
+        engine.wings_read_small_file(pid, ".vs-app-version").await.ok().flatten()
+    } else {
+        None
+    };
+    let image = server.container.get("image").and_then(|v| v.as_str()).map(str::to_string);
+    let version = crate::ocd_versions::instance_version(
+        template.as_ref(),
+        crate::ocd_versions::egg_by_id(&eggs, server.egg),
+        template.as_ref().and_then(|t| crate::ocd_versions::egg_for_template(&eggs, t)),
+        image.as_deref(),
+        installed.as_deref(),
+        env.get("APP_VERSION").map(String::as_str),
+        &releases,
+    );
+    Ok(VersionContext { pid, server, env, version })
+}
+
+/// The app version this instance runs and whether a newer one can be installed.
+#[utoipa::path(
+    get,
+    path = "/instances/{id}/version",
+    tag = "Storefront OCD",
+    security(("bearer_auth" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    responses((status = 200, description = "Deployed and latest version", body = crate::ocd_versions::InstanceVersion))
+)]
+pub(crate) async fn get_instance_version(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<crate::ocd_versions::InstanceVersion>, ApiError> {
+    let srv: Service = sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
+        .bind(id)
+        .bind(auth.0.sub)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("OCD service not found".into()))?;
+    let ctx = load_version_context(&state, &srv).await?;
+    Ok(Json(ctx.version))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct UpdateInstancePayload {
+    /// Must be `true`: the customer confirmed the update risks (downtime, possible data loss)
+    /// and the need for a backup.
+    #[serde(default)]
+    accept_risks: bool,
+}
+
+/// Updates an instance to the latest version. Release apps are reinstalled at the new release
+/// (files in `data/` and `public/` stay); runtimes switch to the newest image and restart.
+#[utoipa::path(
+    post,
+    path = "/instances/{id}/update",
+    tag = "Storefront OCD",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    request_body = UpdateInstancePayload,
+    responses((status = 200, description = "Update started", body = Value))
+)]
+pub(crate) async fn update_instance_version(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<UpdateInstancePayload>,
+) -> Result<Json<Value>, ApiError> {
+    if !payload.accept_risks {
+        return Err(ApiError::BadRequest(
+            "Please confirm that you understand the update risks and have considered a backup.".into(),
+        ));
+    }
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
+    let ctx = load_version_context(&state, &srv).await?;
+    if ctx.server.status.as_ref().and_then(|v| v.as_str()).is_some() {
+        return Err(ApiError::BadRequest("The app is being installed right now. Try again when it's done.".into()));
+    }
+    let v = &ctx.version;
+    if !v.update_available {
+        return Err(ApiError::BadRequest(match &v.note {
+            Some(note) => note.clone(),
+            None => "This app is already on the latest version.".into(),
+        }));
+    }
+    let (from, to) = (v.deployed.clone().unwrap_or_default(), v.latest.clone().unwrap_or_default());
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    let was_running = engine.get_wings_server_state(ctx.pid).await.map(|s| s == "running").unwrap_or(false);
+
+    let message = match v.kind.as_str() {
+        "release" => {
+            if !vaultscope_connectors::egg_env::is_valid_app_version(&to) {
+                return Err(ApiError::Internal("The latest version isn't known yet. Try again later.".into()));
+            }
+            let mut env = ctx.env.clone();
+            env.insert("APP_VERSION".into(), to.clone());
+            engine
+                .update_server_startup(ctx.pid, None, &env, ctx.server.egg, None)
+                .await
+                .map_err(|e| {
+                    tracing::error!("Version update (env) failed for {}: {}", id, e);
+                    ApiError::Internal("Failed to start the update".into())
+                })?;
+            engine.reinstall_server(ctx.pid).await.map_err(|e| {
+                tracing::error!("Version update (reinstall) failed for {}: {}", id, e);
+                ApiError::Internal("Failed to start the update".into())
+            })?;
+            if was_running {
+                spawn_start_after_reinstall(state.clone(), ctx.pid, id);
+            }
+            format!("Updating from {from} to {to}. The app is offline until the update finishes, usually a few minutes.")
+        }
+        "runtime" => {
+            let image = v.latest_image.clone().ok_or_else(|| ApiError::Internal("No newer image found".into()))?;
+            engine
+                .update_server_startup(ctx.pid, None, &ctx.env, ctx.server.egg, Some(&image))
+                .await
+                .map_err(|e| {
+                    tracing::error!("Version update (image) failed for {}: {}", id, e);
+                    ApiError::Internal("Failed to start the update".into())
+                })?;
+            if was_running {
+                engine.wings_power_action(ctx.pid, "restart").await.map_err(|e| {
+                    tracing::error!("Restart after image update failed for {}: {}", id, e);
+                    ApiError::Internal("The new version is set, but the restart failed. Start the app to use it.".into())
+                })?;
+                format!("Switched from {from} to {to}. The app is restarting.")
+            } else {
+                format!("Switched from {from} to {to}. Start the app to use it.")
+            }
+        }
+        _ => return Err(ApiError::BadRequest("This app can't be updated in place.".into())),
+    };
+
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(auth.0.sub),
+        vaultscope_db::models::ActorType::Customer,
+        auth.0.email.clone(),
+        "ocd".into(),
+        "app_version_update".into(),
+        srv.id.to_string(),
+        format!("Update of {} from {} to {} started (risks accepted)", srv.hostname, from, to),
+    );
+
+    Ok(Json(json!({ "ok": true, "from": from, "to": to, "message": message })))
 }
 
 #[utoipa::path(
@@ -2093,7 +2362,14 @@ pub(crate) async fn list_instance_databases(
     if engine.is_live_pelican() {
         if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
             let dbs = engine.list_server_databases(pid).await.unwrap_or_default();
-            let hosts = engine.list_database_hosts().await.unwrap_or_default();
+            // Never pass the host's admin username to customers: only what they need to connect.
+            let hosts: Vec<Value> = engine
+                .list_database_hosts()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| json!({ "id": h.id, "name": h.name, "host": h.host, "port": h.port }))
+                .collect();
             return Ok(Json(json!({
                 "pelican_live": true,
                 "databases": dbs,
@@ -3761,6 +4037,17 @@ mod tests {
         pro_prod.specs = json!({ "cpu_cores": 4, "ram_mb": 8192, "disk_gb": 100 });
         pro_prod.quota_gb = Some(100);
         assert!(check_product_specs_meet_ocd_template(&pro_prod, &heavy_app).is_ok());
+
+        // A reserved key the app's own catalog entry lists is dropped, not a failed order
+        // (filebrowser/gitea listed OCD_APP_SLUG and could not be ordered); others are refused.
+        let mut listed = heavy_app.clone();
+        listed.env_schema = json!([{ "key": "OCD_APP_SLUG", "default": "filebrowser" }, { "key": "FB_BASEURL", "default": "" }]);
+        let env = json!({ "OCD_APP_SLUG": "filebrowser", "FB_BASEURL": "/files" });
+        let out = sanitize_ocd_order_env(Some(&env), Some(&listed), false).expect("order goes through");
+        assert!(!out.contains_key("OCD_APP_SLUG"));
+        assert_eq!(out.get("FB_BASEURL"), Some(&json!("/files")));
+        let sneaky = json!({ "APP_IMAGE": "evil/image:latest" });
+        assert!(sanitize_ocd_order_env(Some(&sneaky), Some(&listed), false).is_err());
 
         assert!(is_disallowed_ocd_env_key("OCD_APP_SLUG"));
         assert!(is_disallowed_ocd_env_key("APP_IMAGE"));

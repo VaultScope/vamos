@@ -419,6 +419,7 @@ pub(crate) async fn update_batch(
         }
     }
 
+    let mut repriced: Option<(Vec<crate::pricing_changes::Affected>, Vec<crate::pricing_changes::Change>)> = None;
     // If ReliableSite FX rate, auto-FX toggle, or markup changed, recompute retail EUR prices from wholesale cost
     if entries.iter().any(|e| {
         matches!(
@@ -473,15 +474,31 @@ pub(crate) async fn update_batch(
         }
 
         let multiplier = fx * (rust_decimal::Decimal::ONE + (markup / rust_decimal::Decimal::from(100)));
+        let before = crate::pricing_changes::snapshot(&mut *tx, crate::pricing_changes::Scope::Provider("reliablesite")).await;
         sqlx::query(
             "UPDATE products SET price = ROUND(cost * $1, 2), updated_at = now() WHERE provider = 'reliablesite' AND cost > 0",
         )
         .bind(multiplier)
         .execute(&mut *tx)
         .await?;
+        let after = crate::pricing_changes::snapshot(&mut *tx, crate::pricing_changes::Scope::Provider("reliablesite")).await;
+        let changes = crate::pricing_changes::diff_products(&before, &after);
+        repriced = Some((crate::pricing_changes::affected_from_snapshot(&changes, &after), changes));
     }
 
     tx.commit().await?;
+
+    // Announce only once the new prices are committed.
+    if let Some((affected, changes)) = repriced {
+        crate::pricing_changes::spawn_record(
+            state.db.clone(),
+            "product.price_changed",
+            "markup_setting",
+            Some(auth.0.email.clone()),
+            changes,
+            affected,
+        );
+    }
 
     if !updated_keys.is_empty() {
         let keys_summary = updated_keys.join(", ");

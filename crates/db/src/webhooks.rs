@@ -32,7 +32,8 @@ pub const EVENTS: &[EventDef] = &[
     ev("ticket.created", "Support", "New ticket", "A customer opened a support ticket."),
     ev("ticket.customer_reply", "Support", "Customer replied", "A customer replied to a ticket."),
     ev("provider.sync_failed", "Providers", "Provider sync failed", "A provider catalog sync (manual or scheduled) failed."),
-    ev("provider.price_changed", "Providers", "Provider prices changed", "A provider sync found new prices for offers."),
+    ev("provider.price_changed", "Providers", "Provider prices changed", "A provider sync found new prices for offers, with old and new prices and the products that use them."),
+    ev("product.price_changed", "Products", "Product prices changed", "Customer prices or costs changed (staff edit, markup setting, ReliableSite sync, applied costs), with old and new values."),
     ev("blog.published", "Blog", "Blog post published", "A blog post went live for the first time (sent once per post)."),
 ];
 
@@ -70,6 +71,22 @@ pub struct WebhookMessage {
     /// Absolute `https://` image URL; shown as a picture in Discord messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_url: Option<String>,
+    /// Preformatted blocks, shown as code blocks in Discord (`lang` e.g. `diff`) and sent
+    /// as-is in JSON.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<CodeBlock>,
+    /// Structured data for JSON receivers (for example the full list of price changes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, utoipa::ToSchema)]
+pub struct CodeBlock {
+    pub title: String,
+    /// Code block language hint, e.g. `diff`; empty for plain text.
+    #[serde(default)]
+    pub lang: String,
+    pub body: String,
 }
 
 /// Accepts only absolute `https://` URLs without whitespace, quotes or angle brackets.
@@ -102,6 +119,20 @@ impl WebhookMessage {
 
     pub fn severity(mut self, severity: Severity) -> Self {
         self.severity = severity;
+        self
+    }
+
+    /// Adds a preformatted block (shown as a code block in Discord).
+    pub fn block(mut self, title: impl Into<String>, lang: &str, body: impl Into<String>) -> Self {
+        let body = body.into();
+        if !body.trim().is_empty() {
+            self.blocks.push(CodeBlock { title: title.into(), lang: lang.to_string(), body });
+        }
+        self
+    }
+
+    pub fn details(mut self, details: serde_json::Value) -> Self {
+        self.details = Some(details);
         self
     }
 

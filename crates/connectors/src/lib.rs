@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod egg_env;
 pub mod hetzner_cloud;
 pub mod ocd_engine;
 pub mod reliablesite;
@@ -57,6 +58,12 @@ pub trait ProvisioningProvider: Send + Sync {
     }
 
     async fn modify(&self, resource_id: &str, params: &serde_json::Value) -> ConnectorResult<()>;
+
+    /// Removes DNS records the provider created for a deleted resource (`(fqdn, record id)`).
+    /// Providers that create no DNS records use this default.
+    async fn release_dns_records(&self, _records: &[(String, Option<String>)]) -> ConnectorResult<()> {
+        Ok(())
+    }
 
     async fn console(&self, _resource_id: &str) -> ConnectorResult<serde_json::Value> {
         Err(ConnectorError::Api("Console not supported by this provider".into()))
