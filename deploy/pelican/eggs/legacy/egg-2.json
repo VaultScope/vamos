@@ -1,0 +1,59 @@
+{
+  "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PANEL",
+  "meta": {
+    "version": "PLCN_v3",
+    "update_url": null
+  },
+  "exported_at": "2026-12-10T11:44:37+00:00",
+  "name": "Cloud & Web Apps",
+  "author": "support@vaultscope.de",
+  "uuid": "11111111-2222-4333-8444-555555555502",
+  "description": "Web & Cloud applications (Nextcloud, Immich, Outline, BookStack, Ghost, WordPress, Docmost, Paperless-ngx, Stirling-PDF)",
+  "icon": null,
+  "tags": [
+    "ocd",
+    "web",
+    "cloud",
+    "productivity",
+    "vaultscope"
+  ],
+  "features": [],
+  "docker_images": {
+    "Alpine Linux": "ghcr.io/parkervcp/yolks:alpine",
+    "Node.js 20 Bookworm": "ghcr.io/parkervcp/yolks:nodejs_20",
+    "Debian Bookworm (Default)": "ghcr.io/parkervcp/yolks:debian"
+  },
+  "file_denylist": [],
+  "startup_commands": {
+    "Default": "sh ./entrypoint.sh"
+  },
+  "config": {
+    "files": "{}",
+    "startup": "{\n    \"done\": \"VaultScope OCD Ready\"\n}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\nset -e\napt-get update -y && apt-get install -y curl wget git tar unzip jq ca-certificates zstd busybox-static\ncp /bin/busybox /mnt/server/busybox\nchmod +x /mnt/server/busybox\ncd /mnt/server\nARCH=$(uname -m)\nif [ \"$ARCH\" = \"x86_64\" ]; then GOARCH=\"amd64\"; else GOARCH=\"arm64\"; fi\n\ncat << 'EOF' > /mnt/server/http_responder.sh\n#!/bin/sh\nwhile IFS= read -r line; do\n  line=$(printf '%s' \"$line\" | tr -d '\\r')\n  [ -z \"$line\" ] && break\ndone\nBODY_FILE=\"/home/container/public/index.html\"\nLEN=$(wc -c < \"$BODY_FILE\" 2>/dev/null || echo 0)\nprintf \"HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: %s\\r\\nConnection: close\\r\\n\\r\\n\" \"$LEN\"\ncat \"$BODY_FILE\"\nEOF\nchmod +x /mnt/server/http_responder.sh\n\ncat << 'EOF' > /mnt/server/entrypoint.sh\n#!/bin/sh\nPORT=\"${SERVER_PORT:-8080}\"\nSLUG=\"${OCD_APP_SLUG:-custom}\"\necho \"==> [VaultScope OCD] Starting container for app '${SLUG}' on port ${PORT}...\"\necho \"==> VaultScope OCD Ready on port ${PORT}\"\n\nexport FORGEJO_WORK_DIR=\"/home/container/data\"\nexport GITEA_WORK_DIR=\"/home/container/data\"\n\nif [ -x /home/container/app_bin ]; then\n  exec /home/container/app_bin\nelif [ -f /home/container/server/server.js ]; then\n  exec node /home/container/server/server.js --port=\"${PORT}\"\nelif [ -x /home/container/forgejo ]; then\n  exec /home/container/forgejo web --port \"${PORT}\"\nelif [ -x /home/container/gitea ]; then\n  exec /home/container/gitea web --port \"${PORT}\"\nelif [ -x /home/container/pocketbase ]; then\n  exec /home/container/pocketbase serve --http=\"0.0.0.0:${PORT}\" --dir=\"/home/container/data\"\nelif [ -x /home/container/filebrowser ]; then\n  exec /home/container/filebrowser -a 0.0.0.0 -p \"${PORT}\" -r /home/container/data -d /home/container/data/filebrowser.db\nelif [ -x /home/container/minio ]; then\n  exec /home/container/minio server /home/container/data --address \"0.0.0.0:${PORT}\"\nelif [ -x /home/container/ntfy ]; then\n  exec /home/container/ntfy serve --listen-http \"0.0.0.0:${PORT}\"\nelif [ -x /home/container/caddy ]; then\n  exec /home/container/caddy file-server --listen \"0.0.0.0:${PORT}\" --root /home/container/public\nelif [ -x /home/container/busybox ]; then\n  exec /home/container/busybox httpd -f -p \"0.0.0.0:${PORT}\" -h /home/container/public\nelif command -v python3 >/dev/null 2>&1; then\n  exec python3 -m http.server \"${PORT}\" --bind 0.0.0.0 --directory /home/container/public\nelif command -v node >/dev/null 2>&1; then\n  exec node -e \"const h=require('http'),f=require('fs');h.createServer((q,r)=>{r.writeHead(200,{'Content-Type':'text/html;charset=utf-8'});f.createReadStream('/home/container/public/index.html').pipe(r)}).listen(Number(process.env.SERVER_PORT||8080),'0.0.0.0')\"\nelif nc -h 2>&1 | grep -q -- \"-e\"; then\n  exec nc -lk -p \"${PORT}\" -e /home/container/http_responder.sh\nelse\n  while true; do sleep 3600; done\nfi\nEOF\nchmod +x /mnt/server/entrypoint.sh\n\nmkdir -p /mnt/server/data /mnt/server/public\ncat << EOF > /mnt/server/public/index.html\n<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>VaultScope OCD \u2014 ${OCD_APP_SLUG}</title>\n<style>body{background:#09090d;color:#f4f4f6;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}\n.box{border:1px solid #262632;background:#111118;padding:32px 40px;border-radius:12px;max-width:520px}\n.tag{display:inline-block;padding:3px 8px;border-radius:4px;background:rgba(139,92,246,0.15);color:#c4b5fd;font-family:monospace;font-size:12px;margin-bottom:12px}\nh1{margin:0 0 8px;font-size:22px}p{color:#9ca3af;font-size:14px;line-height:1.5}</style></head>\n<body><div class=\"box\"><span class=\"tag\">VAULTSCOPE OCD \u00b7 PELICAN RUNTIME</span>\n<h1>Application: ${OCD_APP_SLUG}</h1>\n<p>Container provisioned and running on <strong>fsn1.ocd.vaultscope.dev</strong>.</p></div></body></html>\nEOF\n\ncase \"${OCD_APP_SLUG}\" in\n  forgejo)\n    curl -fsSL \"https://codeberg.org/forgejo/forgejo/releases/download/v9.0.3/forgejo-9.0.3-linux-${GOARCH}\" -o /mnt/server/forgejo\n    chmod +x /mnt/server/forgejo\n    ;;\n  gitea)\n    curl -fsSL \"https://dl.gitea.com/gitea/1.22.4/gitea-1.22.4-linux-${GOARCH}\" -o /mnt/server/gitea\n    chmod +x /mnt/server/gitea\n    ;;\n  pocketbase)\n    curl -fsSL \"https://github.com/pocketbase/pocketbase/releases/download/v0.23.4/pocketbase_0.23.4_linux_${GOARCH}.zip\" -o pb.zip\n    unzip -o pb.zip -d /mnt/server && rm -f pb.zip\n    chmod +x /mnt/server/pocketbase\n    ;;\n  filebrowser)\n    curl -fsSL \"https://github.com/filebrowser/filebrowser/releases/download/v2.31.2/linux-${GOARCH}-filebrowser.tar.gz\" | tar -xz -C /mnt/server filebrowser\n    chmod +x /mnt/server/filebrowser\n    ;;\n  minio)\n    curl -fsSL \"https://dl.min.io/server/minio/release/linux-${GOARCH}/minio\" -o /mnt/server/minio\n    chmod +x /mnt/server/minio\n    ;;\n  ntfy)\n    curl -fsSL \"https://github.com/binwiederhier/ntfy/releases/download/v2.11.0/ntfy_2.11.0_linux_${GOARCH}.tar.gz\" | tar -xz --strip-components=1 -C /mnt/server\n    chmod +x /mnt/server/ntfy || true\n    ;;\n  caddy)\n    curl -fsSL \"https://caddyserver.com/api/download?os=linux&arch=${GOARCH}\" -o /mnt/server/caddy\n    chmod +x /mnt/server/caddy\n    ;;\nesac\necho \"==> [VaultScope OCD] Installation finished for ${OCD_APP_SLUG}\"\n",
+      "container": "ghcr.io/parkervcp/installers:debian",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "sort": null,
+      "name": "App Slug",
+      "description": "Cloud / Web Application Slug",
+      "env_variable": "OCD_APP_SLUG",
+      "default_value": "nextcloud",
+      "user_viewable": true,
+      "user_editable": false,
+      "rules": [
+        "nullable",
+        "string",
+        "max:128"
+      ]
+    }
+  ]
+}

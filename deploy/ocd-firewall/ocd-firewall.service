@@ -1,0 +1,15 @@
+[Unit]
+Description=VaultScope OCD node firewall (own nftables tables)
+After=network-pre.target
+Before=network.target docker.service wings.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/ocd-firewall.nft
+ExecStop=-/usr/sbin/nft delete table inet ocd_guard
+ExecStop=-/usr/sbin/nft delete table bridge ocd_l2
+
+[Install]
+WantedBy=multi-user.target
