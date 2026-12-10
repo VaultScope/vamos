@@ -3,3 +3,6 @@
 *.sh text eol=lf
 *.rs text eol=lf
 *.toml text eol=lf
+# Scripts and unit files run on Linux hosts.
+deploy/** text eol=lf
+*.sh text eol=lf
