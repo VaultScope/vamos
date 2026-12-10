@@ -25,6 +25,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
         .routes(routes!(enable_mfa))
         .routes(routes!(disable_mfa))
         .routes(routes!(verify_vat))
+        .routes(routes!(request_data_export))
 }
 
 #[utoipa::path(
@@ -1487,3 +1488,99 @@ pub(crate) async fn delete_own_account(
 
 
 
+
+/// Minutes between two data exports for the same account.
+const DATA_EXPORT_COOLDOWN_MINUTES: i32 = 60;
+
+#[utoipa::path(
+    post,
+    path = "/data-export",
+    tag = "Storefront Profile",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    responses(
+        (status = 200, description = "Export is being prepared and will be emailed as a ZIP file", body = OkMessageResponse),
+        (status = 400, description = "Email not confirmed, or an export was requested less than an hour ago", body = ErrorResponse),
+        (status = 403, description = "Not available for API keys or staff views", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn request_data_export(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+) -> Result<Json<OkMessageResponse>, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) || crate::auth::is_api_key_session(&auth.0) {
+        return Err(ApiError::ForbiddenMsg("Request your data export while signed in yourself.".into()));
+    }
+    let customer_id = auth.0.sub;
+    let (email, verified): (String, bool) = sqlx::query_as("SELECT email, email_verified FROM customers WHERE id = $1")
+        .bind(customer_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    if !verified {
+        return Err(ApiError::BadRequest("Please confirm your email address first; the export is sent there.".into()));
+    }
+    let recent: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM activity_log WHERE actor_id = $1 AND actor_type = 'customer'::actor_type
+           AND action = 'account.data_export' AND created_at > now() - make_interval(mins => $2))",
+    )
+    .bind(customer_id)
+    .bind(DATA_EXPORT_COOLDOWN_MINUTES)
+    .fetch_one(&state.db)
+    .await?;
+    if recent {
+        return Err(ApiError::BadRequest("An export was requested less than an hour ago. Please check your inbox, or try again later.".into()));
+    }
+    crate::activity::record(
+        &state.db,
+        Some(customer_id),
+        vaultscope_db::models::ActorType::Customer,
+        &email,
+        "account",
+        "account.data_export",
+        &customer_id.to_string(),
+        "Data export requested",
+    )
+    .await?;
+
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let zip = match crate::data_export::build_export(&state_bg.db, customer_id).await {
+            Ok(z) => z,
+            Err(e) => {
+                tracing::error!(customer = %customer_id, error = %e, "data export failed");
+                return;
+            }
+        };
+        if zip.len() > crate::data_export::MAX_EXPORT_BYTES {
+            tracing::warn!(customer = %customer_id, bytes = zip.len(), "data export too large for email");
+            crate::mailer::send_email(
+                &state_bg,
+                &email,
+                "Your VaultScope data export",
+                "Your data export is too large to send by email. Please reply to this message or open a support ticket and we will send it to you another way.\n\nVaultScope",
+                None,
+            )
+            .await;
+            return;
+        }
+        let date = chrono::Utc::now().format("%Y-%m-%d");
+        crate::mailer::send_email_with_attachment(
+            &state_bg,
+            &email,
+            "Your VaultScope data export",
+            "Hello,\n\nattached is the export of the data stored for your VaultScope account, as a ZIP file with one JSON file per area. README.txt inside explains what is included.\n\nFields holding passwords, tokens and other secrets are left out for your safety.\n\nIf you did not request this export, please change your password and contact support@vaultscope.de.\n\nVaultScope",
+            None,
+            Some(crate::mailer::EmailAttachment {
+                filename: format!("vaultscope-data-export-{date}.zip"),
+                content_type: "application/zip".into(),
+                bytes: zip,
+            }),
+        )
+        .await;
+    });
+
+    Ok(Json(OkMessageResponse {
+        ok: true,
+        message: "Your export is being prepared. You will receive it by email as a ZIP file within a few minutes.".into(),
+    }))
+}

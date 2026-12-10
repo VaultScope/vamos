@@ -17,6 +17,25 @@ pub async fn send_email(
     body: &str,
     template_id: Option<Uuid>,
 ) -> bool {
+    send_email_with_attachment(state, to_email, subject, body, template_id, None).await
+}
+
+/// A file attached to an email: file name, MIME type and bytes.
+pub struct EmailAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Like [`send_email`], with an optional file attachment.
+pub async fn send_email_with_attachment(
+    state: &AppState,
+    to_email: &str,
+    subject: &str,
+    body: &str,
+    template_id: Option<Uuid>,
+    attachment: Option<EmailAttachment>,
+) -> bool {
     let smtp_host = state.config.smtp_host.clone().unwrap_or_else(|| "mail.vaultscope.de".to_string());
     let smtp_user = state.config.smtp_username.clone().unwrap_or_else(|| "support@vaultscope.de".to_string());
     let smtp_pass = state.config.smtp_password.clone().unwrap_or_default();
@@ -38,11 +57,23 @@ pub async fn send_email(
         }
     };
 
-    let email = match lettre::Message::builder()
-        .from(from_addr)
-        .to(to_addr)
-        .subject(&safe_subject)
-        .body(body.to_string())
+    let builder = lettre::Message::builder().from(from_addr).to(to_addr).subject(&safe_subject);
+    let built = match attachment {
+        None => builder.body(body.to_string()),
+        Some(file) => {
+            let content_type = lettre::message::header::ContentType::parse(&file.content_type)
+                .unwrap_or(lettre::message::header::ContentType::TEXT_PLAIN);
+            builder.multipart(
+                lettre::message::MultiPart::mixed()
+                    .singlepart(lettre::message::SinglePart::plain(body.to_string()))
+                    .singlepart(
+                        lettre::message::Attachment::new(sanitize_email_header(&file.filename))
+                            .body(file.bytes, content_type),
+                    ),
+            )
+        }
+    };
+    let email = match built
     {
         Ok(m) => m,
         Err(e) => {
