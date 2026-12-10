@@ -514,6 +514,12 @@ pub(crate) async fn update_batch(
         );
     }
 
+    // Discord settings saved: register the linked-role fields if they aren't yet.
+    if entries.iter().any(|e| e.key.trim().starts_with("discord_")) {
+        let st = state.clone();
+        tokio::spawn(async move { crate::discord_roles::ensure_metadata(&st).await });
+    }
+
     Ok(Json(json!({ "ok": true })))
 }
 

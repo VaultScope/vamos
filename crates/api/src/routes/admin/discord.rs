@@ -20,6 +20,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(status))
         .routes(routes!(register_metadata))
+        .routes(routes!(check_setup))
         .routes(routes!(sync_all))
         .routes(routes!(customer_discord))
         .routes(routes!(set_partner))
@@ -105,16 +106,27 @@ pub(crate) async fn status(auth: AuthAdmin, State(state): State<AppState>) -> Re
 pub(crate) async fn register_metadata(auth: AuthAdmin, State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     crate::require_permission!(auth, state, "settings.manage");
     let c = DiscordConfig::load(&state).await;
-    discord_roles::register_metadata(&c).await.map_err(ApiError::BadRequest)?;
-    let now = Utc::now().to_rfc3339();
-    sqlx::query(
-        "INSERT INTO settings (key, value) VALUES ('discord_metadata_registered_at', to_jsonb($1::text))
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-    )
-    .bind(&now)
-    .execute(&state.db)
-    .await?;
+    let now = discord_roles::register_and_record(&state, &c).await.map_err(ApiError::BadRequest)?;
     Ok(Json(json!({ "ok": true, "registered_at": now })))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct SetupCheckResult {
+    ok: bool,
+    checks: Vec<discord_roles::SetupCheck>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/check",
+    tag = "Admin Discord",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    responses((status = 200, description = "Each setup step checked against Discord", body = SetupCheckResult))
+)]
+pub(crate) async fn check_setup(auth: AuthAdmin, State(state): State<AppState>) -> Result<Json<SetupCheckResult>, ApiError> {
+    crate::require_permission!(auth, state, "settings.manage");
+    let checks = discord_roles::check_setup(&state).await;
+    Ok(Json(SetupCheckResult { ok: checks.iter().all(|c| c.ok), checks }))
 }
 
 #[utoipa::path(

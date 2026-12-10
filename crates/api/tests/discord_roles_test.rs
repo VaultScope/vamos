@@ -72,6 +72,34 @@ async fn mock_discord(calls: Calls, connection: Arc<Mutex<Value>>, metadata: Arc
                 }
             }),
         )
+        .route(
+            "/applications/@me",
+            get(|| async {
+                Json(json!({
+                    "id": APP_ID,
+                    "role_connections_verification_url": "http://localhost:5173/discord/link",
+                    "redirect_uris": ["https://elsewhere.example/cb"],
+                }))
+            }),
+        )
+        .route(
+            "/guilds/{g}/members/{u}",
+            get(|Path((_g, u)): Path<(String, String)>| async move {
+                assert_eq!(u, APP_ID, "the bot looks itself up");
+                Json(json!({ "roles": ["600000000000000006"] }))
+            }),
+        )
+        .route(
+            "/guilds/{g}/roles",
+            get(|| async {
+                Json(json!([
+                    { "id": GUILD, "name": "@everyone", "position": 0, "permissions": "0" },
+                    { "id": "600000000000000006", "name": "Vaulty", "position": 5, "permissions": (1u64 << 28).to_string() },
+                    { "id": VERIFIED_ROLE, "name": "Verified", "position": 3, "permissions": "0" },
+                    { "id": PARTNER_ROLE, "name": "Partner", "position": 9, "permissions": "0" },
+                ]))
+            }),
+        )
         .route("/users/@me", get(|| async { Json(json!({ "id": DISCORD_USER, "username": "tester", "global_name": "Tester" })) }))
         .route(
             "/users/@me/applications/{app}/role-connection",
@@ -200,6 +228,7 @@ async fn discord_link_roles_partner_and_unlink() {
     let state = common::test_app_state().await;
     let pool = state.db.clone();
     let _ = sqlx::query("DELETE FROM discord_links WHERE discord_user_id = $1").bind(DISCORD_USER).execute(&pool).await;
+    let _ = sqlx::query("DELETE FROM settings WHERE key IN ('discord_metadata_registered_at', 'discord_metadata_client_id')").execute(&pool).await;
     for (k, v) in [
         ("discord_enabled", "true"),
         ("discord_client_id", APP_ID),
@@ -309,12 +338,23 @@ async fn discord_link_roles_partner_and_unlink() {
     assert!(discord_roles::get_link(&pool, cust).await.unwrap().unwrap().token_expires_at > Utc::now());
     take(&calls);
 
-    // Linked-role fields.
-    let cfg = discord_roles::DiscordConfig::load(&state).await;
-    discord_roles::register_metadata(&cfg).await.unwrap();
+    // Linked-role fields are registered automatically once the settings are complete,
+    // and again when the application changes.
+    discord_roles::ensure_metadata(&state).await;
     let fields = metadata.lock().unwrap().clone();
     assert_eq!(fields.as_array().unwrap().len(), 5);
     assert!(fields.as_array().unwrap().iter().all(|f| f["type"] == 2));
+    assert_eq!(take(&calls), vec!["metadata".to_string()]);
+    discord_roles::ensure_metadata(&state).await;
+    assert!(take(&calls).is_empty(), "registered once");
+
+    // The setup check reports the real problems with fixes.
+    let checks = discord_roles::check_setup(&state).await;
+    let get = |id: &str| checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("missing {id}: {checks:?}"));
+    assert!(get("app").ok && get("secret").ok && get("fields").ok && get("guild").ok && get("manage_roles").ok, "{checks:?}");
+    assert!(get("verified_role").ok, "{checks:?}");
+    assert!(!get("partner_role").ok && get("partner_role").detail.contains("above \"Partner\""), "{checks:?}");
+    assert!(!get("redirect").ok && get("redirect").detail.contains("/dashboard/discord/callback"));
     take(&calls);
 
     // Revoked on Discord's side: the link is removed and roles taken away.
@@ -338,7 +378,7 @@ async fn discord_link_roles_partner_and_unlink() {
 
     // Cleanup.
     for k in ["discord_enabled", "discord_client_id", "discord_client_secret", "discord_bot_token", "discord_guild_id",
-              "discord_partner_role_id", "discord_verified_customer_role_id", "discord_metadata_registered_at"] {
+              "discord_partner_role_id", "discord_verified_customer_role_id", "discord_metadata_registered_at", "discord_metadata_client_id"] {
         let _ = sqlx::query("DELETE FROM settings WHERE key = $1").bind(k).execute(&pool).await;
     }
     for (prod, svc) in cleanup {

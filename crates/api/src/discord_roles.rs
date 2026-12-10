@@ -72,6 +72,8 @@ pub struct DiscordConfig {
     pub partner_role_id: String,
     pub verified_role_id: String,
     pub metadata_registered_at: Option<String>,
+    /// The application the fields were registered on (re-register when the ID changes).
+    pub metadata_client_id: String,
 }
 
 fn setting_text(v: &Value) -> String {
@@ -102,6 +104,7 @@ impl DiscordConfig {
                 "discord_partner_role_id" => c.partner_role_id = text,
                 "discord_verified_customer_role_id" => c.verified_role_id = text,
                 "discord_metadata_registered_at" => c.metadata_registered_at = Some(text).filter(|s| !s.is_empty()),
+                "discord_metadata_client_id" => c.metadata_client_id = text,
                 _ => {}
             }
         }
@@ -171,6 +174,7 @@ async fn discord_error(resp: reqwest::Response) -> String {
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
+    #[serde(default)]
     refresh_token: String,
     expires_in: i64,
     #[serde(default)]
@@ -252,6 +256,194 @@ pub async fn register_metadata(cfg: &DiscordConfig) -> Result<(), String> {
     } else {
         Err(discord_error(resp).await)
     }
+}
+
+async fn store_setting(db: &sqlx::PgPool, key: &str, value: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES ($1, to_jsonb($2::text))
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+    )
+    .bind(key)
+    .bind(value)
+    .execute(db)
+    .await
+    .map(|_| ())
+}
+
+/// Registers the fields and remembers when and on which application.
+pub async fn register_and_record(state: &AppState, cfg: &DiscordConfig) -> Result<String, String> {
+    register_metadata(cfg).await?;
+    let now = Utc::now().to_rfc3339();
+    store_setting(&state.db, "discord_metadata_registered_at", &now).await.map_err(|e| e.to_string())?;
+    store_setting(&state.db, "discord_metadata_client_id", &cfg.client_id).await.map_err(|e| e.to_string())?;
+    Ok(now)
+}
+
+/// Registers the linked-role fields once the application ID and bot token are set, and
+/// again whenever the application ID changes. Without them Discord offers no conditions.
+pub async fn ensure_metadata(state: &AppState) {
+    let cfg = DiscordConfig::load(state).await;
+    if !cfg.enabled || !is_snowflake(&cfg.client_id) || cfg.bot_token.is_empty() {
+        return;
+    }
+    if cfg.metadata_registered_at.is_some() && cfg.metadata_client_id == cfg.client_id {
+        return;
+    }
+    match register_and_record(state, &cfg).await {
+        Ok(_) => tracing::info!("Discord linked-role fields registered"),
+        Err(e) => tracing::warn!(error = %e, "could not register Discord linked-role fields"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Setup check (asks Discord; for CAMOS)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SetupCheck {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub ok: bool,
+    /// What's wrong and how to fix it (empty when ok).
+    pub detail: String,
+}
+
+fn check(id: &'static str, label: &'static str, ok: bool, detail: impl Into<String>) -> SetupCheck {
+    SetupCheck { id, label, ok, detail: if ok { String::new() } else { detail.into() } }
+}
+
+const MANAGE_ROLES: u64 = 1 << 28;
+const ADMINISTRATOR: u64 = 1 << 3;
+
+async fn bot_get(cfg: &DiscordConfig, path: &str) -> Result<(u16, Value), String> {
+    let resp = send(http().get(format!("{}{}", api_base(), path)).header("Authorization", format!("Bot {}", cfg.bot_token))).await?;
+    let status = resp.status().as_u16();
+    Ok((status, resp.json().await.unwrap_or(Value::Null)))
+}
+
+/// Checks every step of the setup against Discord and says what to fix.
+pub async fn check_setup(state: &AppState) -> Vec<SetupCheck> {
+    let cfg = DiscordConfig::load(state).await;
+    let redirect = DiscordConfig::redirect_uri(state);
+    let verification = DiscordConfig::verification_url(state);
+    let mut out = vec![check("enabled", "Discord roles switched on", cfg.enabled, "Tick Enabled and save.")];
+
+    if !is_snowflake(&cfg.client_id) || cfg.bot_token.is_empty() {
+        out.push(check("app", "Application ID and bot token", false, "Enter the application ID and the bot token, then save."));
+        return out;
+    }
+
+    // The bot token belongs to this application, and the portal has both URLs.
+    match bot_get(&cfg, "/applications/@me").await {
+        Ok((200, app)) => {
+            let app_id = app["id"].as_str().unwrap_or("");
+            out.push(check(
+                "app",
+                "Bot token belongs to this application",
+                app_id == cfg.client_id,
+                format!("The bot token is for application {app_id}, but the application ID is {}. Use the token of the same application.", cfg.client_id),
+            ));
+            let ver = app["role_connections_verification_url"].as_str().unwrap_or("");
+            out.push(check(
+                "verification_url",
+                "Linked Roles Verification URL",
+                ver.trim_end_matches('/') == verification,
+                format!("Developer Portal → General Information → Linked Roles Verification URL must be {verification} (now: {}).", if ver.is_empty() { "empty" } else { ver }),
+            ));
+            let redirects: Vec<&str> = app["redirect_uris"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+            out.push(check(
+                "redirect",
+                "OAuth2 redirect",
+                redirects.contains(&redirect.as_str()),
+                format!("Developer Portal → OAuth2 → Redirects: add {redirect}"),
+            ));
+        }
+        Ok((401, _)) => {
+            out.push(check("app", "Bot token", false, "Discord rejected the bot token. Reset it in Developer Portal → Bot and paste the new one."));
+            return out;
+        }
+        Ok((code, _)) => out.push(check("app", "Application", false, format!("Discord answered {code}."))),
+        Err(e) => {
+            out.push(check("app", "Application", false, e));
+            return out;
+        }
+    }
+
+    // Client secret: a client-credentials grant only succeeds with the right secret.
+    let secret_ok = !cfg.client_secret.is_empty()
+        && token_request(&cfg, &[("grant_type", "client_credentials"), ("scope", "identify")]).await.is_ok();
+    out.push(check("secret", "Client secret", secret_ok, "Discord rejected the client secret. Copy it again from Developer Portal → OAuth2."));
+
+    // Linked-role fields.
+    let fields_ok = match bot_get(&cfg, &format!("/applications/{}/role-connections/metadata", cfg.client_id)).await {
+        Ok((200, Value::Array(fields))) => {
+            let keys: Vec<&str> = fields.iter().filter_map(|f| f["key"].as_str()).collect();
+            METADATA_FIELDS.iter().all(|(k, ..)| keys.contains(k))
+        }
+        _ => false,
+    };
+    let fields_ok = fields_ok || {
+        // Not there yet: register now.
+        register_and_record(state, &cfg).await.is_ok()
+    };
+    out.push(check("fields", "Linked-role fields registered", fields_ok, "Registering the fields failed; check the bot token and try again."));
+
+    // Bot on the server, allowed to manage roles, and placed above the roles it gives.
+    if !is_snowflake(&cfg.guild_id) {
+        out.push(check("guild", "Server ID", false, "Enter the server (guild) ID."));
+        return out;
+    }
+    let member = bot_get(&cfg, &format!("/guilds/{}/members/{}", cfg.guild_id, cfg.client_id)).await;
+    let roles = bot_get(&cfg, &format!("/guilds/{}/roles", cfg.guild_id)).await;
+    let (Ok((200, member)), Ok((200, Value::Array(roles)))) = (member, roles) else {
+        out.push(check(
+            "guild",
+            "Bot is on the server",
+            false,
+            "Invite the bot: Developer Portal → OAuth2 → URL Generator, scope bot, permission Manage Roles; open the link and pick your server.",
+        ));
+        return out;
+    };
+    out.push(check("guild", "Bot is on the server", true, ""));
+    let bot_roles: Vec<&str> = member["roles"].as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+    let find = |id: &str| roles.iter().find(|r| r["id"].as_str() == Some(id));
+    let perms = |r: &Value| r["permissions"].as_str().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
+    let everyone = find(&cfg.guild_id).map(perms).unwrap_or(0);
+    let mut bot_perms = everyone;
+    let mut bot_top = 0i64;
+    for r in bot_roles.iter().filter_map(|id| find(id)) {
+        bot_perms |= perms(r);
+        bot_top = bot_top.max(r["position"].as_i64().unwrap_or(0));
+    }
+    out.push(check(
+        "manage_roles",
+        "Bot may manage roles",
+        bot_perms & (MANAGE_ROLES | ADMINISTRATOR) != 0,
+        "Give the bot's role the Manage Roles permission (Server Settings → Roles).",
+    ));
+    for (id, label, role_id) in [
+        ("verified_role", "Verified Customer role", &cfg.verified_role_id),
+        ("partner_role", "Partner role", &cfg.partner_role_id),
+    ] {
+        if !is_snowflake(role_id) {
+            out.push(check(id, label, false, "Enter the role ID (right-click the role → Copy Role ID)."));
+            continue;
+        }
+        match find(role_id) {
+            None => out.push(check(id, label, false, format!("Role {role_id} doesn't exist on this server."))),
+            Some(r) => {
+                let name = r["name"].as_str().unwrap_or("?").to_string();
+                let below = r["position"].as_i64().unwrap_or(0) < bot_top;
+                out.push(check(
+                    id,
+                    label,
+                    below && !r["managed"].as_bool().unwrap_or(false),
+                    format!("Drag the bot's role above \"{name}\" in Server Settings → Roles; a bot can only give roles below its own."),
+                ));
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------------------
@@ -683,13 +875,14 @@ pub async fn sync_all(state: &AppState, force: bool) -> SyncSummary {
 
 /// Re-checks every linked customer every 10 minutes (service changes, payments, suspensions).
 pub async fn run_sync_loop(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-    let mut wait = Duration::from_secs(90);
+    let mut wait = Duration::from_secs(20);
     loop {
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => return,
         }
         wait = SYNC_EVERY;
+        ensure_metadata(&state).await;
         let s = sync_all(&state, false).await;
         if s.synced + s.failed + s.revoked > 0 {
             tracing::info!(synced = s.synced, failed = s.failed, revoked = s.revoked, "Discord roles checked");
