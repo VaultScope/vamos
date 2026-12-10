@@ -84,6 +84,7 @@ pub async fn reactivate_paid_services(tx: &mut Transaction<'_, Postgres>, invoic
 pub async fn after_invoice_paid(tx: &mut Transaction<'_, Postgres>, invoice_id: Uuid, via: &str) {
     reactivate_paid_services(tx, invoice_id).await;
     apply_paid_sftp_quota(tx, invoice_id).await;
+    reactivate_paid_domain_addon(tx, invoice_id).await;
     crate::outbound_webhooks::queue_invoice_paid(tx, invoice_id, via).await;
 }
 
@@ -153,6 +154,48 @@ pub async fn apply_paid_sftp_quota(tx: &mut Transaction<'_, Postgres>, invoice_i
     }
     for (service_id, _, _, _, gb) in &rows {
         tracing::info!(%invoice_id, %service_id, quota_gb = gb, "SFTP quota raised to the paid plan");
+    }
+}
+
+/// The billing job suspends the account's Domain Add-On when its renewal invoice goes overdue.
+/// Paying that invoice brings it back (unless another add-on invoice is still overdue); the
+/// next billing run then renews it as usual.
+///
+/// Runs in a savepoint: a failure here is logged and never rolls back the payment itself.
+pub async fn reactivate_paid_domain_addon(tx: &mut Transaction<'_, Postgres>, invoice_id: Uuid) {
+    let Ok(mut sp) = tx.begin().await else { return };
+    let reactivated: Result<Vec<(Uuid,)>, sqlx::Error> = sqlx::query_as(
+        "UPDATE ocd_domain_addons a
+         SET status = 'active', updated_at = now()
+         FROM invoices paid
+         WHERE paid.id = $1
+           AND paid.status = 'paid'::invoice_status
+           AND paid.notes LIKE '%OCD Domain & Subdomain Add-On%'
+           AND a.customer_id = paid.customer_id
+           AND LOWER(a.status) = 'suspended'
+           AND NOT EXISTS (
+               SELECT 1 FROM invoices o
+               WHERE o.customer_id = a.customer_id
+                 AND o.id <> paid.id
+                 AND o.status IN ('pending'::invoice_status, 'overdue'::invoice_status)
+                 AND o.due_date < CURRENT_DATE
+                 AND o.notes LIKE '%OCD Domain & Subdomain Add-On%')
+         RETURNING a.id",
+    )
+    .bind(invoice_id)
+    .fetch_all(&mut *sp)
+    .await;
+    match reactivated {
+        Ok(rows) => {
+            if let Err(e) = sp.commit().await {
+                tracing::warn!(%invoice_id, error = %e, "could not commit Domain Add-On reactivation");
+                return;
+            }
+            for (id,) in rows {
+                tracing::info!(%invoice_id, addon_id = %id, "Domain Add-On reactivated after its invoice was paid");
+            }
+        }
+        Err(e) => tracing::warn!(%invoice_id, error = %e, "could not reactivate the Domain Add-On after payment"),
     }
 }
 

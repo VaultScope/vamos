@@ -3775,6 +3775,50 @@ fn extract_ingress_token_from_headers(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// Authenticated feed of verified OCD reverse-proxy routes for the Wings edge proxy (Caddy/Nginx).
+/// SQL condition (on `ocd_domains d`): may this domain be routed?
+/// - Custom domains need the paid Domain Add-On or a partner grant.
+/// - VaultScope subdomains: all of them with the add-on or a grant; without, only the oldest ones
+///   up to the free allowance (1 per OCD instance), so extras stop when the add-on lapses.
+macro_rules! routable_domain_sql {
+    () => {
+        r#"(
+             EXISTS (
+                 SELECT 1 FROM ocd_domain_addons a
+                 WHERE a.customer_id = d.customer_id AND LOWER(a.status) = 'active'
+             )
+             OR EXISTS (
+                 SELECT 1 FROM partner_addon_grants g
+                 JOIN services gs ON gs.id = g.service_id
+                 WHERE g.customer_id = d.customer_id
+                   AND g.addon_type = 'ocd_domain'
+                   AND g.expires_at > now()
+                   AND gs.status != 'terminated'::service_status
+             )
+             OR (
+                 d.domain_type = 'vaultscope_subdomain'
+                 AND (
+                     SELECT COUNT(*) FROM ocd_domains d2
+                     JOIN services s2 ON s2.id = d2.service_id
+                     WHERE d2.customer_id = d.customer_id
+                       AND d2.domain_type = 'vaultscope_subdomain'
+                       AND s2.status != 'terminated'::service_status
+                       AND (d2.created_at, d2.id) < (d.created_at, d.id)
+                 ) < (
+                     SELECT COUNT(*) FROM services s3
+                     JOIN products p3 ON p3.id = s3.product_id
+                     WHERE s3.customer_id = d.customer_id
+                       AND s3.status != 'terminated'::service_status
+                       AND (
+                           LOWER(COALESCE(p3.category, '')) IN ('odp', 'ocd')
+                           OR COALESCE(p3.provider, '') = 'ocd_engine'
+                           OR (s3.ocd_template_slug IS NOT NULL AND s3.ocd_target_node_id IS NOT NULL)
+                       )
+                 )
+             )
+           )"#
+    };
+}
+
 /// Requires `X-Ingress-Token` (or `Authorization: Bearer <token>`) matching `OCD_INGRESS_SYNC_TOKEN`.
 #[utoipa::path(
     get,
@@ -3808,29 +3852,17 @@ pub(crate) async fn ocd_ingress_sync(
         tls_status: String,
     }
 
-    let rows: Vec<IngressRow> = sqlx::query_as(
+    let rows: Vec<IngressRow> = sqlx::query_as(concat!(
         r#"SELECT d.domain, d.service_id, d.domain_type, d.target_port, d.routing_target, d.tls_status
            FROM ocd_domains d
            JOIN services s ON s.id = d.service_id
            WHERE d.dns_verified = true
              AND s.status = 'running'::service_status
-             AND (
-                 d.domain_type != 'custom_domain'
-                 OR EXISTS (
-                     SELECT 1 FROM ocd_domain_addons a
-                     WHERE a.customer_id = d.customer_id AND LOWER(a.status) = 'active'
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM partner_addon_grants g
-                     JOIN services gs ON gs.id = g.service_id
-                     WHERE g.customer_id = d.customer_id
-                       AND g.addon_type = 'ocd_domain'
-                       AND g.expires_at > now()
-                       AND gs.status != 'terminated'::service_status
-                 )
-             )
+             AND "#,
+        routable_domain_sql!(),
+        r#"
            ORDER BY d.domain ASC"#,
-    )
+    ))
     .fetch_all(&state.db)
     .await?;
 
@@ -3909,30 +3941,18 @@ pub(crate) async fn ocd_tls_ask(
     let domain_raw = query.domain.as_deref().unwrap_or("");
     let domain = validate_fqdn(domain_raw)?;
 
-    let exists: Option<(Uuid,)> = sqlx::query_as(
+    let exists: Option<(Uuid,)> = sqlx::query_as(concat!(
         r#"SELECT d.id
            FROM ocd_domains d
            JOIN services s ON s.id = d.service_id
            WHERE LOWER(d.domain) = LOWER($1)
              AND d.dns_verified = true
              AND s.status = 'running'::service_status
-             AND (
-                 d.domain_type != 'custom_domain'
-                 OR EXISTS (
-                     SELECT 1 FROM ocd_domain_addons a
-                     WHERE a.customer_id = d.customer_id AND LOWER(a.status) = 'active'
-                 )
-                 OR EXISTS (
-                     SELECT 1 FROM partner_addon_grants g
-                     JOIN services gs ON gs.id = g.service_id
-                     WHERE g.customer_id = d.customer_id
-                       AND g.addon_type = 'ocd_domain'
-                       AND g.expires_at > now()
-                       AND gs.status != 'terminated'::service_status
-                 )
-             )
+             AND "#,
+        routable_domain_sql!(),
+        r#"
            LIMIT 1"#,
-    )
+    ))
     .bind(&domain)
     .fetch_optional(&state.db)
     .await?;
