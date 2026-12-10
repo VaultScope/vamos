@@ -909,16 +909,16 @@ async fn store_offers(db: &PgPool, provider: &str, offers: &[ProviderOffer]) -> 
         } else if changed && o.kind != "auction" {
             // Auction prices drop on a timer; counting them would drown real changes.
             counts.price_changes += 1;
-            if let (Some(old), Some(new)) = (old_monthly, o.monthly_net) {
-                counts.offer_changes.push(crate::pricing_changes::Change {
-                    kind: "offer",
-                    id: o.offer_id.clone(),
-                    name: if o.name.trim().is_empty() { o.offer_id.clone() } else { format!("{} ({})", o.name, o.offer_id) },
-                    field: "provider_cost",
-                    old: old.round_dp(2),
-                    new: new.round_dp(2),
-                });
-            }
+            // A price that appears or disappears is a change too (shown as "n/a" in the diff);
+            // skipping it sent a webhook without the diff block.
+            counts.offer_changes.push(crate::pricing_changes::Change {
+                kind: "offer",
+                id: o.offer_id.clone(),
+                name: if o.name.trim().is_empty() { o.offer_id.clone() } else { format!("{} ({})", o.name, o.offer_id) },
+                field: "provider_cost",
+                old: old_monthly.unwrap_or(Decimal::ZERO).round_dp(2),
+                new: o.monthly_net.unwrap_or(Decimal::ZERO).round_dp(2),
+            });
         }
     }
     let seen: Vec<String> = offers.iter().map(|o| o.offer_id.clone()).collect();

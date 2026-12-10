@@ -163,8 +163,12 @@ pub fn diff_block(changes: &[Change]) -> String {
         } else {
             String::new()
         };
-        out.push_str(&format!("- {name:<34} {:<8} {:>10}\n", field_label(c.field), c.old.round_dp(2)));
-        out.push_str(&format!("+ {name:<34} {:<8} {:>10}{pct}\n", field_label(c.field), c.new.round_dp(2)));
+        // A provider cost of 0 means the offer had (or now has) no price.
+        let shown = |d: Decimal| {
+            if d == Decimal::ZERO && c.field == "provider_cost" { "n/a".to_string() } else { d.round_dp(2).to_string() }
+        };
+        out.push_str(&format!("- {name:<34} {:<8} {:>10}\n", field_label(c.field), shown(c.old)));
+        out.push_str(&format!("+ {name:<34} {:<8} {:>10}{pct}\n", field_label(c.field), shown(c.new)));
     }
     out
 }
@@ -323,6 +327,14 @@ mod tests {
         assert!(block.lines().all(|l| l.starts_with("- ") || l.starts_with("+ ")));
         let table = affected_block(&aff);
         assert!(table.starts_with("Product") && table.contains("! at/below cost"));
+    }
+
+    #[test]
+    fn missing_provider_price_shows_as_na() {
+        let c = Change { kind: "offer", id: "ex44".into(), name: "EX44 (ex44)".into(), field: "provider_cost", old: Decimal::ZERO, new: d("39.00") };
+        let block = diff_block(&[c]);
+        assert!(block.lines().next().unwrap().trim_end().ends_with("n/a"), "{block}");
+        assert!(block.lines().nth(1).unwrap().contains("39.00"), "{block}");
     }
 
     #[test]
