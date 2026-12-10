@@ -72,6 +72,7 @@ pub fn test_config() -> Config {
         smtp_from: None,
         dev_mode: true,
         storefront_url: "http://localhost:5173".to_string(),
+        ocd_sso: None,
     }
 }
 

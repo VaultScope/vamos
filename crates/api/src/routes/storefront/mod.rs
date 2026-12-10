@@ -114,6 +114,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/ps", partners::routes())
         .nest("/profile", profile::routes())
         .nest("/services", services::routes())
+        .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
         .nest("/tickets", tickets::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

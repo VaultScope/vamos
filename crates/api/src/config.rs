@@ -45,6 +45,37 @@ pub struct Config {
     pub smtp_from: Option<String>,
     pub dev_mode: bool,
     pub storefront_url: String,
+    /// OCD panel single sign-on; `None` unless `OCD_SSO_CLIENT_SECRET` is set.
+    pub ocd_sso: Option<OcdSsoConfig>,
+}
+
+/// The OCD panel as an OAuth client of VaultScope (see `routes::ocd_sso`).
+#[derive(Clone)]
+pub struct OcdSsoConfig {
+    pub client_id: String,
+    pub client_secret: String,
+    pub redirect_uri: String,
+}
+
+impl OcdSsoConfig {
+    /// Reads `OCD_SSO_CLIENT_SECRET` (at least 32 characters), `OCD_SSO_CLIENT_ID` and
+    /// `OCD_SSO_REDIRECT_URI`. A short secret disables single sign-on with a warning.
+    pub fn from_env() -> Option<Self> {
+        let secret = env::var("OCD_SSO_CLIENT_SECRET").ok()?.trim().to_string();
+        if secret.len() < 32 {
+            tracing::warn!("OCD_SSO_CLIENT_SECRET is shorter than 32 characters; OCD single sign-on stays off");
+            return None;
+        }
+        Some(Self {
+            client_id: env::var("OCD_SSO_CLIENT_ID").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "ocd-panel".into()),
+            client_secret: secret,
+            redirect_uri: env::var("OCD_SSO_REDIRECT_URI")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "https://ocd.vaultscope.de/auth/oauth/callback/authentik".into()),
+        })
+    }
 }
 
 fn redact_opt(v: &Option<String>) -> Option<&'static str> {
@@ -99,6 +130,7 @@ impl fmt::Debug for Config {
             .field("smtp_from", &self.smtp_from)
             .field("dev_mode", &self.dev_mode)
             .field("storefront_url", &self.storefront_url)
+            .field("ocd_sso_enabled", &self.ocd_sso.is_some())
             .finish()
     }
 }
@@ -240,6 +272,7 @@ impl Config {
             smtp_from: env::var("SMTP_FROM").ok(),
             dev_mode,
             storefront_url,
+            ocd_sso: OcdSsoConfig::from_env(),
         }
     }
 

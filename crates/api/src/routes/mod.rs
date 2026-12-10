@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod auth;
 pub mod health;
+pub mod ocd_sso;
 pub mod password_reset;
 pub mod storefront;
 pub mod webhooks;
@@ -209,6 +210,12 @@ pub fn build_router(state: AppState) -> Router {
                 .layer(axum::extract::Extension(auth_rate_limiter)),
         )
         .nest("/api/webhooks", webhooks::routes())
+        .nest(
+            "/api/oauth/ocd",
+            ocd_sso::oauth_routes()
+                .layer(axum::middleware::from_fn(rate_limit_middleware))
+                .layer(axum::extract::Extension(RateLimiter::new(120, 60))),
+        )
         .nest("/api/admin", admin_router)
         .nest("/api/storefront/ocd", ocd_ingress_router)
         .nest("/api/storefront", storefront_router)
@@ -307,6 +314,7 @@ mod tests {
             smtp_from: None,
             dev_mode: false,
             storefront_url: "https://vaultscope.de".to_string(),
+            ocd_sso: None,
         };
         let (ticket_bus, _) = tokio::sync::broadcast::channel(16);
         let state = AppState {

@@ -111,6 +111,7 @@ fn test_connector_config_encryption_with_real_key_derivation() {
         smtp_from: None,
         dev_mode: true,
         storefront_url: "http://localhost:5173".to_string(),
+        ocd_sso: None,
     };
 
     let key = config.encryption_key_bytes();
