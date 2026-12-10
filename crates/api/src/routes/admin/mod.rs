@@ -16,6 +16,7 @@ pub mod webhooks;
 pub mod ocd;
 pub mod partners;
 pub mod pricing_changes;
+pub mod discord;
 pub mod products;
 pub mod providers;
 pub mod reliablesite;
@@ -49,6 +50,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/ocd", ocd::routes())
         .nest("/partners", partners::routes())
         .nest("/pricing-changes", pricing_changes::routes())
+        .nest("/discord", discord::routes())
         .nest("/products", products::routes())
         .nest("/providers", providers::routes())
         .nest("/reliablesite", reliablesite::routes())

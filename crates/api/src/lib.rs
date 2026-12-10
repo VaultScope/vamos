@@ -8,6 +8,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod outbound_webhooks;
 pub mod payments;
+pub mod discord_roles;
 pub mod ocd_versions;
 pub mod pricing_changes;
 pub mod pdf;

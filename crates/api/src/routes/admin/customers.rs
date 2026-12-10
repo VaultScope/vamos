@@ -942,6 +942,12 @@ pub(crate) async fn delete_customer(
     )
     .await?;
 
+    // The link row goes with the customer; remember who to take the Discord roles from.
+    let discord_user: Option<String> = sqlx::query_scalar("SELECT discord_user_id FROM discord_links WHERE customer_id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+
     let mut tx = state.db.begin().await?;
     let customer: Customer = sqlx::query_as("SELECT * FROM customers WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -1049,6 +1055,11 @@ pub(crate) async fn delete_customer(
     }
 
     tx.commit().await?;
+
+    if let Some(discord_user) = discord_user {
+        let st = state.clone();
+        tokio::spawn(async move { crate::discord_roles::remove_roles_of_deleted(&st, &discord_user).await });
+    }
 
     crate::activity::spawn_record(
         state.db.clone(),

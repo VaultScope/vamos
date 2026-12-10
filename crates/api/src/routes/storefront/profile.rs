@@ -1441,6 +1441,16 @@ pub(crate) async fn delete_own_account(
 
     tx.commit().await?;
 
+    // Discord: clear linked roles, take bot roles away, revoke the token.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::discord_roles::unlink(&st, customer_id).await {
+                tracing::warn!(%customer_id, error = ?e, "could not unlink Discord on account deletion");
+            }
+        });
+    }
+
     // Also remove the externally-managed Pelican OCD user and any Cloudflare subdomain records when the customer deletes their VaultScope account
     {
         let state_bg = state.clone();

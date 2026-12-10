@@ -3,6 +3,7 @@ pub mod api_keys;
 pub mod billing;
 pub mod blog;
 pub mod catalog;
+pub mod discord;
 pub mod config;
 pub mod dedicated;
 pub mod invoices;
@@ -103,6 +104,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/catalog", catalog::routes())
         .nest("/config", config::routes())
         .nest("/dedicated", dedicated::routes())
+        .nest("/discord", discord::routes())
         .nest("/invoices", invoices::routes())
         .nest("/meta", meta::routes())
         .nest("/ocd", ocd::routes())

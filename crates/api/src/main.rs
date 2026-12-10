@@ -9,6 +9,7 @@ mod openapi;
 mod outbound_webhooks;
 mod payments;
 mod ocd_versions;
+mod discord_roles;
 mod pricing_changes;
 mod pdf;
 mod reliablesite_catalog;
@@ -302,6 +303,7 @@ async fn async_main() {
     tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
     tokio::spawn(outbound_webhooks::run_worker(state.clone(), shutdown_rx.clone()));
     ocd_versions::spawn_release_refresher(state.db.clone());
+    tokio::spawn(discord_roles::run_sync_loop(state.clone(), shutdown_rx.clone()));
 
     axum::serve(
         listener,
