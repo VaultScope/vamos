@@ -1,0 +1,101 @@
+{
+  "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PANEL",
+  "meta": {
+    "version": "PLCN_v3",
+    "update_url": "https://raw.githubusercontent.com/pelican-eggs/minecraft/refs/heads/main/java/ftb/egg-f-t-b-server.json"
+  },
+  "exported_at": "2026-12-10T21:45:50+00:00",
+  "name": "Minecraft: FTB",
+  "author": "runemaster580@gmail.com",
+  "uuid": "e60a9de8-a0b1-4d97-b4e2-6568f048668d",
+  "description": "This egg was developed to easily set up a server from FTB.",
+  "icon": null,
+  "tags": [
+    "game-servers",
+    "minecraft"
+  ],
+  "features": [
+    "eula",
+    "java_version",
+    "pid_limit"
+  ],
+  "docker_images": {
+    "Java 8": "ghcr.io/pelican-eggs/yolks:java_8",
+    "Java 11": "ghcr.io/pelican-eggs/yolks:java_11",
+    "Java 16": "ghcr.io/pelican-eggs/yolks:java_16",
+    "Java 17": "ghcr.io/pelican-eggs/yolks:java_17",
+    "Java 21": "ghcr.io/pelican-eggs/yolks:java_21",
+    "Java 25": "ghcr.io/pelican-eggs/yolks:java_25"
+  },
+  "file_denylist": [],
+  "startup_commands": {
+    "Default": "echo 'eula=true' > eula.txt && java -Xms128M -XX:MaxRAMPercentage=95.0 -Dterminal.jline=false -Dterminal.ansi=true $( [[  ! -f unix_args.txt ]] && printf %s \"-jar start-server.jar\" || printf %s \"@unix_args.txt\" ) --port {{SERVER_PORT}}"
+  },
+  "config": {
+    "files": "{\n    \"server.properties\": {\n        \"parser\": \"properties\",\n        \"find\": {\n            \"server-ip\": \"0.0.0.0\",\n            \"server-port\": \"{{server.allocations.default.port}}\",\n            \"query.port\": \"{{server.allocations.default.port}}\"\n        }\n    }\n}",
+    "startup": "{\n    \"done\": \")! For help, type \"\n}",
+    "logs": "{}",
+    "stop": "stop"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/bash\n# FTB Pack Installation Script\n#\n# Server Files: /mnt/server\nif [ ! -d /mnt/server ]; then\n    mkdir -p /mnt/server\nfi\ncd /mnt/server\n\n\n# Download needed software.\nfunction install_required {\n    apt update\n    apt install -y curl jq\n}\n\nfunction get_modpack_id {\n    urlencode() {\n        local string=\"${1// /%20}\"\n        echo \"$string\"\n    }\n    \n    # if no modpack id is set and modpack search term is set.\n    if [ -z ${FTB_MODPACK_ID} ] && [ ! -z \"${FTB_SEARCH_TERM}\" ]; then\n        encoded_search_term=$(urlencode \"$FTB_SEARCH_TERM\")\n        JSON_DATA=$(curl -sSL https://api.feed-the-beast.com/v1/modpacks/public/modpack/search/8?term=\"${encoded_search_term}\")\n    \n        # grabs the first modpack in array.\n        FTB_MODPACK_ID=$(echo -e ${JSON_DATA} | jq -r \".packs[0]\")\n    fi\n\n    if [ -z ${FTB_MODPACK_VERSION_ID} ] && [ ! -z ${FTB_VERSION_STRING} ]; then\n        # grabs the correct version id matching the string.\n        FTB_MODPACK_VERSION_ID=$(curl -sSL https://api.feed-the-beast.com/v1/modpacks/public/modpack/${FTB_MODPACK_ID} | jq -r --arg VSTRING ${FTB_VERSION_STRING} '.versions[] | select(.name == $VSTRING) | .id')\n    fi\n\n    if [ -z \"${FTB_MODPACK_ID}\" ] || [ \"${FTB_MODPACK_ID}\" == \"null\" ]; then\n        echo \"No FTB modpack found: set a modpack ID or a search term that matches a pack.\"\n        exit 1\n    fi\n    if [ -z \"${FTB_MODPACK_VERSION_ID}\" ] || [ \"${FTB_MODPACK_VERSION_ID}\" == \"null\" ]; then\n        # No version chosen: the pack's newest release (the installer needs an explicit version).\n        FTB_MODPACK_VERSION_ID=$(curl -sSL https://api.feed-the-beast.com/v1/modpacks/public/modpack/${FTB_MODPACK_ID} | jq -r '[.versions[] | select(.type == \"release\")] | sort_by(.updated) | last | .id')\n    fi\n    if [ -z \"${FTB_MODPACK_VERSION_ID}\" ] || [ \"${FTB_MODPACK_VERSION_ID}\" == \"null\" ]; then\n        echo \"FTB modpack ${FTB_MODPACK_ID} has no release version to install.\"\n        exit 1\n    fi\n}\n\nfunction run_installer {\n    # get architecture for installer\n    INSTALLER_TYPE=$([ \"$(uname -m)\" == \"x86_64\" ] && echo \"linux\" || echo \"arm/linux\")\n    echo \"ModpackID: ${FTB_MODPACK_ID} VersionID: ${FTB_MODPACK_VERSION_ID} InstallerType: ${INSTALLER_TYPE}\"\n\n    # download installer\n    curl -L https://api.feed-the-beast.com/v1/modpacks/public/modpack/0/0/server/${INSTALLER_TYPE} --output serversetup\n    chmod +x ./serversetup\n    \n    # remove old forge files (to allow updating)\n    rm -rf libraries/net/minecraftforge/forge\n    rm -rf libraries/net/neoforged/forge\n    rm -f unix_args.txt\n    \n    # run installer\n    ./serversetup --pack ${FTB_MODPACK_ID} --version ${FTB_MODPACK_VERSION_ID} --auto --no-java\n}\n\n# allows startup command to work\nfunction move_startup_files {\n    # create symlink for forge unix_args.txt if exists\n    if compgen -G \"libraries/net/minecraftforge/forge/*/unix_args.txt\"; then\n        ln -sf libraries/net/minecraftforge/forge/*/unix_args.txt unix_args.txt\n    fi\n    \n    # create symlink for neoforge unix_args.txt if exists\n    if compgen -G \"libraries/net/neoforged/neoforge/*/unix_args.txt\"; then\n        ln -sf libraries/net/neoforged/neoforge/*/unix_args.txt unix_args.txt\n    fi\n    \n    # move forge/neoforge/fabric jar file to start-server.jar if exists\n    if compgen -G \"forge-*.jar\"; then\n        mv -f forge-*.jar start-server.jar\n    elif compgen -G \"fabric-*.jar\"; then\n        mv -f fabric-*.jar start-server.jar\n    fi\n}\n\n# installer cleanup\nfunction installer_cleanup {\n    rm serversetup\n    rm -f run.bat\n    rm -f run.sh\n}\n\n# run installation steps\ninstall_required\nget_modpack_id\nrun_installer\nmove_startup_files\ninstaller_cleanup\n\n# The panel only sets the assigned port in a server.properties that already exists; without one\n# the first start makes a fresh file on 25565. Leave a file behind for the panel to fill in.\nif [ ! -f server.properties ]; then\n    echo \"server-port=25565\" > server.properties\nfi\n\necho \"Finished installing FTB modpack\"",
+      "container": "ghcr.io/pelican-eggs/installers:java_21",
+      "entrypoint": "bash"
+    }
+  },
+  "variables": [
+    {
+      "sort": 4,
+      "name": "FTB modpack ID",
+      "description": "The FTB Api modpack ID.\r\nNeeded if not using the search variable\r\n\r\nExample: FTB Interactions ID is 5.\r\nhttps://api.feed-the-beast.com/v1/modpacks/public/modpack/5",
+      "env_variable": "FTB_MODPACK_ID",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": [
+        "nullable",
+        "integer"
+      ]
+    },
+    {
+      "sort": 2,
+      "name": "FTB Pack Version ID",
+      "description": "The modpack api version ID.\r\nneeded if not using the string for the version.\r\n\r\nExample FTB Revelations version id for version \"2.0.2\" is 86.\r\nwhich would come out as: https://api.feed-the-beast.com/v1/modpacks/public/modpack/5/86",
+      "env_variable": "FTB_MODPACK_VERSION_ID",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": [
+        "nullable",
+        "integer"
+      ]
+    },
+    {
+      "sort": 3,
+      "name": "FTB Pack search term",
+      "description": "the search term for finding the modpack. needs to be at least 4 characters long.\r\nFind out what term is needed by using the ftb app and searching with the term. make sure it only returns 1 result.\r\ncan also be searched for via: https://api.feed-the-beast.com/v1/modpacks/public/modpack/search/8?term={SEARCHTERM}\r\n\r\nonly needed if the modpack id and modpack version id is unknown.",
+      "env_variable": "FTB_SEARCH_TERM",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": [
+        "nullable",
+        "string"
+      ]
+    },
+    {
+      "sort": 1,
+      "name": "FTB Pack Version",
+      "description": "what version of the modpack to install. leave empty if using the modpack version id variable.",
+      "env_variable": "FTB_VERSION_STRING",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": [
+        "nullable",
+        "string"
+      ]
+    }
+  ]
+}

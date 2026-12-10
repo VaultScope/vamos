@@ -21,6 +21,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(list_mine))
         .routes(routes!(get_one, delete_service))
         .routes(routes!(get_credentials))
+        .routes(routes!(list_ports))
         .routes(routes!(power_start))
         .routes(routes!(power_stop))
         .routes(routes!(power_restart))
@@ -144,6 +145,47 @@ pub(crate) async fn get_one(
         api_key.as_deref(),
     );
     Ok(Json(StorefrontService { service, product_category, product_provider }))
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
+pub struct ServicePortView {
+    pub ip: String,
+    pub port: i32,
+    /// `game`, `query`, `rcon`, `tv`, `web`, `extra`, ...
+    pub role: String,
+    pub is_primary: bool,
+}
+
+/// The ports a game server or OCD app holds (assigned by VaultScope; ask support for more).
+#[utoipa::path(
+    get,
+    path = "/{id}/ports",
+    tag = "Storefront Services",
+    security(("bearer_auth" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    responses(
+        (status = 200, description = "The service's ports", body = [ServicePortView]),
+        (status = 404, description = "Service not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn list_ports(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<ServicePortView>>, ApiError> {
+    let owned: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM services WHERE id = $1 AND customer_id = $2")
+        .bind(id)
+        .bind(auth.0.sub)
+        .fetch_optional(&state.db)
+        .await?;
+    owned.ok_or(ApiError::NotFound("service not found".into()))?;
+    let rows = sqlx::query_as(
+        "SELECT ip, port, role, is_primary FROM service_ports WHERE service_id = $1 ORDER BY is_primary DESC, port",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(rows))
 }
 
 #[utoipa::path(

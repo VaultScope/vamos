@@ -27,6 +27,7 @@ use vaultscope_db::models::{
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_app_templates))
+        .routes(routes!(list_game_templates))
         .routes(routes!(get_app_template))
         .routes(routes!(parse_custom_compose))
         .routes(routes!(list_groups, create_group))
@@ -169,7 +170,9 @@ pub(crate) fn check_product_specs_meet_ocd_template(
                 false,
             )
         });
-    if tpl.min_disk_gb > 0 {
+    // Game servers get at least the game's disk whatever the plan (the connector raises it),
+    // so the plans differ only by RAM and CPU.
+    if tpl.min_disk_gb > 0 && !is_game_template(tpl) {
         if let Some(prod_disk_gb) = eff_disk_gb {
             if prod_disk_gb + 0.1 < (tpl.min_disk_gb as f64) {
                 return Err(ApiError::BadRequest(format!(
@@ -488,6 +491,45 @@ async fn require_running_ocd_service(
 
 /// True when a catalog app can be ordered on managed hosting right now: its licence allows it,
 /// it has a Pelican egg, and it isn't marked unavailable.
+/// True for Game Servers templates (`kind = 'game'`); those are ordered on the game tiers only.
+pub(crate) fn is_game_template(t: &OcdAppTemplate) -> bool {
+    t.kind == "game"
+}
+
+/// Game templates mark customer fields as `required` in `env_schema` (FiveM licence key,
+/// modpack IDs). Checked at order time so a server is never created that can't start.
+pub(crate) fn check_required_game_env(t: &OcdAppTemplate, env: Option<&Value>) -> Result<(), ApiError> {
+    let Some(items) = t.env_schema.as_array() else {
+        return Ok(());
+    };
+    for item in items {
+        if item.get("required").and_then(|v| v.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(key) = item.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let filled = env
+            .and_then(|e| e.get(key))
+            .map(|v| match v {
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Null => false,
+                _ => true,
+            })
+            .unwrap_or(false);
+        if !filled {
+            let label = item.get("label").and_then(|v| v.as_str()).unwrap_or(key);
+            return Err(ApiError::BadRequest(format!("{} needs: {}.", t.name, label)));
+        }
+    }
+    Ok(())
+}
+
+/// True for the universal game server tiers (`category = 'gameserver'`).
+pub(crate) fn is_game_product(product: &Product) -> bool {
+    product.category.eq_ignore_ascii_case("gameserver")
+}
+
 pub(crate) fn is_managed_deployable(t: &OcdAppTemplate) -> bool {
     t.allow_managed_commercial
         && managed_unavailable_reason(t).is_none()
@@ -512,6 +554,49 @@ fn template_with_version(
     v
 }
 
+/// Public Game Servers catalog: every game and server type, each with its rules (`game`:
+/// EULA, minimum disk) and `deployable` false while it can't be ordered yet (CurseForge until
+/// an API key is set). Plans are the `gameserver` products from `/catalog`; any plan whose RAM,
+/// CPU and disk meet a type's minimums runs it.
+#[utoipa::path(
+    get,
+    path = "/games",
+    tag = "Storefront OCD",
+    responses((status = 200, description = "Game server types with minimum specs and rules", body = Vec<OcdAppTemplate>))
+)]
+pub(crate) async fn list_game_templates(State(state): State<AppState>) -> Result<Json<Vec<Value>>, ApiError> {
+    let templates: Vec<OcdAppTemplate> =
+        sqlx::query_as("SELECT * FROM ocd_app_templates WHERE kind = 'game' ORDER BY featured DESC, name ASC")
+            .fetch_all(&state.db)
+            .await?;
+    Ok(Json(
+        templates
+            .iter()
+            .map(|t| {
+                let mut v = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = v.as_object_mut() {
+                    // Only the customer-facing part of the deploy recipe.
+                    let game = t.compose_template.get("game").cloned().unwrap_or_else(|| json!({}));
+                    obj.insert(
+                        "game".into(),
+                        json!({
+                            "game": game.get("game"),
+                            "variant": game.get("variant"),
+                            "eula": game.get("eula"),
+                            "min_disk_gb": game.get("min_disk_gb"),
+                            "ports": game.get("port_vars").and_then(|p| p.as_array()).map(|a| a.len() + 1).unwrap_or(1),
+                        }),
+                    );
+                    obj.remove("compose_template");
+                    obj.insert("deployable".into(), json!(is_managed_deployable(t)));
+                    obj.insert("unavailable_reason".into(), json!(managed_unavailable_reason(t)));
+                }
+                v
+            })
+            .collect(),
+    ))
+}
+
 /// Public OCD app catalog: apps that can be deployed now, with SPDX licence metadata and the
 /// version a new server gets (`latest_version`).
 #[utoipa::path(
@@ -526,7 +611,7 @@ pub(crate) async fn list_app_templates(
     Query(params): Query<AppListParams>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let templates: Vec<OcdAppTemplate> =
-        sqlx::query_as("SELECT * FROM ocd_app_templates ORDER BY featured DESC, name ASC")
+        sqlx::query_as("SELECT * FROM ocd_app_templates WHERE kind = 'app' ORDER BY featured DESC, name ASC")
             .fetch_all(&state.db)
             .await?;
 
@@ -1738,6 +1823,18 @@ pub(crate) async fn update_instance_env(
         }
         _ => None,
     };
+
+    // Game servers keep the game they were ordered with (its ports, disk and EULA were set up
+    // for it), and an app can't be turned into a game: both need a new order.
+    let current_slug = existing.ocd_template_slug.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let switching_app = normalized_requested_slug.is_some() && normalized_requested_slug != current_slug;
+    if switching_app
+        && (is_game_product(&product) || active_template.as_ref().is_some_and(is_game_template))
+    {
+        return Err(ApiError::BadRequest(
+            "A game server can't be switched to another game or app here. Order a new server for it.".into(),
+        ));
+    }
 
     let mut allowed_schema_keys: HashSet<String> = HashSet::new();
     if let Some(ref tpl) = active_template {
@@ -3968,6 +4065,52 @@ pub(crate) async fn ocd_tls_ask(
 mod tests {
     use super::*;
 
+    fn game_template(env_schema: Value) -> OcdAppTemplate {
+        let now = chrono::Utc::now();
+        OcdAppTemplate {
+            id: Uuid::now_v7(),
+            slug: "game-fivem".to_string(),
+            name: "FiveM".to_string(),
+            category: "Game Servers".to_string(),
+            description: String::new(),
+            description_de: String::new(),
+            image_repo: "ghcr.io/parkervcp/yolks".to_string(),
+            default_tag: "debian".to_string(),
+            default_port: 30120,
+            spdx_license: "LicenseRef-Proprietary".to_string(),
+            license_tier: "proprietary_game".to_string(),
+            source_code_url: String::new(),
+            is_first_party: false,
+            allow_managed_commercial: true,
+            allow_byo_vps: false,
+            min_cpu_cores: rust_decimal::Decimal::new(1, 0),
+            min_ram_mb: 4096,
+            min_disk_gb: 25,
+            env_schema,
+            volumes_schema: json!([]),
+            compose_template: json!({}),
+            featured: false,
+            created_at: now,
+            updated_at: now,
+            kind: "game".to_string(),
+        }
+    }
+
+    #[test]
+    fn required_game_fields_must_be_filled() {
+        let t = game_template(json!([
+            {"key": "FIVEM_LICENSE", "label": "Cfx.re licence key", "required": true},
+            {"key": "SERVER_HOSTNAME", "label": "Server name"}
+        ]));
+        assert!(is_game_template(&t));
+        assert!(check_required_game_env(&t, None).is_err());
+        assert!(check_required_game_env(&t, Some(&json!({"FIVEM_LICENSE": "   "}))).is_err());
+        assert!(check_required_game_env(&t, Some(&json!({"FIVEM_LICENSE": null}))).is_err());
+        assert!(check_required_game_env(&t, Some(&json!({"FIVEM_LICENSE": "cfxk_abc"}))).is_ok());
+        // Optional fields may stay empty; a template without a schema needs nothing.
+        assert!(check_required_game_env(&game_template(json!(null)), None).is_ok());
+    }
+
     #[test]
     fn test_validate_ingress_upstream_host_rejects_injection() {
         assert_eq!(validate_ingress_upstream_host("176.9.0.167").unwrap(), "176.9.0.167");
@@ -4049,6 +4192,7 @@ mod tests {
             featured: true,
             created_at: now,
             updated_at: now,
+            kind: "app".to_string(),
         };
         assert!(check_product_specs_meet_ocd_template(&starter_prod, &heavy_app).is_err());
 
@@ -4057,6 +4201,20 @@ mod tests {
         pro_prod.specs = json!({ "cpu_cores": 4, "ram_mb": 8192, "disk_gb": 100 });
         pro_prod.quota_gb = Some(100);
         assert!(check_product_specs_meet_ocd_template(&pro_prod, &heavy_app).is_ok());
+
+        // A game's disk minimum is a floor the connector applies, not a plan requirement:
+        // a 65 GB game runs on a 4 GB plan with 25 GB, but RAM and CPU still count.
+        let mut big_game = game_template(json!([]));
+        big_game.min_ram_mb = 2048;
+        big_game.min_cpu_cores = rust_decimal::Decimal::new(1, 0);
+        big_game.min_disk_gb = 65;
+        let mut game_plan = starter_prod.clone();
+        game_plan.category = "gameserver".to_string();
+        game_plan.specs = json!({ "cpu_cores": 2, "ram_mb": 4096, "disk_gb": 25 });
+        game_plan.quota_gb = Some(25);
+        assert!(check_product_specs_meet_ocd_template(&game_plan, &big_game).is_ok());
+        big_game.min_ram_mb = 10240;
+        assert!(check_product_specs_meet_ocd_template(&game_plan, &big_game).is_err());
 
         // A reserved key the app's own catalog entry lists is dropped, not a failed order
         // (filebrowser/gitea listed OCD_APP_SLUG and could not be ordered); others are refused.

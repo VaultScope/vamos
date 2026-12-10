@@ -341,7 +341,14 @@ async fn execute_and_persist_job(
 
                     // If this is an OCD service and an initial VaultScope subdomain (`*.vaultscope.dev` / legacy `*.ocd.vaultscope.de`) was auto-created,
                     // persist it in `ocd_domains` so it appears immediately as verified & active in the customer's Domains tab.
+                    let is_game = sanitized_response
+                        .pointer("/raw_response/is_game")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    // Game servers are reached on IP:port (or the subdomain's A record); there is
+                    // no HTTP site to route, so no ocd_domains entry.
                     if job.target_api == "ocd_engine"
+                        && !is_game
                         && !hostname.is_empty()
                         && (hostname.ends_with(".vaultscope.dev") || hostname.ends_with(".ocd.vaultscope.de"))
                     {
@@ -388,10 +395,26 @@ async fn execute_and_persist_job(
                 return;
             }
 
+            // A deleted Pelican server frees its allocations; the port records go with it.
+            if job.task == "delete" && job.target_api == "ocd_engine" {
+                if let Some(service_id) = job.service_id {
+                    if let Err(e) = sqlx::query("DELETE FROM service_ports WHERE service_id = $1")
+                        .bind(service_id)
+                        .execute(&pool)
+                        .await
+                    {
+                        error!("Failed to release ports of service {}: {}", service_id, e);
+                    }
+                }
+            }
+
             if job.task == "provision" {
                 if let Some(service_id) = job.service_id {
                     if let Some(ref n) = notifier {
                         n.on_service_provisioned(service_id, &sanitized_response).await;
+                    }
+                    if job.target_api == "ocd_engine" {
+                        record_service_ports(&pool, service_id, &sanitized_response).await;
                     }
                     queue_service_webhook(&pool, service_id, "service.provisioned", None).await;
                 }
@@ -493,5 +516,46 @@ mod tests {
         assert_eq!(scrubbed["extra"]["config"]["env"]["DB_PASSWORD"], "[REDACTED]");
         assert_eq!(scrubbed["extra"]["config"]["env"]["PUBLIC_MODE"], "[REDACTED]");
         assert_eq!(scrubbed["hostname"], "app-1");
+    }
+}
+
+/// Records which Pelican allocations a new OCD service holds (CAMOS → Ports). Outside the job
+/// transaction: a failed insert must not undo the provisioning, and it is repaired by "Sync".
+async fn record_service_ports(pool: &sqlx::PgPool, service_id: uuid::Uuid, response: &serde_json::Value) {
+    let Some(ports) = response.pointer("/raw_response/ports").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let node_id = response
+        .pointer("/raw_response/pelican_node_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    for p in ports {
+        let (Some(alloc), Some(ip), Some(port)) = (
+            p.get("allocation_id").and_then(|v| v.as_i64()),
+            p.get("ip").and_then(|v| v.as_str()),
+            p.get("port").and_then(|v| v.as_i64()),
+        ) else {
+            continue;
+        };
+        if let Err(e) = sqlx::query(
+            "INSERT INTO service_ports (service_id, pelican_allocation_id, node_id, ip, port, role, env_variable, is_primary)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             ON CONFLICT (pelican_allocation_id) DO UPDATE
+               SET service_id = EXCLUDED.service_id, node_id = EXCLUDED.node_id, ip = EXCLUDED.ip, port = EXCLUDED.port,
+                   role = EXCLUDED.role, env_variable = EXCLUDED.env_variable, is_primary = EXCLUDED.is_primary",
+        )
+        .bind(service_id)
+        .bind(alloc)
+        .bind(node_id)
+        .bind(ip)
+        .bind(port as i32)
+        .bind(p.get("role").and_then(|v| v.as_str()).unwrap_or("extra"))
+        .bind(p.get("env_variable").and_then(|v| v.as_str()))
+        .bind(p.get("is_primary").and_then(|v| v.as_bool()).unwrap_or(false))
+        .execute(pool)
+        .await
+        {
+            error!("Failed to record port {} for service {}: {}", port, service_id, e);
+        }
     }
 }

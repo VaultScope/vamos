@@ -1183,6 +1183,8 @@ pub(crate) async fn place_order(
     let mut resolved_ocd_pelican_egg_uuid: Option<String> = None;
     let mut resolved_ocd_pelican_egg_id: Option<i64> = None;
     let mut resolved_ocd_app_version: Option<String> = None;
+    // Game servers: the template's port plan and rules (compose_template.game).
+    let mut resolved_game_meta: Option<Value> = None;
     if is_ocd {
         if product.provider == "ocd_engine" {
             // Managed Pelican Cloud containers always run on VaultScope's managed cluster
@@ -1295,12 +1297,50 @@ pub(crate) async fn place_order(
                 &product,
                 &t,
             )?;
+            // Game templates run on the game tiers only, and apps never on a game tier.
+            let game_tpl = crate::routes::storefront::ocd::is_game_template(&t);
+            let game_prod = crate::routes::storefront::ocd::is_game_product(&product);
+            if game_tpl != game_prod {
+                return Err(ApiError::BadRequest(if game_tpl {
+                    format!("{} needs a Game Server plan.", t.name)
+                } else {
+                    format!("Game Server plans run games only; choose an OCD plan for {}.", t.name)
+                }));
+            }
+            if game_tpl {
+                let meta = t.compose_template.get("game").cloned().unwrap_or_else(|| json!({}));
+                if meta.get("eula").and_then(|v| v.as_str()) == Some("minecraft") {
+                    let accepted = payload
+                        .config
+                        .as_ref()
+                        .and_then(|c| c.get("accept_minecraft_eula"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !accepted {
+                        return Err(ApiError::BadRequest(
+                            "Please accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to order a Minecraft server.".into(),
+                        ));
+                    }
+                }
+                crate::routes::storefront::ocd::check_required_game_env(
+                    &t,
+                    payload.config.as_ref().and_then(|c| c.get("env")),
+                )?;
+                resolved_game_meta = Some(meta);
+            }
             // New servers get the latest version: the newest runtime image, or the latest release
             // for apps on the VaultScope Apps egg.
-            resolved_ocd_docker_image = Some(
+            // Game types can pin a runtime (modpacks built for 1.21 need Java 21, not the newest).
+            let pinned_game_image = t
+                .compose_template
+                .pointer("/game/docker_image")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            resolved_ocd_docker_image = Some(pinned_game_image.unwrap_or_else(|| {
                 crate::ocd_versions::newest_image_for_template(&t, prefetched_eggs.as_deref().unwrap_or(&[]))
-                    .unwrap_or_else(|| format!("{}:{}", t.image_repo, t.default_tag)),
-            );
+                    .unwrap_or_else(|| format!("{}:{}", t.image_repo, t.default_tag))
+            }));
             if matches!(crate::ocd_versions::source_of(&t), crate::ocd_versions::VersionSource::Release { .. }) {
                 resolved_ocd_app_version = crate::ocd_versions::latest_releases(&state.db).await.remove(&t.slug);
             }
@@ -1390,6 +1430,13 @@ pub(crate) async fn place_order(
             }
             if let Some(egg_id) = resolved_ocd_pelican_egg_id {
                 extra_obj.insert("pelican_egg_id".to_string(), Value::Number(egg_id.into()));
+            }
+            // Ports come from the pool for this kind of service (managed in CAMOS).
+            let purpose = if resolved_game_meta.is_some() { "games" } else { "apps" };
+            let pools = crate::routes::admin::ports::pools_for_purpose(&state.db, purpose).await?;
+            extra_obj.insert("port_pools".to_string(), json!(pools));
+            if let Some(meta) = resolved_game_meta.take() {
+                extra_obj.insert("game".to_string(), meta);
             }
         }
     }

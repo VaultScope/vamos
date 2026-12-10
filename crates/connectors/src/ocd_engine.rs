@@ -900,6 +900,45 @@ pub struct PelicanAllocationAttributes {
     pub assigned: bool,
 }
 
+/// A port range on a node that one kind of service draws from (`apps` or `games`), managed in
+/// CAMOS and passed in with each order as `extra.port_pools`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PortPool {
+    pub node_id: i64,
+    pub ip: String,
+    pub port_start: i64,
+    pub port_end: i64,
+}
+
+impl PortPool {
+    pub fn contains(&self, ip: &str, port: i64) -> bool {
+        self.ip == ip && (self.port_start..=self.port_end).contains(&port)
+    }
+}
+
+/// Extra ports a game needs besides its main port (`compose_template.game.port_vars`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamePortVar {
+    pub var: String,
+    pub role: String,
+}
+
+/// Puts each extra port into its egg variable (and the node IP where the game needs it), so two
+/// servers of the same game on one IP never share a query or RCON port.
+pub fn apply_game_ports(
+    env: &mut serde_json::Map<String, serde_json::Value>,
+    port_vars: &[GamePortVar],
+    allocations: &[PelicanAllocationAttributes],
+    public_ip_var: Option<&str>,
+) {
+    for (pv, alloc) in port_vars.iter().zip(allocations.iter().skip(1)) {
+        env.insert(pv.var.clone(), serde_json::Value::String(alloc.port.to_string()));
+    }
+    if let (Some(var), Some(primary)) = (public_ip_var, allocations.first()) {
+        env.insert(var.to_string(), serde_json::Value::String(primary.ip.clone()));
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PelicanDatabaseHostAttributes {
     pub id: i64,
@@ -1675,6 +1714,91 @@ impl OcdEngine {
             page += 1;
         }
         Ok(None)
+    }
+
+    /// Free allocations inside the given port pools (see `PortPool`), lowest port first.
+    /// One paged listing of the node, so a game that needs four ports costs no extra requests.
+    pub async fn find_free_allocations_in_pools(
+        &self,
+        node_id: i64,
+        pools: &[PortPool],
+        count: usize,
+    ) -> ConnectorResult<Vec<PelicanAllocationAttributes>> {
+        let pools: Vec<&PortPool> = pools.iter().filter(|p| p.node_id == node_id).collect();
+        if pools.is_empty() || count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut free: Vec<PelicanAllocationAttributes> = self
+            .list_node_allocations(node_id)
+            .await?
+            .into_iter()
+            .filter(|a| !a.assigned && pools.iter().any(|p| p.contains(&a.ip, a.port)))
+            .collect();
+        free.sort_by_key(|a| a.port);
+        free.truncate(count);
+        Ok(free)
+    }
+
+    /// Adds and/or removes allocations on a server, keeping its current limits. Pelican's build
+    /// endpoint needs the full build, so it is read first. The allocation limit follows the
+    /// number of allocations the server ends up with.
+    pub async fn change_server_allocations(
+        &self,
+        server_id: i64,
+        add: &[i64],
+        remove: &[i64],
+    ) -> ConnectorResult<PelicanServerAttributes> {
+        let raw = self
+            .app_request_json::<serde_json::Value>(
+                reqwest::Method::GET,
+                &format!("/servers/{}?include=allocations", server_id),
+                None,
+            )
+            .await?;
+        let attrs = raw.get("attributes").cloned().unwrap_or_default();
+        let current: Vec<i64> = attrs
+            .pointer("/relationships/allocations/data")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.pointer("/attributes/id").and_then(|v| v.as_i64())).collect())
+            .unwrap_or_default();
+        let primary = attrs.get("allocation").and_then(|v| v.as_i64());
+        if remove.iter().any(|r| Some(*r) == primary) {
+            return Err(crate::ConnectorError::Api("The primary port of a server can't be removed.".into()));
+        }
+        let after = current.iter().filter(|id| !remove.contains(id)).count() + add.len();
+        let limits = attrs.get("limits").cloned().unwrap_or_default();
+        let feature = attrs.get("feature_limits").cloned().unwrap_or_default();
+        let body = serde_json::json!({
+            "allocation": primary,
+            "oom_killer": true,
+            "limits": {
+                "memory": limits.get("memory").and_then(|v| v.as_i64()).unwrap_or(1024),
+                "swap": limits.get("swap").and_then(|v| v.as_i64()).unwrap_or(0),
+                "io": limits.get("io").and_then(|v| v.as_i64()).unwrap_or(500),
+                "cpu": limits.get("cpu").and_then(|v| v.as_i64()).unwrap_or(100),
+                "disk": limits.get("disk").and_then(|v| v.as_i64()).unwrap_or(10240),
+            },
+            "feature_limits": {
+                "databases": feature.get("databases").and_then(|v| v.as_i64()).unwrap_or(0),
+                "allocations": after as i64,
+                "backups": feature.get("backups").and_then(|v| v.as_i64()).unwrap_or(3),
+            },
+            "add_allocations": add,
+            "remove_allocations": remove,
+        });
+        let res: PelicanObject<PelicanServerAttributes> = self
+            .app_request_json(reqwest::Method::PATCH, &format!("/servers/{}/build", server_id), Some(&body))
+            .await?;
+        Ok(res.attributes)
+    }
+
+    pub async fn delete_node_allocation(&self, node_id: i64, allocation_id: i64) -> ConnectorResult<()> {
+        self.app_request_no_content(
+            reqwest::Method::DELETE,
+            &format!("/nodes/{}/allocations/{}", node_id, allocation_id),
+            None,
+        )
+        .await
     }
 
     pub async fn create_node_allocations(
@@ -2510,6 +2634,14 @@ impl ProvisioningProvider for OcdEngine {
                         .map(|gb| gb * 1024)
                 })
                 .unwrap_or(20 * 1024);
+            let game_meta = params.extra.get("game").filter(|g| g.is_object()).cloned();
+            // Some games need more disk than the tier's RAM size implies (large Steam games).
+            let disk_mb = game_meta
+                .as_ref()
+                .and_then(|g| g.get("min_disk_gb"))
+                .and_then(|v| v.as_i64())
+                .map(|gb| disk_mb.max(gb * 1024))
+                .unwrap_or(disk_mb);
             let cpu_pct = specs
                 .get("cpu_pct")
                 .and_then(|v| v.as_i64())
@@ -2823,22 +2955,73 @@ impl ProvisioningProvider for OcdEngine {
                     if ids.len() == 1 { Some(ids[0]) } else { None }
                 }
             };
+            // Ports come from the CAMOS port pool for this kind of service when the order names
+            // one (games and apps never share a range); older pending orders fall back to the
+            // node's first free port.
+            let port_pools: Vec<PortPool> = params
+                .extra
+                .get("port_pools")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let game_port_vars: Vec<GamePortVar> = game_meta
+                .as_ref()
+                .and_then(|g| g.get("port_vars"))
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            let mut assigned_allocs: Vec<PelicanAllocationAttributes> = Vec::new();
             if let Some(node_id) = node_for_alloc {
-                if let Some(free_alloc) = self.find_first_free_node_allocation(node_id).await? {
-                        let host_alias = free_alloc
-                            .alias
-                            .as_deref()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(&free_alloc.ip);
-                        assigned_endpoint = format!("{}:{}", host_alias, free_alloc.port);
-                        assigned_ip_port = format!("{}:{}", free_alloc.ip, free_alloc.port);
-                        assigned_port = Some(free_alloc.port);
-                        allocation_block = Some(serde_json::json!({
-                            "default": free_alloc.id,
-                            "additional": []
-                        }));
+                if !port_pools.is_empty() {
+                    let need = 1 + game_port_vars.len();
+                    assigned_allocs = self.find_free_allocations_in_pools(node_id, &port_pools, need).await?;
+                    if assigned_allocs.len() < need {
+                        return Err(crate::ConnectorError::Api(
+                            "Not enough free ports are available on the node right now. Please try again later or contact support.".into(),
+                        ));
+                    }
+                } else if let Some(free_alloc) = self.find_first_free_node_allocation(node_id).await? {
+                    assigned_allocs = vec![free_alloc];
                 }
             }
+            if let Some(free_alloc) = assigned_allocs.first() {
+                let host_alias = free_alloc
+                    .alias
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&free_alloc.ip);
+                assigned_endpoint = format!("{}:{}", host_alias, free_alloc.port);
+                assigned_ip_port = format!("{}:{}", free_alloc.ip, free_alloc.port);
+                assigned_port = Some(free_alloc.port);
+                allocation_block = Some(serde_json::json!({
+                    "default": free_alloc.id,
+                    "additional": assigned_allocs.iter().skip(1).map(|a| a.id).collect::<Vec<_>>(),
+                }));
+            }
+            let is_game = game_meta.is_some();
+            if let Some(ref g) = game_meta {
+                apply_game_ports(
+                    &mut env_obj,
+                    &game_port_vars,
+                    &assigned_allocs,
+                    g.get("public_ip_var").and_then(|v| v.as_str()),
+                );
+            }
+            let port_records: Vec<serde_json::Value> = assigned_allocs
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    let pv = if i == 0 { None } else { game_port_vars.get(i - 1) };
+                    serde_json::json!({
+                        "allocation_id": a.id,
+                        "ip": a.ip,
+                        "port": a.port,
+                        "is_primary": i == 0,
+                        "role": pv.map(|p| p.role.as_str()).unwrap_or(if i == 0 { if is_game { "game" } else { "web" } } else { "extra" }),
+                        "env_variable": pv.map(|p| p.var.clone()),
+                    })
+                })
+                .collect();
 
             let mut create_body = serde_json::json!({
                 "external_id": external_id,
@@ -2857,8 +3040,8 @@ impl ProvisioningProvider for OcdEngine {
                     "cpu": cpu_pct
                 },
                 "feature_limits": {
-                    "databases": 2,
-                    "allocations": 2,
+                    "databases": if is_game { 0 } else { 2 },
+                    "allocations": if is_game { assigned_allocs.len().max(1) as i64 } else { 2 },
                     "backups": 3
                 },
                 "start_on_completion": true
@@ -2911,6 +3094,8 @@ impl ProvisioningProvider for OcdEngine {
                     "pelican_allocation_id": srv.allocation,
                     "assigned_port": assigned_port,
                     "node_allocation_endpoint": assigned_endpoint,
+                    "ports": port_records,
+                    "is_game": is_game,
                     "auto_subdomain": auto_subdomain,
                     "cloudflare_record_id": cf_record_id,
                     "panel_url": format!("{}/server/{}", self.pelican_url, srv.identifier),
@@ -3229,6 +3414,43 @@ fn build_mariadb_startup_command(user: &str, password: &str, database: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn alloc(id: i64, port: i64) -> PelicanAllocationAttributes {
+        PelicanAllocationAttributes { id, ip: "176.9.0.167".into(), alias: None, port, notes: None, assigned: false }
+    }
+
+    #[test]
+    fn port_pool_contains_only_its_ip_and_range() {
+        let pool = PortPool { node_id: 1, ip: "176.9.0.167".into(), port_start: 6000, port_end: 6999 };
+        assert!(pool.contains("176.9.0.167", 6000));
+        assert!(pool.contains("176.9.0.167", 6999));
+        assert!(!pool.contains("176.9.0.167", 5999));
+        assert!(!pool.contains("176.9.0.167", 7000));
+        assert!(!pool.contains("10.0.0.1", 6500));
+    }
+
+    #[test]
+    fn game_ports_fill_egg_variables_from_extra_allocations() {
+        let vars = vec![
+            GamePortVar { var: "QUERY_PORT".into(), role: "query".into() },
+            GamePortVar { var: "RCON_PORT".into(), role: "rcon".into() },
+        ];
+        let allocs = vec![alloc(1, 6000), alloc(2, 6001), alloc(3, 6002)];
+        let mut env = serde_json::Map::new();
+        // A customer-supplied port value must never survive: the server's own ports win.
+        env.insert("RCON_PORT".into(), serde_json::Value::String("25575".into()));
+        apply_game_ports(&mut env, &vars, &allocs, Some("PUBLIC_IP"));
+        assert_eq!(env["QUERY_PORT"], "6001");
+        assert_eq!(env["RCON_PORT"], "6002");
+        assert_eq!(env["PUBLIC_IP"], "176.9.0.167");
+    }
+
+    #[test]
+    fn game_ports_without_public_ip_var_leave_ip_unset() {
+        let mut env = serde_json::Map::new();
+        apply_game_ports(&mut env, &[], &[alloc(1, 6000)], None);
+        assert!(env.is_empty());
+    }
 
     #[test]
     fn test_license_compliance_engine_rules() {

@@ -643,6 +643,14 @@ pub struct OcdAppTemplate {
     pub featured: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `app` (OCD App Store) or `game` (Game Servers page).
+    #[sqlx(default)]
+    #[serde(default = "default_template_kind")]
+    pub kind: String,
+}
+
+fn default_template_kind() -> String {
+    "app".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
