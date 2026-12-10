@@ -18,6 +18,9 @@ use crate::openapi::ErrorResponse;
 use crate::reliablesite_catalog;
 use crate::state::AppState;
 
+/// Nodvard Deck may run once per customer (usage agreement with Nodvard, §2(2)).
+const NODVARD_DECK_SLUG: &str = "nodvard-deck";
+
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(place_order))
@@ -1272,6 +1275,21 @@ pub(crate) async fn place_order(
             };
 
         if let Some(t) = fetched_template {
+            // Nodvard usage agreement §2(2): one Nodvard Deck instance per customer.
+            if t.slug == NODVARD_DECK_SLUG {
+                let existing: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND ocd_template_slug = $2 AND status != 'terminated'",
+                )
+                .bind(auth.0.sub)
+                .bind(NODVARD_DECK_SLUG)
+                .fetch_one(&state.db)
+                .await?;
+                if existing > 0 {
+                    return Err(ApiError::BadRequest(
+                        "Nodvard Deck is limited to one instance per customer, and you already have one.".into(),
+                    ));
+                }
+            }
             if is_managed_cloud && !t.allow_managed_commercial {
                 return Err(ApiError::BadRequest(format!(
                     "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
