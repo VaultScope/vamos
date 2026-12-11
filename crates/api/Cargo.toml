@@ -50,6 +50,12 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 utoipa = { workspace = true }
 utoipa-axum = { workspace = true }
 utoipa-scalar = { workspace = true }
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+webauthn-rs-proto = "0.6"
+
+[dev-dependencies]
+base64 = "0.22"
+p256 = { version = "0.13", features = ["ecdsa"] }
 
 
 

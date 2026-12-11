@@ -64,6 +64,7 @@ pub fn routes(_state: &AppState) -> OpenApiRouter<AppState> {
         .routes(routes!(admin_mfa_setup))
         .routes(routes!(admin_mfa_enable))
         .routes(routes!(admin_mfa_disable))
+        .nest("/passkey", crate::routes::passkeys::auth_routes())
         .layer(axum::middleware::from_fn(rate_limit_middleware))
         .layer(axum::extract::Extension(strict_auth_limiter));
 
@@ -661,63 +662,79 @@ pub(crate) async fn login(
             }
         }
 
-        sqlx::query("UPDATE customers SET last_login = now() WHERE id = $1")
-            .bind(customer_id)
-            .execute(&state.db)
-            .await?;
-
-        // Synchronize VaultScope customer account (username, email, password, is_managed_externally: true) to Pelican OCD Panel
-        {
-            let state_bg = state.clone();
-            let cid_str = customer_id.to_string();
-            let email_bg = email.clone();
-            let user_bg = if username.trim().is_empty() {
-                email.split('@').next().unwrap_or("vsuser").to_string()
-            } else {
-                username.clone()
-            };
-            tokio::spawn(async move {
-                let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
-                if engine.is_live_pelican() {
-                    let _ = engine
-                        .sync_user_credentials(&cid_str, &email_bg, &user_bg, None, Some("en"))
-                        .await;
-                }
-            });
-        }
-
-        let claims = Claims {
-            sub: customer_id,
-            email: email.clone(),
-            role: "customer".to_string(),
-            audience: Audience::Storefront,
-            iat: Utc::now().timestamp(),
-            exp: jwt::new_expiry(),
-            auth_version: Some(auth_version),
-            jti: Some(Uuid::now_v7().to_string()),
-        };
-
-        let token = jwt::sign(&claims, &state.config.jwt_secret)?;
-
-        crate::activity::spawn_record(
-            state.db.clone(),
-            Some(customer_id),
-            vaultscope_db::models::ActorType::Customer,
-            name.clone(),
-            "auth".to_string(),
-            "login".to_string(),
-            "Customer Portal".to_string(),
-            format!("Customer login by {}", email),
-        );
-
-        Ok(Json(json!({
-            "token": token,
-            "claims": claims,
-            "username": username,
-            "name": name,
-            "email_verified": email_verified
-        })))
+        finish_customer_login(&state, customer_id, username, name, email, email_verified, auth_version, "").await
     }
+}
+
+/// Records the sign-in and issues the storefront session. Shared by password and passkey
+/// sign-in; the caller has already checked the account is active and verified.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn finish_customer_login(
+    state: &AppState,
+    customer_id: Uuid,
+    username: String,
+    name: String,
+    email: String,
+    email_verified: bool,
+    auth_version: i64,
+    via: &str,
+) -> Result<Json<Value>, ApiError> {
+    sqlx::query("UPDATE customers SET last_login = now() WHERE id = $1")
+        .bind(customer_id)
+        .execute(&state.db)
+        .await?;
+
+    // Synchronize VaultScope customer account (username, email, password, is_managed_externally: true) to Pelican OCD Panel
+    {
+        let state_bg = state.clone();
+        let cid_str = customer_id.to_string();
+        let email_bg = email.clone();
+        let user_bg = if username.trim().is_empty() {
+            email.split('@').next().unwrap_or("vsuser").to_string()
+        } else {
+            username.clone()
+        };
+        tokio::spawn(async move {
+            let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
+            if engine.is_live_pelican() {
+                let _ = engine
+                    .sync_user_credentials(&cid_str, &email_bg, &user_bg, None, Some("en"))
+                    .await;
+            }
+        });
+    }
+
+    let claims = Claims {
+        sub: customer_id,
+        email: email.clone(),
+        role: "customer".to_string(),
+        audience: Audience::Storefront,
+        iat: Utc::now().timestamp(),
+        exp: jwt::new_expiry(),
+        auth_version: Some(auth_version),
+        jti: Some(Uuid::now_v7().to_string()),
+    };
+
+    let token = jwt::sign(&claims, &state.config.jwt_secret)?;
+
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(customer_id),
+        vaultscope_db::models::ActorType::Customer,
+        name.clone(),
+        "auth".to_string(),
+        "login".to_string(),
+        "Customer Portal".to_string(),
+        format!("Customer login by {}{}", email, via),
+    );
+
+    Ok(Json(json!({
+        "token": token,
+        "claims": claims,
+        "username": username,
+        "name": name,
+        "email_verified": email_verified
+    })))
 }
 
 #[utoipa::path(

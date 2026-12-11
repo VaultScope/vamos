@@ -27,6 +27,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
         .routes(routes!(verify_vat))
         .routes(routes!(request_data_export))
         .routes(routes!(reset_sftp_password))
+        .nest("/passkeys", crate::routes::passkeys::profile_routes())
 }
 
 #[utoipa::path(
@@ -1374,6 +1375,10 @@ pub(crate) async fn delete_own_account(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM customer_consents WHERE customer_id = $1")
+        .bind(customer_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM customer_passkeys WHERE customer_id = $1")
         .bind(customer_id)
         .execute(&mut *tx)
         .await?;
