@@ -261,6 +261,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         // The handler narrows `orders:ocd` to OCD products and refuses payment intents.
         return RouteRule::AnyOf(&["orders:create", "orders:ocd"]);
     }
+    if sub == "/orders/coupon-preview" {
+        // Read-only price check for a code; reserves nothing.
+        return RouteRule::AnyOf(&["orders:create", "orders:ocd"]);
+    }
     if sub.starts_with("/dedicated/products/") && sub.ends_with("/quote") {
         return RouteRule::AnyOf(&["orders:create"]);
     }
@@ -432,6 +436,8 @@ mod tests {
 
         let none_needed = g(&["tickets:read"]);
         assert!(is_authorized(&Method::GET, "/api-keys/self", &none_needed));
+        assert!(is_authorized(&Method::POST, "/orders/coupon-preview", &g(&["orders:ocd"])));
+        assert!(!is_authorized(&Method::POST, "/orders/coupon-preview", &g(&["services:read"])));
         assert!(!is_authorized(&Method::GET, "/api-keys", &none_needed));
         assert!(!is_authorized(&Method::GET, "/unknown-route", &g(&["full"])));
     }

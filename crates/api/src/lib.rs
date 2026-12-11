@@ -1,6 +1,7 @@
 pub mod activity;
 pub mod auth;
 pub mod config;
+pub mod coupons;
 pub mod data_export;
 pub mod error;
 pub mod mailer;

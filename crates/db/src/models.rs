@@ -346,6 +346,18 @@ pub struct Coupon {
     pub status: CouponStatus,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub description: Option<String>,
+    pub starts_at: Option<DateTime<Utc>>,
+    /// Products the code works for; empty = all products.
+    pub product_ids: Vec<Uuid>,
+    /// Product categories the code works for; empty = all categories.
+    pub categories: Vec<String>,
+    pub per_customer_limit: Option<i32>,
+    pub first_order_only: bool,
+    pub min_order_net: Option<rust_decimal::Decimal>,
+    /// `once` (first invoice), `repeating` (first `duration_cycles` billing periods) or `forever`.
+    pub duration: String,
+    pub duration_cycles: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]

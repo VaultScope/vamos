@@ -1,6 +1,7 @@
 mod activity;
 mod auth;
 mod config;
+mod coupons;
 mod data_export;
 mod error;
 mod mailer;

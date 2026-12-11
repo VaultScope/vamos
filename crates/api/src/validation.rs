@@ -4,6 +4,7 @@ use crate::error::ApiError;
 pub const MAX_STRING_LENGTH: usize = 5000;
 pub const MAX_SHORT_STRING_LENGTH: usize = 255;
 pub const MAX_EMAIL_LENGTH: usize = 320;
+#[allow(dead_code)]
 pub const MAX_CODE_LENGTH: usize = 100;
 
 /// Validate string length

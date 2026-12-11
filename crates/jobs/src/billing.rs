@@ -39,6 +39,22 @@ struct RenewalRow {
     partner_quota_gb_override: Option<i32>,
     is_trial: bool,
     config: serde_json::Value,
+    coupon_id: Option<Uuid>,
+    coupon_code: Option<String>,
+    coupon_discount_type: Option<vaultscope_db::models::CouponDiscountType>,
+    coupon_discount_value: Option<rust_decimal::Decimal>,
+    coupon_cycles_remaining: Option<i32>,
+}
+
+/// The discount a renewal of `price` gets from the coupon stored on the service, if any is
+/// left (`cycles_remaining` NULL = forever).
+fn renewal_discount(row: &RenewalRow, price: rust_decimal::Decimal) -> rust_decimal::Decimal {
+    match (&row.coupon_discount_type, row.coupon_discount_value) {
+        (Some(kind), Some(value)) if row.coupon_cycles_remaining.is_none_or(|n| n > 0) => {
+            vaultscope_db::coupon_math::discount_for(kind, value, price)
+        }
+        _ => rust_decimal::Decimal::ZERO,
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -120,7 +136,16 @@ impl BillingRunner {
     async fn process_upcoming_7d_warnings(&self) -> Result<(), sqlx::Error> {
         let upcoming_services: Vec<UpcomingRenewalRow> = sqlx::query_as(
             r#"
-            SELECT s.id, s.customer_id, s.name, s.price, s.next_due
+            SELECT s.id, s.customer_id, s.name,
+                   -- The amount of the coming renewal, after a coupon the service still has.
+                   CASE WHEN s.coupon_discount_type IS NOT NULL
+                             AND (s.coupon_cycles_remaining IS NULL OR s.coupon_cycles_remaining > 0)
+                        THEN GREATEST(0, s.price - LEAST(s.price,
+                             CASE WHEN s.coupon_discount_type = 'percentage'
+                                  THEN ROUND(s.price * s.coupon_discount_value / 100, 2)
+                                  ELSE s.coupon_discount_value END))
+                        ELSE s.price END AS price,
+                   s.next_due
             FROM services s
             WHERE s.status = 'running'
               AND s.cancel_at_period_end = false
@@ -140,6 +165,10 @@ impl BillingRunner {
         .await?;
 
         for row in upcoming_services {
+            if row.price <= rust_decimal::Decimal::ZERO {
+                // Fully covered by a coupon: nothing to pay, so no reminder.
+                continue;
+            }
             let due_str = row.next_due.format("%Y-%m-%d").to_string();
             let detail = format!(
                 "Upcoming payment reminder (7d) sent for {} (due {})",
@@ -254,6 +283,8 @@ impl BillingRunner {
                 SELECT 
                     s.id, s.customer_id, s.price, s.name, s.provider_resource_id, s.cancel_at_period_end,
                     s.is_trial, s.partner_id, s.config,
+                    s.coupon_id, s.coupon_code, s.coupon_discount_type, s.coupon_discount_value,
+                    s.coupon_cycles_remaining,
                     p.category as product_category, p.provider, p.price as product_price,
                     p.quota_gb as product_quota_gb,
                     part.quota_gb_override as partner_quota_gb_override
@@ -431,7 +462,13 @@ impl BillingRunner {
             }
 
             let mut created_invoice_id: Option<Uuid> = None;
-            if price > rust_decimal::Decimal::ZERO {
+            let discount = if price > rust_decimal::Decimal::ZERO {
+                renewal_discount(&row, price)
+            } else {
+                rust_decimal::Decimal::ZERO
+            };
+            let coupon_used = discount > rust_decimal::Decimal::ZERO;
+            if price - discount > rust_decimal::Decimal::ZERO {
                 let setting_rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
                     "SELECT key, value FROM settings WHERE key IN ('taxMode', 'defaultTaxRate', 'tax_rate_percent')",
                 )
@@ -477,7 +514,7 @@ impl BillingRunner {
                 };
 
                 let quantity: i32 = 1;
-                let subtotal = (price * rust_decimal::Decimal::from(quantity)).round_dp(2);
+                let subtotal = (price * rust_decimal::Decimal::from(quantity) - discount).round_dp(2);
                 let tax_amount = (subtotal * (tax_rate_pct / rust_decimal::Decimal::from(100))).round_dp(2);
                 let total = (subtotal + tax_amount).round_dp(2);
 
@@ -524,12 +561,62 @@ impl BillingRunner {
                 .bind(&desc)
                 .bind(quantity)
                 .bind(price)
-                .bind(subtotal)
+                .bind(price.round_dp(2))
                 .bind(row.id)
                 .execute(&mut *tx)
                 .await?;
 
+                if coupon_used {
+                    let code = row.coupon_code.clone().unwrap_or_default();
+                    let desc = match (&row.coupon_discount_type, row.coupon_discount_value) {
+                        (Some(vaultscope_db::models::CouponDiscountType::Percentage), Some(v)) => {
+                            format!("Discount ({code}, {}%)", v.normalize())
+                        }
+                        _ => format!("Discount ({code})"),
+                    };
+                    sqlx::query(
+                        r#"
+                        INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
+                        VALUES ($1, $2, $3, 1, $4, $4, $5, 900)
+                        "#
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(invoice_id)
+                    .bind(desc)
+                    .bind(-discount)
+                    .bind(row.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+
                 created_invoice_id = Some(invoice_id);
+            }
+
+            if coupon_used {
+                if let Some(coupon_id) = row.coupon_id {
+                    sqlx::query(
+                        r#"
+                        INSERT INTO coupon_redemptions
+                            (coupon_id, customer_id, service_id, invoice_id, code, kind, status, discount_net, applied_at)
+                        VALUES ($1, $2, $3, $4, $5, 'renewal', 'applied', $6, now())
+                        "#
+                    )
+                    .bind(coupon_id)
+                    .bind(row.customer_id)
+                    .bind(row.id)
+                    .bind(created_invoice_id)
+                    .bind(row.coupon_code.clone().unwrap_or_default())
+                    .bind(discount)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(
+                    "UPDATE services SET coupon_cycles_remaining = coupon_cycles_remaining - 1
+                      WHERE id = $1 AND coupon_cycles_remaining IS NOT NULL AND coupon_cycles_remaining > 0",
+                )
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
             }
 
             let renewal_days = if row.provider == "reliablesite" {

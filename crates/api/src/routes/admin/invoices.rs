@@ -874,7 +874,7 @@ pub(crate) async fn get_comprehensive_stats(
 
     // 7. Coupons used and loss
     let coupons_loss_row: (Option<rust_decimal::Decimal>,) =
-        sqlx::query_as("SELECT SUM(usage_count * discount_value) FROM coupons")
+        sqlx::query_as("SELECT SUM(discount_net) FROM coupon_redemptions WHERE status = 'applied'")
             .fetch_one(&state.db)
             .await
             .unwrap_or((None,));

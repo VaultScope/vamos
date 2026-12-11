@@ -18,6 +18,10 @@ use crate::openapi::ErrorResponse;
 use crate::reliablesite_catalog;
 use crate::state::AppState;
 
+/// Card payments need at least €0.50; a code may make an order free, but not cost less than that.
+const SUB_MINIMUM_MSG: &str =
+    "With this code the total would be under €0.50, which can't be paid by card. Please use another code.";
+
 /// Nodvard Deck may run once per customer (usage agreement with Nodvard, §2(2)).
 const NODVARD_DECK_SLUG: &str = "nodvard-deck";
 
@@ -26,6 +30,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(place_order))
         .routes(routes!(create_payment_intent))
         .routes(routes!(get_checkout))
+        .routes(routes!(preview_coupon))
 }
 
 /// Validates a Stripe PaymentIntent ID strictly against `^pi_[A-Za-z0-9]+$`.
@@ -205,6 +210,9 @@ pub(crate) struct CreatePaymentIntentPayload {
     config_options: Option<BTreeMap<String, u32>>,
     #[serde(default)]
     config: Option<Value>,
+    /// Coupon code. The discount is reserved for this payment and applied when the order is placed.
+    #[serde(default)]
+    promo_code: Option<String>,
 }
 
 fn extract_config_options(
@@ -339,25 +347,61 @@ pub(crate) async fn create_payment_intent(
         .as_deref()
         .ok_or(ApiError::Internal("Stripe not configured".into()))?;
 
+    // Coupon: checked now to price the payment, then reserved (locked) once the payment exists.
+    let promo = payload
+        .promo_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::coupons::normalize_code)
+        .transpose()?;
+    let coupon_target = crate::coupons::OrderTarget {
+        product_id: product.id,
+        category: &product.category,
+        subtotal_net,
+    };
+    let coupon_ev = if let Some(ref code) = promo {
+        crate::coupons::check_rate(auth.0.sub)?;
+        release_open_reservations(&state, stripe_secret, auth.0.sub, code).await;
+        let mut conn = state.db.acquire().await?;
+        Some(crate::coupons::evaluate(&mut conn, code, auth.0.sub, &coupon_target, false).await?)
+    } else {
+        None
+    };
+    let discount = coupon_ev.as_ref().map(|e| e.discount_net).unwrap_or(Decimal::ZERO);
+    let charged_net = (subtotal_net - discount).max(Decimal::ZERO);
+    if coupon_ev.is_some() && charged_net <= Decimal::ZERO {
+        // Nothing to pay: the order is placed directly with the code.
+        return Ok(Json(json!({ "client_secret": null, "payment_intent_id": null, "free": true })));
+    }
+
     let (_, _, _, total_cents) =
-        compute_order_totals_with_rate(subtotal_net, tax_policy.rate_percent);
+        compute_order_totals_with_rate(charged_net, tax_policy.rate_percent);
+    if coupon_ev.is_some() && total_cents < 50 {
+        return Err(ApiError::BadRequest(SUB_MINIMUM_MSG.into()));
+    }
     let amount = total_cents.max(50);
 
     let customer_id_str = auth.0.sub.to_string();
     let product_id_str = product.id.to_string();
 
+    let mut form = vec![
+        ("amount", amount.to_string()),
+        ("currency", "eur".to_string()),
+        ("automatic_payment_methods[enabled]", "true".to_string()),
+        ("metadata[purpose]", "order".to_string()),
+        ("metadata[customer_id]", customer_id_str),
+        ("metadata[product_id]", product_id_str),
+    ];
+    if let Some(ref ev) = coupon_ev {
+        form.push(("metadata[coupon]", ev.coupon.code.clone()));
+    }
+
     let client = stripe_http_client()?;
     let resp = client
         .post("https://api.stripe.com/v1/payment_intents")
         .basic_auth(stripe_secret, Option::<&str>::None)
-        .form(&[
-            ("amount", amount.to_string()),
-            ("currency", "eur".to_string()),
-            ("automatic_payment_methods[enabled]", "true".to_string()),
-            ("metadata[purpose]", "order".to_string()),
-            ("metadata[customer_id]", customer_id_str),
-            ("metadata[product_id]", product_id_str),
-        ])
+        .form(&form)
         .send()
         .await
         .map_err(|e| {
@@ -386,10 +430,212 @@ pub(crate) async fn create_payment_intent(
         ApiError::Internal("Invalid response from payment provider".into())
     })?;
 
+    if let (Some(code), Some(ev)) = (promo.as_deref(), coupon_ev.as_ref()) {
+        // Re-check with the coupon locked and hold one use for this payment. If the last use
+        // went in the meantime (or the coupon changed), the payment is cancelled again.
+        let reserved: Result<(), ApiError> = async {
+            let mut tx = state.db.begin().await?;
+            let locked = crate::coupons::evaluate(&mut tx, code, auth.0.sub, &coupon_target, true).await?;
+            if locked.discount_net != ev.discount_net {
+                return Err(ApiError::BadRequest("This code just changed. Please try again.".into()));
+            }
+            crate::coupons::reserve(&mut tx, &locked, auth.0.sub, product.id, payment_intent_id).await?;
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = reserved {
+            cancel_payment_intent(stripe_secret, payment_intent_id).await;
+            return Err(e);
+        }
+    }
+
     Ok(Json(json!({
         "client_secret": client_secret,
-        "payment_intent_id": payment_intent_id
+        "payment_intent_id": payment_intent_id,
+        "discount_net": discount,
+        "amount_cents": amount,
     })))
+}
+
+/// Cancels a payment intent; true when it is cancelled afterwards.
+async fn cancel_payment_intent(stripe_secret: &str, pi_id: &str) -> bool {
+    let Ok(pi_id) = validate_stripe_payment_intent_id(pi_id) else {
+        return false;
+    };
+    let Ok(client) = stripe_http_client() else {
+        return false;
+    };
+    match client
+        .post(format!("https://api.stripe.com/v1/payment_intents/{pi_id}/cancel"))
+        .basic_auth(stripe_secret, Option::<&str>::None)
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => true,
+        Ok(_) => {
+            // Already cancelled counts as cancelled; anything else (paid, processing) does not.
+            match client
+                .get(format!("https://api.stripe.com/v1/payment_intents/{pi_id}"))
+                .basic_auth(stripe_secret, Option::<&str>::None)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .is_some_and(|v| v["status"].as_str() == Some("canceled")),
+                _ => false,
+            }
+        }
+        Err(e) => {
+            tracing::warn!(pi_id = %pi_id, "cancel payment intent failed: {e}");
+            false
+        }
+    }
+}
+
+/// Gives back the uses this customer holds for a code from payments they did not finish,
+/// so starting a payment again (new card, reloaded page) does not count twice. A held use
+/// is only given back once Stripe confirms the old payment can no longer be paid.
+async fn release_open_reservations(state: &AppState, stripe_secret: &str, customer_id: Uuid, code: &str) {
+    let rows: Vec<(Uuid, Option<String>)> = match sqlx::query_as(
+        r#"SELECT r.id, r.payment_intent_id FROM coupon_redemptions r
+             JOIN coupons c ON c.id = r.coupon_id
+            WHERE r.customer_id = $1 AND upper(c.code) = $2
+              AND r.status = 'reserved' AND r.expires_at > now()"#,
+    )
+    .bind(customer_id)
+    .bind(code)
+    .fetch_all(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("loading coupon reservations failed: {e}");
+            return;
+        }
+    };
+    for (id, pi) in rows {
+        let cancelled = match pi.as_deref() {
+            Some(pi) => cancel_payment_intent(stripe_secret, pi).await,
+            None => true,
+        };
+        if cancelled {
+            let _ = sqlx::query("UPDATE coupon_redemptions SET status = 'released' WHERE id = $1 AND status = 'reserved'")
+                .bind(id)
+                .execute(&state.db)
+                .await;
+        }
+    }
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct PreviewCouponPayload {
+    product_id: Uuid,
+    promo_code: String,
+    #[serde(default)]
+    billing_cycle: Option<String>,
+    #[serde(default)]
+    config_options: Option<BTreeMap<String, u32>>,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct CouponPreviewResponse {
+    code: String,
+    description: Option<String>,
+    discount_type: vaultscope_db::models::CouponDiscountType,
+    discount_value: Decimal,
+    /// Net amount of the first invoice before the discount.
+    subtotal_net: Decimal,
+    discount_net: Decimal,
+    total_net: Decimal,
+    tax_amount: Decimal,
+    total_gross: Decimal,
+    /// `once`, `repeating` or `forever`.
+    duration: String,
+    /// For `repeating`: how many billing periods get the discount, including the first.
+    duration_cycles: Option<i32>,
+}
+
+/// Checks a coupon code for an order and shows the price with the discount. Nothing is
+/// reserved; the code is applied when the payment is started.
+#[utoipa::path(
+    post,
+    path = "/coupon-preview",
+    tag = "Storefront Orders",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    request_body = PreviewCouponPayload,
+    responses(
+        (status = 200, description = "Code is valid for this order", body = CouponPreviewResponse),
+        (status = 400, description = "Code is not valid for this order", body = ErrorResponse),
+        (status = 404, description = "Product not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn preview_coupon(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Json(payload): Json<PreviewCouponPayload>,
+) -> Result<Json<CouponPreviewResponse>, ApiError> {
+    crate::coupons::check_rate(auth.0.sub)?;
+    let code = crate::coupons::normalize_code(&payload.promo_code)?;
+    let product = sqlx::query_as::<_, vaultscope_db::models::Product>(
+        "SELECT * FROM products WHERE id = $1 AND hidden = false",
+    )
+    .bind(payload.product_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::NotFound("product not found".into()))?;
+    let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
+    let subtotal_net = if product.provider == "reliablesite" {
+        let pricing_policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
+        let cycle = extract_optional_string(
+            payload.billing_cycle.as_deref(),
+            payload.config.as_ref(),
+            &["billing_cycle", "billingCycle"],
+        );
+        let opts = extract_config_options(payload.config_options.as_ref(), payload.config.as_ref());
+        reliablesite_catalog::compute_quote_with_policy(
+            &state.db,
+            &product,
+            cycle.as_deref(),
+            opts.as_ref(),
+            pricing_policy,
+            &tax_policy,
+        )
+        .await?
+        .subtotal_net
+    } else {
+        if product.trial_days.unwrap_or(0) > 0 {
+            return Err(ApiError::BadRequest("Codes can't be used on free trials.".into()));
+        }
+        product.price + product.setup_fee
+    };
+    let target = crate::coupons::OrderTarget { product_id: product.id, category: &product.category, subtotal_net };
+    let mut conn = state.db.acquire().await?;
+    let ev = crate::coupons::evaluate(&mut conn, &code, auth.0.sub, &target, false).await?;
+    let total_net_before_tax = (subtotal_net - ev.discount_net).max(Decimal::ZERO);
+    let (total_net, tax_amount, total_gross, total_cents) =
+        compute_order_totals_with_rate(total_net_before_tax, tax_policy.rate_percent);
+    if total_cents > 0 && total_cents < 50 {
+        return Err(ApiError::BadRequest(SUB_MINIMUM_MSG.into()));
+    }
+    Ok(Json(CouponPreviewResponse {
+        code: ev.coupon.code.clone(),
+        description: ev.coupon.description.clone(),
+        discount_type: ev.coupon.discount_type.clone(),
+        discount_value: ev.coupon.discount_value,
+        subtotal_net: subtotal_net.round_dp(2),
+        discount_net: ev.discount_net,
+        total_net,
+        tax_amount,
+        total_gross,
+        duration: ev.coupon.duration.clone(),
+        duration_cycles: ev.coupon.duration_cycles,
+    }))
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -633,16 +879,62 @@ pub(crate) async fn place_order(
         )
     };
 
-    let (invoice_subtotal, invoice_tax_amount, invoice_total, total_cents) =
-        compute_order_totals_with_rate(subtotal_net, tax_policy.rate_percent);
-
     let has_trial = !is_reliablesite && effective_trial_days.unwrap_or(0) > 0;
+
+    // Coupon. A payment started with a code carries a reservation (its discount is what the
+    // customer paid). Without a payment the code is checked now, and again with the coupon
+    // locked inside the order transaction.
+    let order_pi = payload
+        .payment_intent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_stripe_payment_intent_id)
+        .transpose()?
+        .map(str::to_string);
+    let coupon_target = crate::coupons::OrderTarget {
+        product_id: product.id,
+        category: &product.category,
+        subtotal_net,
+    };
+    let coupon_reservation = match order_pi.as_deref() {
+        Some(pi) => {
+            let mut conn = state.db.acquire().await?;
+            crate::coupons::find_reservation(&mut conn, pi, auth.0.sub, product.id, false).await?
+        }
+        None => None,
+    };
+    // A code sent with a payment that was started without it is ignored: the full price was paid.
+    let coupon_eval = match (&promo_code, order_pi.is_some()) {
+        (Some(code), false) => {
+            if has_trial {
+                return Err(ApiError::BadRequest("Codes can't be used on free trials.".into()));
+            }
+            crate::coupons::check_rate(auth.0.sub)?;
+            let mut conn = state.db.acquire().await?;
+            Some(crate::coupons::evaluate(&mut conn, code, auth.0.sub, &coupon_target, false).await?)
+        }
+        _ => None,
+    };
+    let coupon_discount = coupon_reservation
+        .as_ref()
+        .map(|r| r.discount_net.min(subtotal_net.round_dp(2)))
+        .or_else(|| coupon_eval.as_ref().map(|e| e.discount_net))
+        .unwrap_or(Decimal::ZERO);
+    let charged_net = (subtotal_net - coupon_discount).max(Decimal::ZERO);
+
+    let (invoice_subtotal, invoice_tax_amount, invoice_total, total_cents) =
+        compute_order_totals_with_rate(charged_net, tax_policy.rate_percent);
+    if coupon_discount > Decimal::ZERO && total_cents > 0 && total_cents < 50 {
+        return Err(ApiError::BadRequest(SUB_MINIMUM_MSG.into()));
+    }
+
     let is_storage = product.category.to_lowercase().contains("sftp")
         || product.category.to_lowercase().contains("storage")
         || product.name.to_lowercase().contains("sftp")
         || product.provider == "sftpgo";
 
-    let is_free = has_trial || subtotal_net <= Decimal::ZERO;
+    let is_free = has_trial || charged_net <= Decimal::ZERO;
     let is_trial = has_trial || (is_storage && subtotal_net <= Decimal::ZERO);
 
     // Fast-fail limit check before calling Stripe (re-verified atomically inside transaction below)
@@ -1503,8 +1795,10 @@ pub(crate) async fn place_order(
     })?;
 
     // Create paid invoice and line items atomically if payment occurred
+    let mut order_invoice_id: Option<Uuid> = None;
     if let Some(ref pi_id) = verified_payment_intent_id {
         let invoice_id = Uuid::now_v7();
+        order_invoice_id = Some(invoice_id);
         let seq_num: i64 = sqlx::query_scalar("SELECT nextval('invoice_number_seq')")
             .fetch_one(&mut *tx)
             .await?;
@@ -1602,11 +1896,29 @@ pub(crate) async fn place_order(
             .bind(Uuid::now_v7())
             .bind(invoice_id)
             .bind(&product.name)
-            .bind(invoice_subtotal)
-            .bind(invoice_subtotal)
+            .bind(subtotal_net.round_dp(2))
+            .bind(subtotal_net.round_dp(2))
             .bind(service_id)
             .execute(&mut *tx)
             .await?;
+        }
+
+        if let Some(ref res) = coupon_reservation {
+            if coupon_discount > Decimal::ZERO {
+                let neg = -coupon_discount;
+                sqlx::query(
+                    r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
+                    VALUES ($1, $2, $3, 1, $4, $5, $6, 900)"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(invoice_id)
+                .bind(crate::coupons::invoice_line(&res.coupon.code, &res.coupon.discount_type, res.coupon.discount_value))
+                .bind(neg)
+                .bind(neg)
+                .bind(service_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
     }
 
@@ -1639,6 +1951,25 @@ pub(crate) async fn place_order(
             .execute(&mut *tx)
             .await?;
         }
+    }
+
+    // Record the coupon use inside the order transaction.
+    if coupon_reservation.is_some() {
+        if let Some(pi) = verified_payment_intent_id.as_deref() {
+            let locked = crate::coupons::find_reservation(&mut tx, pi, auth.0.sub, product.id, true)
+                .await?
+                .ok_or_else(|| ApiError::BadRequest("This payment intent has already been used".into()))?;
+            crate::coupons::mark_applied(&mut tx, &locked, service_id, order_invoice_id, coupon_discount).await?;
+            crate::coupons::attach_to_service(&mut tx, &locked.coupon, service_id).await?;
+        }
+    } else if let (Some(code), Some(_)) = (promo_code.as_deref(), coupon_eval.as_ref()) {
+        // Free after the discount: re-check with the coupon locked so limits hold.
+        let locked = crate::coupons::evaluate(&mut tx, code, auth.0.sub, &coupon_target, true).await?;
+        if (subtotal_net - locked.discount_net).max(Decimal::ZERO) > Decimal::ZERO {
+            return Err(ApiError::BadRequest("This code just changed. Please try again.".into()));
+        }
+        crate::coupons::insert_applied(&mut tx, &locked, auth.0.sub, product.id, service_id).await?;
+        crate::coupons::attach_to_service(&mut tx, &locked.coupon, service_id).await?;
     }
 
     if let Some(pid) = partner_id {
