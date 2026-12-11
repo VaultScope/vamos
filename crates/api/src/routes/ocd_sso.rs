@@ -186,6 +186,9 @@ pub(crate) async fn authorize(
         tracing::warn!(customer = %cid, error = %e, "OCD SSO: panel account sync failed");
         ApiError::BadRequest("Your OCD panel account could not be prepared. Please contact support.".into())
     })?;
+    if let Err(e) = sync_panel_staff_role(&state, auth.0.sub, Some(panel_user.id)).await {
+        tracing::warn!(customer = %cid, error = %e, "OCD SSO: panel staff role sync failed");
+    }
     if panel_user.external_id.as_deref() != Some(cid.as_str())
         || !panel_user.email.eq_ignore_ascii_case(&email)
         || panel_user.root_admin
@@ -220,6 +223,70 @@ pub(crate) async fn authorize(
         }
     }
     Ok(Json(AuthorizeResponse { redirect: url.to_string() }))
+}
+
+/// CAMOS permission that gives a linked staff member the panel staff role.
+pub const PANEL_STAFF_PERMISSION: &str = "ocd.panel_admin";
+
+/// Whether this customer account should hold the panel staff role: linked to a CAMOS staff
+/// account whose role grants [`PANEL_STAFF_PERMISSION`], 2FA on, and the account active.
+pub async fn is_panel_staff(db: &sqlx::PgPool, customer_id: Uuid) -> Result<bool, sqlx::Error> {
+    let row: Option<(Vec<String>, bool)> = sqlx::query_as(
+        "SELECT r.permissions, c.two_factor_enabled
+         FROM customers c
+         JOIN staff s ON s.external_id = 'customer_' || c.id::text
+         JOIN roles r ON r.id = s.role_id
+         WHERE c.id = $1 AND c.status::text = 'active' AND c.lifecycle_state = 'active'",
+    )
+    .bind(customer_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(row.is_some_and(|(perms, two_factor)| {
+        two_factor && crate::middleware::rbac::permission_satisfies(&perms, PANEL_STAFF_PERMISSION)
+    }))
+}
+
+/// Gives or takes away the panel staff role for one customer. Does nothing without
+/// `OCD_PANEL_STAFF_ROLE_ID`, or when the customer has no panel account yet.
+pub async fn sync_panel_staff_role(state: &AppState, customer_id: Uuid, panel_user_id: Option<i64>) -> Result<(), String> {
+    let Some(role_id) = state.config.ocd_sso.as_ref().and_then(|c| c.staff_role_id) else {
+        return Ok(());
+    };
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    if !engine.is_live_pelican() {
+        return Ok(());
+    }
+    let user_id = match panel_user_id {
+        Some(id) => id,
+        None => match engine.get_user_by_external_id(&customer_id.to_string()).await.map_err(|e| e.to_string())? {
+            Some(u) if !u.root_admin => u.id,
+            _ => return Ok(()),
+        },
+    };
+    let staff = is_panel_staff(&state.db, customer_id).await.map_err(|e| e.to_string())?;
+    let roles: &[i64] = if staff { &[role_id] } else { &[] };
+    engine.set_user_roles(user_id, roles).await.map_err(|e| e.to_string())?;
+    tracing::info!(customer = %customer_id, staff, "OCD panel staff role synced");
+    Ok(())
+}
+
+/// Re-checks the panel staff role for staff accounts (by their `external_id`) in the background,
+/// e.g. after a CAMOS role change or when a staff account is removed.
+pub fn spawn_panel_staff_sync(state: AppState, staff_external_ids: Vec<String>) {
+    let ids: Vec<Uuid> = staff_external_ids
+        .iter()
+        .filter_map(|e| e.strip_prefix("customer_").and_then(|u| Uuid::parse_str(u).ok()))
+        .collect();
+    if ids.is_empty() || state.config.ocd_sso.as_ref().and_then(|c| c.staff_role_id).is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        for id in ids {
+            if let Err(e) = sync_panel_staff_role(&state, id, None).await {
+                tracing::warn!(customer = %id, error = %e, "OCD panel staff role sync failed");
+            }
+        }
+    });
 }
 
 #[derive(Deserialize)]

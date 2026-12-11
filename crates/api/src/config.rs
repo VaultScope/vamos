@@ -55,6 +55,9 @@ pub struct OcdSsoConfig {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_uri: String,
+    /// Panel role given to linked CAMOS staff with `ocd.panel_admin` and 2FA
+    /// (`OCD_PANEL_STAFF_ROLE_ID`). `None`: nobody gets panel staff rights via sign-in.
+    pub staff_role_id: Option<i64>,
 }
 
 impl OcdSsoConfig {
@@ -74,6 +77,7 @@ impl OcdSsoConfig {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
                 .unwrap_or_else(|| "https://ocd.vaultscope.de/auth/oauth/callback/authentik".into()),
+            staff_role_id: env::var("OCD_PANEL_STAFF_ROLE_ID").ok().and_then(|v| v.trim().parse().ok()).filter(|id: &i64| *id > 0),
         })
     }
 }

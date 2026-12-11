@@ -385,6 +385,13 @@ pub(crate) async fn update_role(
     .await?
     .ok_or(ApiError::NotFound("role not found".into()))?;
 
+    // Permissions may have gained or lost ocd.panel_admin: re-check everyone holding this role.
+    let holders: Vec<String> = sqlx::query_scalar("SELECT external_id FROM staff WHERE role_id = $1")
+        .bind(id)
+        .fetch_all(&state.db)
+        .await?;
+    crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), holders);
+
     Ok(Json(role))
 }
 
@@ -731,6 +738,9 @@ pub(crate) async fn update_staff(
         .execute(&state.db)
         .await;
     }
+    if role_changed {
+        crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![staff.external_id.clone()]);
+    }
 
     Ok(Json(staff))
 }
@@ -783,6 +793,8 @@ pub(crate) async fn delete_staff(
     if result.rows_affected() == 0 {
         return Err(ApiError::NotFound("staff not found".into()));
     }
+    // Their OCD panel staff role goes with the staff account.
+    crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![target_staff.external_id.clone()]);
 
     crate::activity::spawn_record(
         state.db.clone(),

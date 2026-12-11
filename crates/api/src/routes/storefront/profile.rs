@@ -1089,6 +1089,8 @@ pub(crate) async fn disable_mfa(
         "TOTP Authenticator".to_string(),
         "Two-factor authentication disabled".to_string(),
     );
+    // Panel staff rights need 2FA: take them away now.
+    crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![format!("customer_{}", auth.0.sub)]);
 
     Ok(Json(serde_json::json!({
         "ok": true,

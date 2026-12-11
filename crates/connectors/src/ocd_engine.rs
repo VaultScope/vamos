@@ -1407,6 +1407,17 @@ impl OcdEngine {
         }
     }
 
+    /// Sets the panel roles of a user: exactly `role_ids`, every other role is taken away
+    /// (`PATCH /users/{id}/roles/assign`). The panel refuses the root admin role here.
+    pub async fn set_user_roles(&self, user_id: i64, role_ids: &[i64]) -> ConnectorResult<()> {
+        self.app_request_no_content(
+            reqwest::Method::PATCH,
+            &format!("/users/{user_id}/roles/assign"),
+            Some(&serde_json::json!({ "roles": role_ids })),
+        )
+        .await
+    }
+
     pub async fn delete_user_by_external_id(&self, external_id: &str) -> ConnectorResult<()> {
         if let Ok(Some(user)) = self.get_user_by_external_id(external_id).await {
             if !user.root_admin {

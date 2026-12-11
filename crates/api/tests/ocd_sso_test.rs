@@ -74,6 +74,7 @@ async fn ocd_sso_code_exchange_is_single_use_checked_and_blocks_suspended_custom
         client_id: "ocd-panel".into(),
         client_secret: SECRET.into(),
         redirect_uri: REDIRECT.into(),
+        staff_role_id: None,
     });
     state.config = Arc::new(cfg);
     let pool = state.db.clone();
@@ -151,5 +152,86 @@ async fn ocd_sso_code_exchange_is_single_use_checked_and_blocks_suspended_custom
     let (s, _, _) = send(&app, userinfo_request("not-a-token")).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 
+    sqlx::query("DELETE FROM customers WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn panel_staff_needs_linked_staff_permission_2fa_and_active_account() {
+    use vaultscope_api::routes::ocd_sso::is_panel_staff;
+    let state = common::test_app_state().await;
+    let pool = state.db.clone();
+
+    let id = Uuid::now_v7();
+    let short = id.simple().to_string();
+    let tail = &short[20..];
+    sqlx::query(
+        "INSERT INTO customers (id, external_id, username, name, email, status, email_verified, password_hash, auth_version, two_factor_enabled)
+         VALUES ($1, $2, $3, 'Staff Test', $4, 'active', true, 'x', 1, false)",
+    )
+    .bind(id)
+    .bind(format!("cust_staff_{short}"))
+    .bind(format!("u_st_{tail}"))
+    .bind(format!("staff-{tail}@test.local"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Not linked to staff at all.
+    assert!(!is_panel_staff(&pool, id).await.unwrap());
+
+    let role_plain = Uuid::now_v7();
+    let role_panel = Uuid::now_v7();
+    let role_all = Uuid::now_v7();
+    for (rid, name, perms) in [
+        (role_plain, format!("plain-{tail}"), vec!["tickets.view".to_string()]),
+        (role_panel, format!("panel-{tail}"), vec!["ocd.panel_admin".to_string()]),
+        (role_all, format!("all-{tail}"), vec!["*".to_string()]),
+    ] {
+        sqlx::query("INSERT INTO roles (id, name, permissions, mapped_group) VALUES ($1, $2, $3, $2)")
+            .bind(rid)
+            .bind(&name)
+            .bind(&perms)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let staff_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO staff (id, external_id, username, first_name, last_name, email, role_id)
+         VALUES ($1, $2, $3, 'S', 'T', $4, $5)",
+    )
+    .bind(staff_id)
+    .bind(format!("customer_{id}"))
+    .bind(format!("st_{tail}"))
+    .bind(format!("staff-{tail}@test.local"))
+    .bind(role_plain)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let set_role = |r: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("UPDATE staff SET role_id = $1 WHERE id = $2").bind(r).bind(staff_id).execute(&pool).await.unwrap();
+        }
+    };
+
+    // Role without the permission.
+    assert!(!is_panel_staff(&pool, id).await.unwrap());
+    // Permission but no 2FA.
+    set_role(role_panel).await;
+    assert!(!is_panel_staff(&pool, id).await.unwrap());
+    // Permission and 2FA.
+    sqlx::query("UPDATE customers SET two_factor_enabled = true WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    assert!(is_panel_staff(&pool, id).await.unwrap());
+    // Wildcard role counts too.
+    set_role(role_all).await;
+    assert!(is_panel_staff(&pool, id).await.unwrap());
+    // Suspended account loses it.
+    sqlx::query("UPDATE customers SET status = 'suspended' WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    assert!(!is_panel_staff(&pool, id).await.unwrap());
+
+    sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff_id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM roles WHERE id = ANY($1)").bind(vec![role_plain, role_panel, role_all]).execute(&pool).await.unwrap();
     sqlx::query("DELETE FROM customers WHERE id = $1").bind(id).execute(&pool).await.unwrap();
 }

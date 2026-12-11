@@ -444,6 +444,8 @@ pub(crate) async fn update(
             }
         });
     }
+    // A suspended or banned staff-linked account loses its OCD panel staff role at once.
+    crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![format!("customer_{}", customer.id)]);
 
     Ok(Json(customer))
 }
