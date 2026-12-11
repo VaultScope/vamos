@@ -676,12 +676,11 @@ pub(crate) async fn login(
             } else {
                 username.clone()
             };
-            let pw_bg = payload.password.clone();
             tokio::spawn(async move {
                 let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
                 if engine.is_live_pelican() {
                     let _ = engine
-                        .sync_user_credentials(&cid_str, &email_bg, &user_bg, Some(&pw_bg), Some("en"))
+                        .sync_user_credentials(&cid_str, &email_bg, &user_bg, None, Some("en"))
                         .await;
                 }
             });

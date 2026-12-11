@@ -1365,12 +1365,18 @@ impl OcdEngine {
             return Ok(updated.attributes);
         }
 
+        // A random password unless one is given: the panel password is the SFTP password,
+        // which the customer sets from the dashboard.
+        let initial_password = plaintext_password
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| vaultscope_common::crypto::generate_random_secret(32));
         let create_body = serde_json::json!({
             "email": email,
             "external_id": external_id,
             "is_managed_externally": true,
             "username": safe_username,
-            "password": plaintext_password,
+            "password": initial_password,
             "language": language.unwrap_or("en"),
             "timezone": "Europe/Berlin"
         });
@@ -1460,7 +1466,10 @@ impl OcdEngine {
             "external_id": external_id,
             "is_managed_externally": true,
             "username": safe_username,
-            "password": password,
+            "password": password
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| vaultscope_common::crypto::generate_random_secret(32)),
             "language": language.unwrap_or("en"),
             "timezone": "Europe/Berlin"
         });

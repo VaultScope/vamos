@@ -285,6 +285,11 @@ pub(crate) struct CurrentApiKeyResponse {
     /// Effective granular permissions after expanding bundles.
     permissions: Vec<String>,
     channels: Vec<String>,
+    /// Where this key may be used: `api` (REST API directly), `mcp` (VaultScope MCP server), or both.
+    /// Same values as `channels`.
+    types: Vec<String>,
+    /// How this request arrived: `api`, `mcp`, or `dashboard` for a browser sign-in.
+    via: String,
     expires_at: Option<DateTime<Utc>>,
 }
 
@@ -300,8 +305,10 @@ pub(crate) struct CurrentApiKeyResponse {
  )]
 pub(crate) async fn current_api_key(
     _auth: AuthCustomer,
+    headers: axum::http::HeaderMap,
     key: Option<axum::Extension<AuthenticatedApiKey>>,
 ) -> Result<Json<CurrentApiKeyResponse>, ApiError> {
+    use crate::auth::permissions::{is_mcp_gateway_request, MCP_GATEWAY_HEADER};
     let Some(axum::Extension(k)) = key else {
         let all: Vec<String> = expand_grants(&["full".to_string()])
             .into_iter()
@@ -314,6 +321,8 @@ pub(crate) async fn current_api_key(
             scopes: vec!["full".into()],
             permissions: all,
             channels: vec!["api".into()],
+            types: vec!["api".into()],
+            via: "dashboard".into(),
             expires_at: None,
         }));
     };
@@ -323,7 +332,13 @@ pub(crate) async fn current_api_key(
         name: Some(k.name.clone()),
         permissions: expand_grants(&k.scopes).into_iter().map(str::to_string).collect(),
         scopes: k.scopes,
+        types: k.channels.clone(),
         channels: k.channels,
+        via: if is_mcp_gateway_request(headers.get(MCP_GATEWAY_HEADER).and_then(|h| h.to_str().ok())) {
+            "mcp".into()
+        } else {
+            "api".into()
+        },
         expires_at: k.expires_at,
     }))
 }

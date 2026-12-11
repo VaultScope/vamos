@@ -164,17 +164,10 @@ pub(crate) async fn reset_password(
     .bind(&new_hash)
     .fetch_optional(&state.db)
     .await?;
-    let Some((customer_id, name, email, username)) = updated else {
+    let Some((customer_id, name, email, _username)) = updated else {
         return Err(invalid());
     };
 
-    crate::routes::storefront::profile::spawn_pelican_password_sync(
-        &state,
-        customer_id,
-        email.clone(),
-        username,
-        payload.new_password.clone(),
-    );
     crate::activity::spawn_record(
         state.db.clone(),
         Some(customer_id),

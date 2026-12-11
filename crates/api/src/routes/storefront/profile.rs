@@ -26,6 +26,7 @@ use totp_rs::{Algorithm, Secret, TOTP};
         .routes(routes!(disable_mfa))
         .routes(routes!(verify_vat))
         .routes(routes!(request_data_export))
+        .routes(routes!(reset_sftp_password))
 }
 
 #[utoipa::path(
@@ -145,38 +146,12 @@ pub(crate) async fn change_password(
     .execute(&state.db)
     .await;
 
-    spawn_pelican_password_sync(&state, auth.0.sub, email, username, payload.new_password.clone());
+    let _ = (email, username);
 
     Ok(Json(serde_json::json!({
         "ok": true,
-        "message": "Password updated and synchronized across VaultScope and Pelican OCD."
+        "message": "Password updated."
     })))
-}
-
-/// Pushes a new customer password (with username and email) to the linked Pelican OCD account
-/// in the background. Used by password change and password reset.
-pub(crate) fn spawn_pelican_password_sync(
-    state: &AppState,
-    customer_id: uuid::Uuid,
-    email: String,
-    username: String,
-    password: String,
-) {
-    let state_bg = state.clone();
-    let cid_str = customer_id.to_string();
-    let user_bg = if username.trim().is_empty() {
-        email.split('@').next().unwrap_or("vsuser").to_string()
-    } else {
-        username
-    };
-    tokio::spawn(async move {
-        let engine = state_bg.config.ocd_engine_connector(Some(&state_bg.db)).await;
-        if engine.is_live_pelican() {
-            let _ = engine
-                .sync_user_credentials(&cid_str, &email, &user_bg, Some(&password), Some("en"))
-                .await;
-        }
-    });
 }
 
 /// A filtered response that does NOT expose internal admin fields
@@ -1585,4 +1560,129 @@ pub(crate) async fn request_data_export(
         ok: true,
         message: "Your export is being prepared. You will receive it by email as a ZIP file within a few minutes.".into(),
     }))
+}
+
+
+/// SFTP password changes allowed per account per hour.
+const SFTP_PASSWORD_RESETS_PER_HOUR: i64 = 5;
+/// Wrong account passwords allowed per account per hour on the SFTP password form.
+const SFTP_PASSWORD_FAILURES_PER_HOUR: i64 = 10;
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct SftpPasswordPayload {
+    /// The VaultScope account password, to confirm it is the account holder.
+    current_password: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct SftpPasswordResponse {
+    ok: bool,
+    /// SFTP user name: the OCD Panel user name followed by `.` and the server id.
+    username: String,
+    /// The new SFTP password. Shown once; VaultScope does not store it.
+    password: String,
+}
+
+/// Sets a new random SFTP password on the customer's OCD Panel account and returns it once.
+/// The SFTP password is separate from the VaultScope password (panel sign-in uses VaultScope
+/// sign-in), so a leaked SFTP password never opens the VaultScope account.
+#[utoipa::path(
+    post,
+    path = "/sftp-password",
+    tag = "Storefront Profile",
+    request_body = SftpPasswordPayload,
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    responses(
+        (status = 200, description = "New SFTP password, shown once", body = SftpPasswordResponse),
+        (status = 400, description = "Wrong password, no password set, or too many resets", body = ErrorResponse),
+        (status = 403, description = "Not available for API keys or staff views", body = ErrorResponse),
+        (status = 500, description = "OCD Panel unreachable", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn reset_sftp_password(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Json(payload): Json<SftpPasswordPayload>,
+) -> Result<Json<SftpPasswordResponse>, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) || crate::auth::is_api_key_session(&auth.0) {
+        return Err(ApiError::ForbiddenMsg("Set your SFTP password while signed in yourself.".into()));
+    }
+    let customer_id = auth.0.sub;
+    let (email, username, stored_hash): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT email, COALESCE(username, ''), password_hash FROM customers WHERE id = $1 AND status = 'active'::customer_status",
+    )
+    .bind(customer_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or(ApiError::Unauthorized)?;
+    let Some(hash) = stored_hash else {
+        return Err(ApiError::BadRequest("Set a VaultScope password first.".into()));
+    };
+    // Changes and wrong-password attempts in the last hour, checked before the password so a
+    // stolen session cannot be used to guess it.
+    let (changes, failures): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE action = 'security.sftp_password'),
+                COUNT(*) FILTER (WHERE action = 'security.sftp_password_failed')
+           FROM activity_log WHERE actor_id = $1 AND actor_type = 'customer'::actor_type
+            AND action IN ('security.sftp_password', 'security.sftp_password_failed')
+            AND created_at > now() - interval '1 hour'",
+    )
+    .bind(customer_id)
+    .fetch_one(&state.db)
+    .await?;
+    if changes >= SFTP_PASSWORD_RESETS_PER_HOUR || failures >= SFTP_PASSWORD_FAILURES_PER_HOUR {
+        return Err(ApiError::BadRequest("Too many SFTP password changes. Please try again in an hour.".into()));
+    }
+    if payload.current_password.len() > 256
+        || !crate::routes::auth::verify_password_constant_time(&payload.current_password, Some(hash.as_str())).await?
+    {
+        crate::activity::record(
+            &state.db,
+            Some(customer_id),
+            vaultscope_db::models::ActorType::Customer,
+            &email,
+            "security",
+            "security.sftp_password_failed",
+            &customer_id.to_string(),
+            "SFTP password change: wrong account password",
+        )
+        .await?;
+        return Err(ApiError::BadRequest("Current password is incorrect".into()));
+    }
+
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    if !engine.is_live_pelican() {
+        return Err(ApiError::Internal("The OCD Panel is not available right now.".into()));
+    }
+    let user = if username.trim().is_empty() {
+        email.split('@').next().unwrap_or("vsuser").to_string()
+    } else {
+        username
+    };
+    let password = vaultscope_common::crypto::generate_random_secret(24);
+    let cid = customer_id.to_string();
+    // First make sure the panel account exists, then set the password on it: a create that
+    // races another request returns the other request's account without our password.
+    let panel_user = match engine.sync_user_credentials(&cid, &email, &user, None, None).await {
+        Ok(_) => engine.sync_user_credentials(&cid, &email, &user, Some(&password), None).await,
+        Err(e) => Err(e),
+    }
+        .map_err(|e| {
+            tracing::warn!(customer = %customer_id, error = %e, "SFTP password update failed");
+            ApiError::Internal("The OCD Panel is not available right now.".into())
+        })?;
+
+    crate::activity::record(
+        &state.db,
+        Some(customer_id),
+        vaultscope_db::models::ActorType::Customer,
+        &email,
+        "security",
+        "security.sftp_password",
+        &customer_id.to_string(),
+        "SFTP password changed",
+    )
+    .await?;
+
+    Ok(Json(SftpPasswordResponse { ok: true, username: panel_user.username, password }))
 }
