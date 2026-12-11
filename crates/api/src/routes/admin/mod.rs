@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod analytics;
 pub mod blog;
 pub mod coupons;
 pub mod customers;
@@ -35,6 +36,7 @@ use crate::state::AppState;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .nest("/activity", activity::routes())
+        .nest("/analytics", analytics::routes())
         .nest("/blog", blog::routes())
         .nest("/coupons", coupons::routes())
         .nest("/customers", customers::routes())

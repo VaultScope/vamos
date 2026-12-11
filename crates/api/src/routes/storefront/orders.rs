@@ -658,6 +658,9 @@ pub(crate) struct PlaceOrder {
     promo_code: Option<String>,
     #[serde(default)]
     order_notes: Option<String>,
+    /// Campaign that brought the customer (sent only with analytics consent).
+    #[serde(default)]
+    attribution: Option<crate::analytics::Attribution>,
 }
 
 #[allow(dead_code)]
@@ -2001,6 +2004,19 @@ pub(crate) async fn place_order(
     }
 
     tx.commit().await?;
+
+    if let Some(src) = payload.attribution.as_ref().and_then(|a| a.cleaned()) {
+        crate::analytics::record_conversion(
+            &state.db,
+            "order",
+            auth.0.sub,
+            Some(service_id),
+            Some(product.id),
+            &src,
+            if is_free { Decimal::ZERO } else { invoice_subtotal },
+        )
+        .await;
+    }
 
     crate::mailer::spawn_order_confirmation_notification(
         state.clone(),

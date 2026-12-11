@@ -1130,6 +1130,9 @@ pub(crate) struct RegisterPayload {
     country: String,
     phone: Option<String>,
     vat_id: Option<String>,
+    /// Campaign that brought the visitor (sent only with analytics consent).
+    #[serde(default)]
+    attribution: Option<crate::analytics::Attribution>,
 }
 
 #[utoipa::path(
@@ -1251,6 +1254,10 @@ pub(crate) async fn register(
     .bind(&verification_token)
     .execute(&state.db)
     .await?;
+
+    if let Some(src) = payload.attribution.as_ref().and_then(|a| a.cleaned()) {
+        crate::analytics::record_conversion(&state.db, "signup", customer_id, None, None, &src, rust_decimal::Decimal::ZERO).await;
+    }
 
     crate::activity::spawn_record(
         state.db.clone(),

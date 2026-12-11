@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod analytics;
 pub mod auth;
 pub mod health;
 pub mod ocd_sso;
@@ -215,6 +216,12 @@ pub fn build_router(state: AppState) -> Router {
             ocd_sso::oauth_routes()
                 .layer(axum::middleware::from_fn(rate_limit_middleware))
                 .layer(axum::extract::Extension(RateLimiter::new(120, 60))),
+        )
+        .nest(
+            "/api/analytics",
+            analytics::routes()
+                .layer(axum::middleware::from_fn(rate_limit_middleware))
+                .layer(axum::extract::Extension(RateLimiter::new(30, 60))),
         )
         .nest("/api/admin", admin_router)
         .nest("/api/storefront/ocd", ocd_ingress_router)

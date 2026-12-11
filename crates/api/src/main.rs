@@ -1,4 +1,5 @@
 mod activity;
+mod analytics;
 mod auth;
 mod config;
 mod coupons;

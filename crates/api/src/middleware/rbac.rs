@@ -36,6 +36,8 @@ pub fn permission_satisfies(held_permissions: &[String], required_perm: &str) ->
 
     match required_perm {
         "billing.view" => has("billing.manage") || has("invoices.manage") || has("reports.view"),
+        // Marketing analytics (visits, sources, conversions); reports access includes it.
+        "analytics.view" => has("reports.view"),
         "invoices.view" => has("billing.view") || has("billing.manage") || has("invoices.manage"),
         "invoices.create" | "invoices.edit" | "invoices.delete" | "invoices.manage" => {
             has("billing.manage") || has("invoices.manage")
