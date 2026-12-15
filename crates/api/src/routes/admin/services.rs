@@ -156,19 +156,30 @@ pub async fn create(
         (Some(chrono::Utc::now() + chrono::Duration::days(30)), None)
     };
 
+    // `services.hostname` is NOT NULL: without one from staff, name it like a checkout order does.
+    let service_id = Uuid::now_v7();
+    let hostname = payload
+        .hostname
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("srv-{}", &service_id.simple().to_string()[20..]));
+
     let service: Service = sqlx::query_as(
-        r#"INSERT INTO services (customer_id, product_id, name, hostname, price, status, next_due, is_trial, trial_ends_at)
-           VALUES ($1, $2, $3, $4, $5, 'running'::service_status, $6, $7, $8)
+        r#"INSERT INTO services (id, customer_id, product_id, name, hostname, price, status, next_due, is_trial, trial_ends_at)
+           VALUES ($9, $1, $2, $3, $4, $5, 'running'::service_status, $6, $7, $8)
            RETURNING *"#,
     )
     .bind(payload.customer_id)
     .bind(payload.product_id)
     .bind(payload.name.unwrap_or_else(|| "Manual Service".to_string()))
-    .bind(payload.hostname)
+    .bind(&hostname)
     .bind(payload.price)
     .bind(next_due)
     .bind(is_trial)
     .bind(trial_ends_at)
+    .bind(service_id)
     .fetch_one(&state.db)
     .await?;
 

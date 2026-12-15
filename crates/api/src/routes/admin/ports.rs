@@ -334,7 +334,7 @@ pub(crate) async fn list_allocations(
         })?;
     let owners: Vec<PortOwner> = sqlx::query_as(
         "SELECT sp.pelican_allocation_id, sp.service_id, s.name AS service_name, s.customer_id,
-                NULLIF(TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')), '') AS customer_name,
+                NULLIF(TRIM(c.name), '') AS customer_name,
                 sp.role, sp.env_variable, sp.is_primary
          FROM service_ports sp
          JOIN services s ON s.id = sp.service_id

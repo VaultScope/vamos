@@ -422,7 +422,14 @@ async fn execute_and_persist_job(
                             let token_secret = vaultscope_common::crypto::generate_random_secret(32).to_ascii_lowercase();
                             let v_token = format!("vs-auto-{}", token_secret);
 
-                            let _ = sqlx::query(
+                            // The name is written inside a savepoint: if it cannot be stored, only
+                            // the name is lost. An error here must never abort the transaction,
+                            // because Postgres would then turn the COMMIT below into a silent
+                            // rollback of the whole job result (service, IP, ports).
+                            if let Err(e) = sqlx::query("SAVEPOINT ocd_domain_record").execute(&mut *tx).await {
+                                error!("Failed to open savepoint for subdomain of service {}: {}", service_id, e);
+                            }
+                            let inserted = sqlx::query(
                                 r#"INSERT INTO ocd_domains (
                                        customer_id, service_id, domain, domain_type, target_port,
                                        verification_token, verification_record_type, verification_record_name,
@@ -433,7 +440,7 @@ async fn execute_and_persist_job(
                                    VALUES ($1, $2, $3, 'vaultscope_subdomain', $4, $5, $6, $3, $7, $8, $9,
                                            $12, CASE WHEN $12 THEN 'active' ELSE 'pending_dns' END,
                                            CASE WHEN $12 THEN now() END, now(), $10, $11)
-                                   ON CONFLICT (domain) DO NOTHING"#,
+                                   ON CONFLICT DO NOTHING"#,
                             )
                             .bind(customer_id)
                             .bind(service_id)
@@ -451,6 +458,19 @@ async fn execute_and_persist_job(
                             .bind(!is_game || cf_record_id.is_some())
                             .execute(&mut *tx)
                             .await;
+                            let end_savepoint = match inserted {
+                                Ok(_) => "RELEASE SAVEPOINT ocd_domain_record",
+                                Err(ref e) => {
+                                    error!(
+                                        "Failed to record subdomain {} for service {}: {}",
+                                        hostname, service_id, e
+                                    );
+                                    "ROLLBACK TO SAVEPOINT ocd_domain_record"
+                                }
+                            };
+                            if let Err(e) = sqlx::query(end_savepoint).execute(&mut *tx).await {
+                                error!("Failed to close savepoint for subdomain of service {}: {}", service_id, e);
+                            }
                         }
                     }
                 }
