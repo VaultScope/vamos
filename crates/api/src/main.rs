@@ -17,6 +17,9 @@ mod pricing_changes;
 mod pdf;
 mod reliablesite_catalog;
 mod routes;
+// Made-up container logs for local work; never part of a release build.
+#[cfg(debug_assertions)]
+mod sample_logs;
 mod state;
 mod validation;
 

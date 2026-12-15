@@ -526,7 +526,10 @@ async fn dispatch_invoice_email(
     .await
     .unwrap_or_default();
 
-    let smtp_host = state.config.smtp_host.clone().unwrap_or_else(|| "mail.vaultscope.de".to_string());
+    let Some(smtp_host) = state.config.smtp_relay_host() else {
+        tracing::warn!("SMTP is not configured (SMTP_HOST unset); invoice email to {} not sent", customer_email);
+        return Ok(());
+    };
     let smtp_user = state.config.smtp_username.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());
     let smtp_pass = state.config.smtp_password.clone().unwrap_or_default();
     let smtp_from = state.config.smtp_from.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());

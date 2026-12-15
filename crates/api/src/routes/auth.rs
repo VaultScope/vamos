@@ -1320,10 +1320,10 @@ pub(crate) fn dispatch_plain_email(
     subject: String,
     body: String,
 ) {
-    let smtp_host = config
-        .smtp_host
-        .clone()
-        .unwrap_or_else(|| "mail.vaultscope.de".to_string());
+    let Some(smtp_host) = config.smtp_relay_host() else {
+        tracing::warn!("SMTP is not configured (SMTP_HOST unset); not sending \"{}\" to {}", subject, to_email);
+        return;
+    };
     let smtp_user = config
         .smtp_username
         .clone()

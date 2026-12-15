@@ -354,6 +354,7 @@ fn unit_pdf_uses_billing_snapshot_and_actual_tax_rate() {
         missing_fields: vec![],
         snapshot_source: "test".to_string(),
         captured_at: Some(Utc::now()),
+        contact_email: None,
     };
 
     let invoice = Invoice {

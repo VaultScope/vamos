@@ -339,21 +339,20 @@ async fn execute_and_persist_job(
                         error!("Failed to update service after provisioning {}: {}", service_id, e);
                     }
 
-                    // If this is an OCD service and an initial VaultScope subdomain (`*.vaultscope.dev` / legacy `*.ocd.vaultscope.de`) was auto-created,
-                    // persist it in `ocd_domains` so it appears immediately as verified & active in the customer's Domains tab.
-                    let is_game = sanitized_response
-                        .pointer("/raw_response/is_game")
+                    // Every OCD app and game server gets its own VaultScope subdomain (`*.vaultscope.dev`);
+                    // record it in `ocd_domains` so it shows as active in the customer's Domains panel and
+                    // counts against the free slot the service brings. Apps are routed by the HTTPS ingress;
+                    // a game server's name points straight at its node (A, plus SRV for Minecraft).
+                    let raw_resp = sanitized_response.get("raw_response");
+                    let is_game = raw_resp
+                        .and_then(|r| r.get("is_game"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    // Game servers are reached on IP:port (or the subdomain's A record); there is
-                    // no HTTP site to route, so no ocd_domains entry.
                     if job.target_api == "ocd_engine"
-                        && !is_game
                         && !hostname.is_empty()
                         && (hostname.ends_with(".vaultscope.dev") || hostname.ends_with(".ocd.vaultscope.de"))
                     {
                         if let Some(customer_id) = job.customer_id {
-                            let raw_resp = sanitized_response.get("raw_response");
                             let target_port = raw_resp
                                 .and_then(|r| r.get("assigned_port"))
                                 .and_then(|v| v.as_i64())
@@ -362,7 +361,29 @@ async fn execute_and_persist_job(
                             let cf_record_id = raw_resp
                                 .and_then(|r| r.get("cloudflare_record_id"))
                                 .and_then(|v| v.as_str());
-                            let routing_target = format!("fsn1.vaultscope.dev:{}", target_port);
+                            let srv_service = raw_resp
+                                .and_then(|r| r.get("srv_service"))
+                                .and_then(|v| v.as_str())
+                                .filter(|_| is_game);
+                            let game_ip = raw_resp
+                                .and_then(|r| r.get("game_ip"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let (routing_mode, routing_target, record_type, record_value) = if is_game {
+                                (
+                                    "game",
+                                    format!("{}:{}", game_ip, target_port),
+                                    if srv_service.is_some() { "A + SRV (Cloudflare Auto-DNS)" } else { "A (Cloudflare Auto-DNS)" },
+                                    game_ip.to_string(),
+                                )
+                            } else {
+                                (
+                                    "https",
+                                    format!("fsn1.vaultscope.dev:{}", target_port),
+                                    "A",
+                                    "176.9.0.167".to_string(),
+                                )
+                            };
                             let token_secret = vaultscope_common::crypto::generate_random_secret(32).to_ascii_lowercase();
                             let v_token = format!("vs-auto-{}", token_secret);
 
@@ -371,9 +392,12 @@ async fn execute_and_persist_job(
                                        customer_id, service_id, domain, domain_type, target_port,
                                        verification_token, verification_record_type, verification_record_name,
                                        verification_record_value, routing_target, cloudflare_record_id,
-                                       dns_verified, tls_status, verified_at, last_checked_at
+                                       dns_verified, tls_status, verified_at, last_checked_at,
+                                       routing_mode, srv_service
                                    )
-                                   VALUES ($1, $2, $3, 'vaultscope_subdomain', $4, $5, 'A', $3, '176.9.0.167', $6, $7, true, 'active', now(), now())
+                                   VALUES ($1, $2, $3, 'vaultscope_subdomain', $4, $5, $6, $3, $7, $8, $9,
+                                           $12, CASE WHEN $12 THEN 'active' ELSE 'pending_dns' END,
+                                           CASE WHEN $12 THEN now() END, now(), $10, $11)
                                    ON CONFLICT (domain) DO NOTHING"#,
                             )
                             .bind(customer_id)
@@ -381,8 +405,15 @@ async fn execute_and_persist_job(
                             .bind(hostname)
                             .bind(target_port)
                             .bind(&v_token)
+                            .bind(record_type)
+                            .bind(&record_value)
                             .bind(&routing_target)
                             .bind(cf_record_id)
+                            .bind(routing_mode)
+                            .bind(srv_service)
+                            // A game's records are only right once Cloudflare has them; an app is
+                            // served by the ingress whatever the record says.
+                            .bind(!is_game || cf_record_id.is_some())
                             .execute(&mut *tx)
                             .await;
                         }

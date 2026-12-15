@@ -1123,7 +1123,9 @@ pub(crate) async fn place_order(
             if is_storage {
                 "sftp.vaultscope.de".to_string()
             } else {
-                format!("srv-{}", &service_id.to_string()[..8])
+                // The id is a UUIDv7: its first characters are a timestamp shared by every
+                // order in the same minute, so use its random tail to keep hostnames unique.
+                format!("srv-{}", &service_id.simple().to_string()[20..])
             }
         }
     };

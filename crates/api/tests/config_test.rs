@@ -55,3 +55,29 @@ fn test_encryption_key_bytes_64_hex_decoded() {
         ]
     );
 }
+
+#[test]
+fn smtp_without_host_sends_nothing_outside_production() {
+    let mut config = test_config();
+    config.smtp_host = None;
+    assert_eq!(config.smtp_relay_host(), None);
+    config.smtp_host = Some("   ".into());
+    assert_eq!(config.smtp_relay_host(), None);
+    config.smtp_host = Some(" smtp.example.test ".into());
+    assert_eq!(config.smtp_relay_host().as_deref(), Some("smtp.example.test"));
+}
+
+#[test]
+fn pelican_without_url_refuses_to_act() {
+    let engine = vaultscope_connectors::ocd_engine::OcdEngine::with_pelican(
+        "test".into(),
+        "example.test".into(),
+        String::new(),
+        Some("app-key".into()),
+        Some("client-key".into()),
+        1,
+        None,
+    );
+    assert!(engine.pelican_url.is_empty(), "no silent production default");
+    assert!(!engine.is_live_pelican());
+}

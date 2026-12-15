@@ -16,7 +16,7 @@ use crate::error::ApiError;
 use crate::openapi::{ErrorResponse, OkResponse};
 use crate::state::AppState;
 use vaultscope_connectors::ocd_engine::{
-    generate_portable_stack_bundle, parse_custom_compose_yaml, sanitize_compose_identifier,
+    generate_portable_stack_bundle, is_valid_srv_service, parse_custom_compose_yaml, sanitize_compose_identifier,
     OcdComposeAppSpec, PortableStackBundle,
 };
 use vaultscope_db::models::{
@@ -49,6 +49,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(reset_instance_database_password, delete_instance_database))
         .routes(routes!(list_ocd_domains, create_ocd_domain))
         .routes(routes!(verify_ocd_domain, delete_ocd_domain))
+        .routes(routes!(set_primary_ocd_domain))
         .routes(routes!(create_ocd_domain_addon_payment_intent))
         .routes(routes!(activate_ocd_domain_addon, cancel_ocd_domain_addon))
 }
@@ -451,6 +452,48 @@ pub(crate) fn resolve_verified_ocd_target_port(
     }
 }
 
+/// Where a game server's names point: the node IP and game port players connect to, and the SRV
+/// service its game looks up (Minecraft: `_minecraft._tcp`). `None` for apps, which the HTTPS
+/// ingress serves.
+pub(crate) struct GameRoute {
+    pub ip: String,
+    pub port: i32,
+    pub srv_service: Option<String>,
+}
+
+pub(crate) async fn game_route_for_service(db: &sqlx::PgPool, srv: &Service) -> Result<Option<GameRoute>, ApiError> {
+    let Some(slug) = srv.ocd_template_slug.as_deref() else {
+        return Ok(None);
+    };
+    let template: Option<Value> =
+        sqlx::query_scalar("SELECT compose_template FROM ocd_app_templates WHERE slug = $1 AND kind = 'game'")
+            .bind(slug)
+            .fetch_optional(db)
+            .await?;
+    let Some(template) = template else {
+        return Ok(None);
+    };
+    let srv_service = template
+        .pointer("/game/srv")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_srv_service(s))
+        .map(str::to_string);
+    let primary: Option<(String, i32)> = sqlx::query_as(
+        "SELECT ip, port FROM service_ports WHERE service_id = $1 AND is_primary ORDER BY created_at LIMIT 1",
+    )
+    .bind(srv.id)
+    .fetch_optional(db)
+    .await?;
+    let (ip, port) = match primary {
+        Some(p) => p,
+        None => {
+            let (ip, port) = srv.ip.split_once(':').unwrap_or((srv.ip.as_str(), ""));
+            (ip.to_string(), port.parse().unwrap_or(0))
+        }
+    };
+    Ok(Some(GameRoute { ip, port, srv_service }))
+}
+
 async fn require_running_ocd_service(
     db: &sqlx::PgPool,
     service_id: Uuid,
@@ -584,6 +627,8 @@ pub(crate) async fn list_game_templates(State(state): State<AppState>) -> Result
                             "variant": game.get("variant"),
                             "eula": game.get("eula"),
                             "min_disk_gb": game.get("min_disk_gb"),
+                            // SRV service the game looks up, so its subdomain works without a port.
+                            "srv": game.get("srv"),
                             "ports": game.get("port_vars").and_then(|p| p.as_array()).map(|a| a.len() + 1).unwrap_or(1),
                         }),
                     );
@@ -2058,6 +2103,19 @@ pub(crate) async fn get_instance_logs(
         }
     }
 
+    // Debug builds without a panel (local work) show sample lines, marked as such. Release
+    // builds don't contain this, so production never invents output.
+    #[cfg(debug_assertions)]
+    if !engine.is_live_pelican() {
+        let port = srv.ip.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+        return Ok(Json(json!({
+            "service_id": srv.id,
+            "container_id": container,
+            "logs": crate::sample_logs::sample_logs(srv.ocd_template_slug.as_deref(), &srv.name, port, chrono::Utc::now()),
+            "source": "sample",
+        })));
+    }
+
     // No output from Wings: say so instead of inventing healthy-looking lines.
     Ok(Json(json!({
         "service_id": srv.id,
@@ -2103,6 +2161,7 @@ pub(crate) async fn get_pelican_server_info(
         });
 
     let panel_url = match pelican_ident.as_deref() {
+        _ if engine.pelican_url.is_empty() => String::new(),
         Some(ident) if !ident.is_empty() => format!("{}/server/{}", engine.pelican_url, ident),
         _ => engine.pelican_url.clone(),
     };
@@ -3273,6 +3332,7 @@ pub(crate) async fn create_ocd_domain(
 ) -> Result<Json<OcdDomain>, ApiError> {
     // 1. Verify the target service belongs to this customer, is an OCD product, and is actively running
     let (srv, _product) = require_running_ocd_service(&state.db, payload.service_id, auth.0.sub).await?;
+    let game = game_route_for_service(&state.db, &srv).await?;
 
     let dtype = payload.domain_type.trim().to_ascii_lowercase();
     if dtype != "vaultscope_subdomain" && dtype != "custom_domain" {
@@ -3403,6 +3463,15 @@ pub(crate) async fn create_ocd_domain(
 
     // 4. Derive and verify target container port from live Pelican allocations when available,
     //    ignoring stale DB-cached ports if Pelican reports the server's current allocations.
+    // A game server's names always lead to its game port.
+    let target_port = if let Some(g) = &game {
+        if !(1..=65535).contains(&g.port) {
+            return Err(ApiError::BadRequest(
+                "This game server has no port yet. Try again once it has finished installing.".into(),
+            ));
+        }
+        g.port
+    } else {
     let stored_ports = collect_stored_ocd_ports(&srv);
     let live_ports = if engine.is_live_pelican() {
         if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
@@ -3435,13 +3504,19 @@ pub(crate) async fn create_ocd_domain(
         None
     };
     let allocated_ports = select_authoritative_ocd_ports(live_ports, stored_ports);
-    let target_port = resolve_verified_ocd_target_port(&allocated_ports, payload.target_port)?;
+    resolve_verified_ocd_target_port(&allocated_ports, payload.target_port)?
+    };
 
     // 5. Generate high-entropy CSPRNG verification token (32 chars = ~190 bits of entropy)
     let token_secret = vaultscope_common::crypto::generate_random_secret(32).to_ascii_lowercase();
     let verification_token = format!("vs-verify-{}", token_secret);
     let routing_host = format!("fsn1.{}", engine.base_domain);
-    let routing_target = format!("{}:{}", routing_host, target_port);
+    let routing_target = match &game {
+        Some(g) => format!("{}:{}", g.ip, target_port),
+        None => format!("{}:{}", routing_host, target_port),
+    };
+    let routing_mode = if game.is_some() { "game" } else { "https" };
+    let srv_service = game.as_ref().and_then(|g| g.srv_service.clone());
 
     let (
         verification_record_type,
@@ -3450,10 +3525,18 @@ pub(crate) async fn create_ocd_domain(
         dns_verified,
         tls_status,
     ) = if dtype == "vaultscope_subdomain" {
+        let (record_type, record_value) = match &game {
+            Some(g) if srv_service.is_some() => ("A + SRV (Cloudflare Auto-DNS)", g.ip.clone()),
+            Some(g) => ("A (Cloudflare Auto-DNS)", g.ip.clone()),
+            None => (
+                "A (Cloudflare Auto-DNS)",
+                format!("{} -> {}", engine.cloudflare_target_ip, routing_target),
+            ),
+        };
         (
-            "A (Cloudflare Auto-DNS)".to_string(),
+            record_type.to_string(),
             normalized_domain.clone(),
-            format!("{} -> {}", engine.cloudflare_target_ip, routing_target),
+            record_value,
             true,
             "active".to_string(),
         )
@@ -3473,12 +3556,13 @@ pub(crate) async fn create_ocd_domain(
                customer_id, service_id, domain, domain_type, target_port,
                verification_token, verification_record_type, verification_record_name,
                verification_record_value, routing_target, cloudflare_record_id,
-               dns_verified, tls_status, verified_at, last_checked_at
+               dns_verified, tls_status, verified_at, last_checked_at, routing_mode, srv_service
            )
            VALUES (
                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, $11, $12,
                CASE WHEN $11 THEN now() ELSE NULL END,
-               CASE WHEN $11 THEN now() ELSE NULL END
+               CASE WHEN $11 THEN now() ELSE NULL END,
+               $13, $14
            )
            RETURNING *"#,
     )
@@ -3494,6 +3578,8 @@ pub(crate) async fn create_ocd_domain(
     .bind(&routing_target)
     .bind(dns_verified)
     .bind(&tls_status)
+    .bind(routing_mode)
+    .bind(srv_service.as_deref())
     .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
@@ -3511,10 +3597,20 @@ pub(crate) async fn create_ocd_domain(
 
     // Now that DB uniqueness & quota are committed, provision the Cloudflare DNS record for VaultScope subdomains
     if dtype == "vaultscope_subdomain" {
-        match engine
-            .upsert_cloudflare_subdomain_record(&normalized_domain)
-            .await
-        {
+        let dns = match &game {
+            Some(g) => {
+                engine
+                    .upsert_game_dns_records(
+                        &normalized_domain,
+                        &g.ip,
+                        u16::try_from(target_port).unwrap_or(0),
+                        srv_service.as_deref(),
+                    )
+                    .await
+            }
+            None => engine.upsert_cloudflare_subdomain_record(&normalized_domain).await,
+        };
+        match dns {
             Ok(Some(cf_id)) => {
                 if let Ok(updated) = sqlx::query_as::<_, OcdDomain>(
                     "UPDATE ocd_domains SET cloudflare_record_id = $1, updated_at = now() WHERE id = $2 RETURNING *",
@@ -3623,10 +3719,48 @@ pub(crate) async fn verify_ocd_domain(
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
 
-    let expected_cname_target = format!("fsn1.{}", engine.base_domain);
+    // A game server's names point at its node; look up where that is now.
+    let game = if dom.routing_mode == "game" {
+        let srv: Option<Service> = sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
+            .bind(dom.service_id)
+            .bind(auth.0.sub)
+            .fetch_optional(&state.db)
+            .await?;
+        match srv {
+            Some(srv) => game_route_for_service(&state.db, &srv).await?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let expected_cname_target = match &game {
+        Some(g) => g.ip.clone(),
+        None => format!("fsn1.{}", engine.base_domain),
+    };
 
     let (verified, dns_observations, mut newly_cf_id): (bool, Vec<String>, Option<String>) =
-        if dom.domain_type == "vaultscope_subdomain" {
+        if let Some(g) = game.as_ref().filter(|_| dom.domain_type == "vaultscope_subdomain") {
+            // Always re-sync a game name: the server may have moved to another port or node.
+            match engine
+                .upsert_game_dns_records(&dom.domain, &g.ip, u16::try_from(g.port).unwrap_or(0), g.srv_service.as_deref())
+                .await
+            {
+                Ok(Some(cf_id)) => (
+                    true,
+                    vec![format!("{} points at {}:{}", dom.domain, g.ip, g.port)],
+                    Some(cf_id),
+                ),
+                Ok(None) => (
+                    false,
+                    vec!["Cloudflare DNS token is not configured for subdomain verification.".into()],
+                    None,
+                ),
+                Err(err) => {
+                    tracing::warn!(domain = %dom.domain, "Cloudflare DNS upsert failed during verify: {err}");
+                    (false, vec![format!("Cloudflare DNS provisioning failed for {}.", dom.domain)], None)
+                }
+            }
+        } else if dom.domain_type == "vaultscope_subdomain" {
             if dom.dns_verified && dom.cloudflare_record_id.is_some() {
                 (
                     true,
@@ -3675,6 +3809,8 @@ pub(crate) async fn verify_ocd_domain(
         };
 
     if !verified {
+        // Apps: CNAME to the ingress. Game servers: A record to the node they run on.
+        let route_record_type = if game.is_some() { "A" } else { "CNAME" };
         let updated: OcdDomain = sqlx::query_as(
             r#"UPDATE ocd_domains
                SET last_checked_at = now(),
@@ -3697,14 +3833,14 @@ pub(crate) async fn verify_ocd_domain(
                     "value": dom.verification_record_value
                 },
                 {
-                    "type": "CNAME",
+                    "type": route_record_type,
                     "name": dom.domain,
                     "value": expected_cname_target.clone()
                 }
             ],
             "message": format!(
-                "DNS verification pending for '{}'. Please add the TXT record ({} -> {}) and CNAME record ({} -> {}) at your DNS provider and click Verify again.",
-                dom.domain, dom.verification_record_name, dom.verification_record_value, dom.domain, expected_cname_target
+                "DNS verification pending for '{}'. Please add the TXT record ({} -> {}) and {} record ({} -> {}) at your DNS provider and click Verify again.",
+                dom.domain, dom.verification_record_name, dom.verification_record_value, route_record_type, dom.domain, expected_cname_target
             )
         })));
     }
@@ -3713,6 +3849,9 @@ pub(crate) async fn verify_ocd_domain(
         r#"UPDATE ocd_domains
            SET dns_verified = true,
                tls_status = 'active',
+               target_port = COALESCE($3, target_port),
+               routing_target = COALESCE($4, routing_target),
+               srv_service = CASE WHEN routing_mode = 'game' THEN $5 ELSE srv_service END,
                cloudflare_record_id = COALESCE($2, cloudflare_record_id),
                verified_at = COALESCE(verified_at, now()),
                last_checked_at = now(),
@@ -3722,6 +3861,9 @@ pub(crate) async fn verify_ocd_domain(
     )
     .bind(dom.id)
     .bind(newly_cf_id.take())
+    .bind(game.as_ref().map(|g| g.port))
+    .bind(game.as_ref().map(|g| format!("{}:{}", g.ip, g.port)))
+    .bind(game.as_ref().and_then(|g| g.srv_service.clone()))
     .fetch_one(&state.db)
     .await?;
 
@@ -3796,6 +3938,43 @@ pub(crate) async fn delete_ocd_domain(
     .execute(&state.db)
     .await?;
 
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/domains/{domain_id}/primary",
+    tag = "Storefront OCD",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("domain_id" = Uuid, Path, description = "OCD Domain ID")),
+    responses(
+        (status = 200, description = "The domain is now the address shown for its service", body = OkResponse),
+        (status = 400, description = "The domain is not verified yet", body = ErrorResponse),
+        (status = 404, description = "Domain not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn set_primary_ocd_domain(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(domain_id): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let dom: OcdDomain = sqlx::query_as("SELECT * FROM ocd_domains WHERE id = $1 AND customer_id = $2")
+        .bind(domain_id)
+        .bind(auth.0.sub)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| ApiError::NotFound("OCD domain not found".into()))?;
+    if !dom.dns_verified {
+        return Err(ApiError::BadRequest(
+            "Verify this domain's DNS first; only a working address can be the main one.".into(),
+        ));
+    }
+    sqlx::query("UPDATE services SET hostname = $1, updated_at = now() WHERE id = $2 AND customer_id = $3")
+        .bind(&dom.domain)
+        .bind(dom.service_id)
+        .bind(auth.0.sub)
+        .execute(&state.db)
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -3954,6 +4133,7 @@ pub(crate) async fn ocd_ingress_sync(
            FROM ocd_domains d
            JOIN services s ON s.id = d.service_id
            WHERE d.dns_verified = true
+             AND d.routing_mode = 'https'
              AND s.status = 'running'::service_status
              AND "#,
         routable_domain_sql!(),
@@ -4044,6 +4224,7 @@ pub(crate) async fn ocd_tls_ask(
            JOIN services s ON s.id = d.service_id
            WHERE LOWER(d.domain) = LOWER($1)
              AND d.dns_verified = true
+             AND d.routing_mode = 'https'
              AND s.status = 'running'::service_status
              AND "#,
         routable_domain_sql!(),

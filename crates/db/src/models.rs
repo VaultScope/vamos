@@ -288,6 +288,10 @@ pub struct InvoiceBillingSnapshot {
     pub snapshot_source: String,
     #[serde(default)]
     pub captured_at: Option<DateTime<Utc>>,
+    /// Set only on invoices still open when the customer closed their account, so they can be
+    /// collected. Not printed on the invoice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]
@@ -758,6 +762,19 @@ pub struct OcdDomain {
     pub last_checked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// `https`: served through the HTTPS ingress (apps). `game`: the name points straight at the
+    /// game server's node (A record, plus `srv_service` when the game looks up an SRV record).
+    #[serde(default = "default_routing_mode")]
+    #[sqlx(default)]
+    pub routing_mode: String,
+    /// SRV service of a game domain, e.g. `_minecraft._tcp`.
+    #[serde(default)]
+    #[sqlx(default)]
+    pub srv_service: Option<String>,
+}
+
+fn default_routing_mode() -> String {
+    "https".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow, ToSchema)]

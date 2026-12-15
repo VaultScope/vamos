@@ -19,7 +19,7 @@ use vaultscope_db::models::Service;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mine))
-        .routes(routes!(get_one, delete_service))
+        .routes(routes!(get_one, delete_service, rename_service))
         .routes(routes!(get_credentials))
         .routes(routes!(list_ports))
         .routes(routes!(power_start))
@@ -103,6 +103,25 @@ pub(crate) struct StorefrontService {
     product_provider: Option<String>,
 }
 
+impl StorefrontService {
+    /// One service as its owner sees it: sanitized, with its product's category and provider,
+    /// and with OCD settings left out for API keys that may not see them. Every endpoint that
+    /// returns a single customer service should build it here.
+    pub(crate) async fn for_owner(
+        db: &sqlx::PgPool,
+        service: Service,
+        api_key: Option<&crate::auth::AuthenticatedApiKey>,
+    ) -> Result<Self, ApiError> {
+        let kind: Option<(String, String)> = sqlx::query_as("SELECT category, provider FROM products WHERE id = $1")
+            .bind(service.product_id)
+            .fetch_optional(db)
+            .await?;
+        let (product_category, product_provider) = kind.unzip();
+        let service = redact_for_key(crate::reliablesite_catalog::sanitize_service_for_storefront(service), api_key);
+        Ok(Self { service, product_category, product_provider })
+    }
+}
+
 /// API keys without `ocd:manage` never receive OCD environment values or inline Compose files.
 fn redact_for_key(mut service: Service, api_key: Option<&crate::auth::AuthenticatedApiKey>) -> Service {
     if let Some(key) = api_key {
@@ -135,16 +154,7 @@ pub(crate) async fn get_one(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
-    let kind: Option<(String, String)> = sqlx::query_as("SELECT category, provider FROM products WHERE id = $1")
-        .bind(service.product_id)
-        .fetch_optional(&state.db)
-        .await?;
-    let (product_category, product_provider) = kind.unzip();
-    let service = redact_for_key(
-        crate::reliablesite_catalog::sanitize_service_for_storefront(service),
-        api_key.as_deref(),
-    );
-    Ok(Json(StorefrontService { service, product_category, product_provider }))
+    Ok(Json(StorefrontService::for_owner(&state.db, service, api_key.as_deref()).await?))
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
@@ -528,6 +538,85 @@ pub(crate) async fn reinstall(
     .await?;
 
     Ok(Json(json!({ "job_id": job_id, "status": "queued" })))
+}
+
+/// Longest service name a customer may set.
+pub(crate) const SERVICE_NAME_MAX_CHARS: usize = 64;
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct RenameServicePayload {
+    /// New display name, 1 to 64 characters.
+    name: String,
+}
+
+/// Trims a customer-chosen service name and rejects empty, over-long or control-character names.
+pub(crate) fn validate_service_name(raw: &str) -> Result<String, ApiError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(ApiError::BadRequest("Name cannot be empty.".into()));
+    }
+    if name.chars().count() > SERVICE_NAME_MAX_CHARS {
+        return Err(ApiError::BadRequest(format!(
+            "Name can be at most {SERVICE_NAME_MAX_CHARS} characters."
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("Name cannot contain control characters.".into()));
+    }
+    Ok(name.to_string())
+}
+
+#[utoipa::path(
+    patch,
+    path = "/{id}",
+    tag = "Storefront Services",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    request_body = RenameServicePayload,
+    responses(
+        (status = 200, description = "Service renamed; returns the updated service", body = Value),
+        (status = 400, description = "Invalid name, or the service is terminated", body = ErrorResponse),
+        (status = 404, description = "Service not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn rename_service(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<RenameServicePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let name = validate_service_name(&payload.name)?;
+
+    let service: Service =
+        sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
+            .bind(id)
+            .bind(auth.0.sub)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or(ApiError::NotFound("service not found".into()))?;
+    if service.status == vaultscope_db::models::ServiceStatus::Terminated {
+        return Err(ApiError::BadRequest("A terminated service cannot be renamed.".into()));
+    }
+
+    sqlx::query("UPDATE services SET name = $1, updated_at = now() WHERE id = $2 AND customer_id = $3")
+        .bind(&name)
+        .bind(id)
+        .bind(auth.0.sub)
+        .execute(&state.db)
+        .await?;
+
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(auth.0.sub),
+        vaultscope_db::models::ActorType::Customer,
+        auth.0.email.clone(),
+        "services".to_string(),
+        "service_renamed".to_string(),
+        id.to_string(),
+        format!("Renamed \"{}\" to \"{}\"", service.name, name),
+    );
+
+    Ok(Json(json!({ "id": id, "name": name })))
 }
 
 #[utoipa::path(

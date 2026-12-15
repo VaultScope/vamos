@@ -59,7 +59,8 @@ pub(crate) async fn list_mine(
 pub struct TicketWithMessages {
     pub ticket: Ticket,
     pub messages: Vec<TicketMessage>,
-    pub related_service: Option<vaultscope_db::models::Service>,
+    /// The service the ticket is about, with its product category (as `GET /services/{id}`).
+    pub(crate) related_service: Option<crate::routes::storefront::services::StorefrontService>,
 }
 
 #[utoipa::path(
@@ -77,6 +78,7 @@ pub(crate) async fn get_one(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<TicketWithMessages>, ApiError> {
     let ticket: Ticket = sqlx::query_as("SELECT * FROM tickets WHERE id = $1 AND customer_id = $2")
         .bind(id)
@@ -92,13 +94,21 @@ pub(crate) async fn get_one(
     .fetch_all(&state.db)
     .await?;
 
-    let related_service: Option<vaultscope_db::models::Service> = match ticket.related_service_id {
+    let service: Option<vaultscope_db::models::Service> = match ticket.related_service_id {
         Some(sid) => sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
             .bind(sid)
             .bind(auth.0.sub)
             .fetch_optional(&state.db)
-            .await?
-            .map(crate::reliablesite_catalog::sanitize_service_for_storefront),
+            .await?,
+        None => None,
+    };
+    // Same view as GET /services/{id}, so an API key with only tickets:read can't read OCD
+    // settings through a ticket.
+    let related_service = match service {
+        Some(s) => Some(
+            crate::routes::storefront::services::StorefrontService::for_owner(&state.db, s, api_key.as_deref())
+                .await?,
+        ),
         None => None,
     };
 

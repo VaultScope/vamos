@@ -1,6 +1,17 @@
 use std::env;
 use std::fmt;
 
+/// VaultScope's own production mail server and OCD panel.
+pub const PRODUCTION_SMTP_HOST: &str = "mail.vaultscope.de";
+pub const PRODUCTION_PELICAN_URL: &str = "https://ocd.vaultscope.de";
+
+/// Whether an unset `SMTP_HOST` / `PELICAN_URL` may fall back to the production systems above.
+/// Only release builds without `DEV_MODE` do; debug builds (`cargo run`) and `DEV_MODE` never do,
+/// so a local or test run cannot log in to or act on production systems.
+pub fn production_fallbacks_allowed(dev_mode: bool) -> bool {
+    cfg!(not(debug_assertions)) && !dev_mode
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub database_url: String,
@@ -252,7 +263,15 @@ impl Config {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "https://ocd.vaultscope.de".to_string()),
+                .unwrap_or_else(|| {
+                    if production_fallbacks_allowed(dev_mode) {
+                        tracing::warn!("PELICAN_URL is not set; using {PRODUCTION_PELICAN_URL}");
+                        PRODUCTION_PELICAN_URL.to_string()
+                    } else {
+                        // Empty means "not configured": the OCD engine refuses every Pelican call.
+                        String::new()
+                    }
+                }),
             pelican_app_api_key: env::var("PELICAN_APP_API_KEY")
                 .or_else(|_| env::var("PELICAN_API_KEY"))
                 .ok()
@@ -342,6 +361,19 @@ impl Config {
             inventory_url,
             self.reliablesite_payment_method.clone(),
         )
+    }
+
+    /// SMTP relay to send through, or `None` when mail is not configured and nothing may be sent.
+    /// See [`production_fallbacks_allowed`].
+    pub fn smtp_relay_host(&self) -> Option<String> {
+        if let Some(host) = self.smtp_host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+            return Some(host.to_string());
+        }
+        if production_fallbacks_allowed(self.dev_mode) {
+            tracing::warn!("SMTP_HOST is not set; sending through {PRODUCTION_SMTP_HOST}");
+            return Some(PRODUCTION_SMTP_HOST.to_string());
+        }
+        None
     }
 
     pub async fn ocd_engine_connector(
@@ -668,5 +700,17 @@ mod tests {
 
         let empty_pw = resolve_redis_url_with(None, Some("".to_string()));
         assert_eq!(empty_pw, "redis://redis:6379");
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn debug_builds_and_dev_mode_never_fall_back_to_production() {
+        // Tests run as debug builds, so no fallback in either mode.
+        assert!(!production_fallbacks_allowed(false));
+        assert!(!production_fallbacks_allowed(true));
     }
 }

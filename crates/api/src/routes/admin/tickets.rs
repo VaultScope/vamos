@@ -191,7 +191,19 @@ pub(crate) struct UpdateTicket {
     status: Option<TicketStatus>,
     priority: Option<TicketPriority>,
     assignee_id: Option<Uuid>,
-    related_service_id: Option<Uuid>,
+    /// Omit to keep the linked service; `null` unlinks it.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<Uuid>, nullable)]
+    related_service_id: Option<Option<Uuid>>,
+}
+
+/// Tells a field sent as `null` (Some(None)) apart from one left out (None).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 #[utoipa::path(
@@ -219,7 +231,7 @@ pub(crate) async fn update(
                status = COALESCE($2::ticket_status, status),
                priority = COALESCE($3::ticket_priority, priority),
                assignee_id = COALESCE($4, assignee_id),
-               related_service_id = COALESCE($5, related_service_id),
+               related_service_id = CASE WHEN $7 THEN $5 ELSE related_service_id END,
                updated_at = now()
            WHERE id = $6
            RETURNING *"#,
@@ -228,8 +240,9 @@ pub(crate) async fn update(
     .bind(payload.status)
     .bind(payload.priority)
     .bind(payload.assignee_id)
-    .bind(payload.related_service_id)
+    .bind(payload.related_service_id.flatten())
     .bind(id)
+    .bind(payload.related_service_id.is_some())
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("ticket not found".into()))?;

@@ -199,6 +199,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
             || starts(sub, "/ps")
             || starts(sub, "/meta")
             || starts(sub, "/ocd/apps")
+            || starts(sub, "/ocd/games")
             || (sub.starts_with("/dedicated/products/") && sub.ends_with("/options")))
     {
         return RouteRule::AnyKey;
@@ -236,7 +237,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         if has_action && matches!(action, "reinstall" | "cancel" | "uncancel") {
             return RouteRule::AnyOf(&["services:manage"]);
         }
-        if !has_action && *method == Method::DELETE {
+        if !has_action && (*method == Method::DELETE || *method == Method::PATCH) {
             return RouteRule::AnyOf(&["services:manage"]);
         }
         return RouteRule::Deny;
@@ -418,6 +419,8 @@ mod tests {
         assert!(is_authorized(&Method::POST, "/orders", &order_ocd));
         assert!(is_authorized(&Method::GET, "/catalog", &order_ocd));
         assert!(is_authorized(&Method::GET, "/ocd/apps/postgres", &order_ocd));
+        // Public catalog routes stay public for every key, whatever its permissions.
+        assert!(is_authorized(&Method::GET, "/ocd/games", &g(&["tickets:read"])));
         assert!(is_authorized(&Method::POST, "/ocd/parse-compose", &order_ocd));
         assert!(!is_authorized(&Method::GET, "/services", &order_ocd));
         assert!(!is_authorized(&Method::POST, "/services/1/stop", &order_ocd));
@@ -433,6 +436,9 @@ mod tests {
         let manage = g(&["services:manage"]);
         assert!(is_authorized(&Method::POST, "/services/1/cancel", &manage));
         assert!(is_authorized(&Method::DELETE, "/services/1", &manage));
+        assert!(is_authorized(&Method::PATCH, "/services/1", &manage));
+        assert!(!is_authorized(&Method::PATCH, "/services/1", &power));
+        assert!(!is_authorized(&Method::PATCH, "/services/1", &g(&["services:read"])));
 
         let none_needed = g(&["tickets:read"]);
         assert!(is_authorized(&Method::GET, "/api-keys/self", &none_needed));

@@ -1010,11 +1010,8 @@ impl OcdEngine {
         Self {
             cluster_region,
             base_domain,
-            pelican_url: if normalized_url.is_empty() {
-                "https://ocd.vaultscope.de".to_string()
-            } else {
-                normalized_url
-            },
+            // Empty means "not configured"; the caller decides any production fallback.
+            pelican_url: normalized_url,
             pelican_app_api_key: pelican_app_api_key
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
@@ -1052,11 +1049,15 @@ impl OcdEngine {
         self.cloudflare_api_token.is_some()
     }
 
+    /// A Pelican panel is configured: both its URL and an application API key are set.
     pub fn is_live_pelican(&self) -> bool {
-        self.pelican_app_api_key.is_some()
+        !self.pelican_url.is_empty() && self.pelican_app_api_key.is_some()
     }
 
     fn app_token(&self) -> ConnectorResult<&str> {
+        if self.pelican_url.is_empty() {
+            return Err(crate::ConnectorError::BadConfig);
+        }
         self.pelican_app_api_key
             .as_deref()
             .ok_or(crate::ConnectorError::BadConfig)
@@ -1220,6 +1221,9 @@ impl OcdEngine {
         else {
             return Err(crate::ConnectorError::BadConfig);
         };
+        if self.pelican_url.is_empty() {
+            return Err(crate::ConnectorError::BadConfig);
+        }
         let url = format!("{}/api/client/servers/{}/power", self.pelican_url, clean_id);
         let resp = self
             .client
@@ -2056,6 +2060,82 @@ impl OcdEngine {
         &self,
         fqdn: &str,
     ) -> ConnectorResult<Option<String>> {
+        let target = self.cloudflare_target_ip.clone();
+        self.upsert_cloudflare_a_record(fqdn, &target).await
+    }
+
+    /// DNS for a game server's subdomain: an `A` record to the node the game runs on (players
+    /// connect to it directly, not through the HTTPS ingress) and, for games that look one up
+    /// (Minecraft: `_minecraft._tcp`), an `SRV` record so players can join without the port.
+    /// Returns the `A` record's id.
+    pub async fn upsert_game_dns_records(
+        &self,
+        fqdn: &str,
+        game_ip: &str,
+        port: u16,
+        srv_service: Option<&str>,
+    ) -> ConnectorResult<Option<String>> {
+        let target = game_dns_ipv4(game_ip).unwrap_or_else(|| self.cloudflare_target_ip.clone());
+        let record_id = self.upsert_cloudflare_a_record(fqdn, &target).await?;
+        if let Some(service) = srv_service.filter(|s| is_valid_srv_service(s)) {
+            self.upsert_cloudflare_srv_record(fqdn, service, port).await?;
+        }
+        Ok(record_id)
+    }
+
+    /// Creates or updates `<service>.<fqdn>` SRV -> `<fqdn>:<port>`.
+    async fn upsert_cloudflare_srv_record(&self, fqdn: &str, service: &str, port: u16) -> ConnectorResult<()> {
+        let Some(token) = self.cloudflare_api_token.as_deref() else {
+            return Ok(());
+        };
+        let clean_fqdn = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+        let name = format!("{}.{}", service, clean_fqdn);
+        let zone_id = self.resolve_cloudflare_zone_id_for_domain(&clean_fqdn).await?;
+        let base = format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records", zone_id);
+        let payload = serde_json::json!({
+            "type": "SRV",
+            "name": name,
+            "data": { "priority": 0, "weight": 5, "port": port, "target": clean_fqdn },
+            "ttl": 60,
+            "comment": "VaultScope game server",
+        });
+        let existing = self
+            .client
+            .get(&base)
+            .query(&[("type", "SRV"), ("name", name.as_str())])
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .ok();
+        let existing_id = match existing {
+            Some(resp) => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v.pointer("/result/0/id").and_then(|id| id.as_str()).map(str::to_string)),
+            None => None,
+        };
+        let req = match existing_id {
+            Some(id) => self.client.put(format!("{}/{}", base, id)),
+            None => self.client.post(&base),
+        };
+        let resp = req
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
+            .await?;
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+        if !status.is_success() || body.get("success").and_then(|v| v.as_bool()) == Some(false) {
+            return Err(crate::ConnectorError::Api(format!("Cloudflare SRV record failed for {}: {}", name, body)));
+        }
+        Ok(())
+    }
+
+    /// Creates or updates `<fqdn>` A -> `ip`. Returns the record id; `None` without a Cloudflare token.
+    async fn upsert_cloudflare_a_record(&self, fqdn: &str, ip: &str) -> ConnectorResult<Option<String>> {
         let Some(token) = self.cloudflare_api_token.as_deref() else {
             return Ok(None);
         };
@@ -2090,7 +2170,7 @@ impl OcdEngine {
                     let payload = serde_json::json!({
                         "type": "A",
                         "name": clean_fqdn,
-                        "content": self.cloudflare_target_ip,
+                        "content": ip,
                         "ttl": 60,
                         "proxied": false,
                         "comment": "VaultScope OCD Auto-Provisioned Subdomain"
@@ -2127,7 +2207,7 @@ impl OcdEngine {
         let payload = serde_json::json!({
             "type": "A",
             "name": clean_fqdn,
-            "content": self.cloudflare_target_ip,
+            "content": ip,
             "ttl": 60,
             "proxied": false,
             "comment": "VaultScope OCD Auto-Provisioned Subdomain"
@@ -2186,6 +2266,7 @@ impl OcdEngine {
                 .header("Authorization", format!("Bearer {}", token))
                 .send()
                 .await;
+            self.delete_srv_records_under(&zone_id, &clean_fqdn, token).await;
             return Ok(());
         }
 
@@ -2221,7 +2302,43 @@ impl OcdEngine {
                 }
             }
         }
+        self.delete_srv_records_under(&zone_id, &clean_fqdn, token).await;
         Ok(())
+    }
+
+    /// Removes the SRV records of a game subdomain (`_minecraft._tcp.<fqdn>` and the like).
+    async fn delete_srv_records_under(&self, zone_id: &str, fqdn: &str, token: &str) {
+        let base = format!("https://api.cloudflare.com/client/v4/zones/{}/dns_records", zone_id);
+        let suffix = format!(".{}", fqdn);
+        let Ok(resp) = self
+            .client
+            .get(&base)
+            .query(&[("type", "SRV"), ("name.endswith", suffix.as_str())])
+            .header("Authorization", format!("Bearer {}", token))
+            .header("Accept", "application/json")
+            .send()
+            .await
+        else {
+            return;
+        };
+        let Ok(val) = resp.json::<serde_json::Value>().await else {
+            return;
+        };
+        for rec in val.get("result").and_then(|r| r.as_array()).into_iter().flatten() {
+            let (Some(id), Some(name)) = (rec.get("id").and_then(|v| v.as_str()), rec.get("name").and_then(|v| v.as_str())) else {
+                continue;
+            };
+            // Only `_service._proto.<fqdn>`, never another customer's name.
+            if !name.to_ascii_lowercase().ends_with(&suffix) || !name.starts_with('_') {
+                continue;
+            }
+            let _ = self
+                .client
+                .delete(format!("{}/{}", base, id))
+                .header("Authorization", format!("Bearer {}", token))
+                .send()
+                .await;
+        }
     }
 
     pub async fn import_egg(
@@ -3093,12 +3210,29 @@ impl ProvisioningProvider for OcdEngine {
             let srv = created.attributes;
             let resource_id = format!("pelican-{}:{}", srv.id, srv.identifier);
 
-            // Auto-create the customer's 1 free VaultScope subdomain (`<slug>-<short_id>.vaultscope.dev`) in Cloudflare DNS
-            let cf_record_id = self
-                .upsert_cloudflare_subdomain_record(&auto_subdomain)
+            // Auto-create the service's 1 free VaultScope subdomain (`<slug>-<short_id>.vaultscope.dev`) in Cloudflare DNS.
+            // Apps go through the HTTPS ingress; a game server's name points straight at its node,
+            // plus an SRV record for games that use one (Minecraft), so players join without a port.
+            let srv_service = game_meta
+                .as_ref()
+                .and_then(|g| g.get("srv"))
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_srv_service(s))
+                .map(str::to_string);
+            let game_ip = assigned_allocs.first().map(|a| a.ip.clone()).unwrap_or_default();
+            let cf_record_id = if is_game {
+                self.upsert_game_dns_records(
+                    &auto_subdomain,
+                    &game_ip,
+                    assigned_port.and_then(|p| u16::try_from(p).ok()).unwrap_or(0),
+                    srv_service.as_deref(),
+                )
                 .await
-                .ok()
-                .flatten();
+            } else {
+                self.upsert_cloudflare_subdomain_record(&auto_subdomain).await
+            }
+            .ok()
+            .flatten();
 
             return Ok(ProvisionResult {
                 resource_id: resource_id.clone(),
@@ -3116,6 +3250,8 @@ impl ProvisioningProvider for OcdEngine {
                     "node_allocation_endpoint": assigned_endpoint,
                     "ports": port_records,
                     "is_game": is_game,
+                    "game_ip": if is_game { Some(game_ip.clone()) } else { None },
+                    "srv_service": srv_service,
                     "auto_subdomain": auto_subdomain,
                     "cloudflare_record_id": cf_record_id,
                     "panel_url": format!("{}/server/{}", self.pelican_url, srv.identifier),
@@ -3431,8 +3567,47 @@ fn build_mariadb_startup_command(user: &str, password: &str, database: &str) -> 
     )
 }
 
+
+/// The address a game subdomain's A record points to: the allocation's IPv4 when it is a
+/// public one, else `None` (the caller falls back to the ingress IP).
+pub fn game_dns_ipv4(ip: &str) -> Option<String> {
+    let host = ip.split(':').next().unwrap_or(ip).trim();
+    let addr: std::net::Ipv4Addr = host.parse().ok()?;
+    if addr.is_unspecified() || addr.is_loopback() || addr.is_private() || addr.is_link_local() {
+        return None;
+    }
+    Some(addr.to_string())
+}
+
+/// `_service._tcp` / `_service._udp`, as an SRV record name starts.
+pub fn is_valid_srv_service(s: &str) -> bool {
+    let mut parts = s.split('.');
+    let (Some(svc), Some(proto), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let label_ok = |l: &str| {
+        l.len() >= 2 && l.len() <= 32 && l.starts_with('_') && l[1..].chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    };
+    label_ok(svc) && (proto == "_tcp" || proto == "_udp")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn game_dns_targets_and_srv_names() {
+        assert_eq!(game_dns_ipv4("203.0.113.50"), Some("203.0.113.50".into()));
+        assert_eq!(game_dns_ipv4("203.0.113.50:25565"), Some("203.0.113.50".into()));
+        assert_eq!(game_dns_ipv4("10.0.0.5"), None);
+        assert_eq!(game_dns_ipv4("0.0.0.0"), None);
+        assert_eq!(game_dns_ipv4("node1.example.org"), None);
+        assert!(is_valid_srv_service("_minecraft._tcp"));
+        assert!(is_valid_srv_service("_ts3._udp"));
+        assert!(!is_valid_srv_service("_minecraft"));
+        assert!(!is_valid_srv_service("minecraft._tcp"));
+        assert!(!is_valid_srv_service("_minecraft._tcp.evil"));
+        assert!(!is_valid_srv_service("_mine craft._tcp"));
+    }
+
     use super::*;
 
     fn alloc(id: i64, port: i64) -> PelicanAllocationAttributes {

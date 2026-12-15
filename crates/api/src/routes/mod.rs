@@ -229,7 +229,31 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api/storefront", storefront_router)
         .split_for_parts();
 
-    let mut router = router;
+    // The customer API spec is public in every environment; the full spec (admin included)
+    // stays dev-only below.
+    let public_spec = serde_json::to_value(&api)
+        .map(|full| crate::openapi::public_storefront_spec(&full))
+        .and_then(|spec| serde_json::to_vec(&spec))
+        .unwrap_or_else(|e| {
+            tracing::error!("Failed to build the public OpenAPI spec: {e}");
+            b"{}".to_vec()
+        });
+    let public_spec = axum::body::Bytes::from(public_spec);
+    let mut router = router.route(
+        crate::openapi::PUBLIC_SPEC_PATH,
+        axum::routing::get(move || {
+            let body = public_spec.clone();
+            async move {
+                (
+                    [
+                        (CONTENT_TYPE, HeaderValue::from_static("application/json")),
+                        (CACHE_CONTROL, HeaderValue::from_static("public, max-age=300")),
+                    ],
+                    body,
+                )
+            }
+        }),
+    );
     if state.config.dev_mode {
         let spec = api.clone();
         router = router

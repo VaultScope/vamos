@@ -1180,7 +1180,7 @@ pub(crate) struct DeleteOwnAccountPayload {
     request_body(content = Option<DeleteOwnAccountPayload>, description = "Current password confirmation"),
     responses(
         (status = 200, description = "Customer account deleted", body = OkMessageResponse),
-        (status = 400, description = "Active services, unpaid invoices, or invalid password confirmation", body = ErrorResponse)
+        (status = 400, description = "Active services or invalid password confirmation", body = ErrorResponse)
     )
 )]
 pub(crate) async fn delete_own_account(
@@ -1235,18 +1235,15 @@ pub(crate) async fn delete_own_account(
         ));
     }
 
-    let unpaid_invoices: (i64,) = sqlx::query_as(
+    // Open invoices do not block closure: erasure cannot be made conditional on payment
+    // (GDPR Art. 17). They stay payable and are kept below with what is needed to collect them
+    // (Art. 17(3)(b) retention, 17(3)(e) legal claims); everything else is deleted.
+    let open_invoices: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM invoices WHERE customer_id = $1 AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)",
     )
     .bind(customer_id)
     .fetch_one(&mut *tx)
     .await?;
-
-    if unpaid_invoices.0 > 0 {
-        return Err(ApiError::BadRequest(
-            "Cannot delete account while you have open unpaid or overdue invoices. Please settle all open invoices first.".into(),
-        ));
-    }
 
     // Bump monotonic auth_version immediately inside the transaction
     sqlx::query(
@@ -1351,7 +1348,22 @@ pub(crate) async fn delete_own_account(
         missing_fields,
         snapshot_source: "account_deletion_unlink".to_string(),
         captured_at: Some(chrono::Utc::now()),
+        contact_email: None,
     };
+
+    // Invoices still open keep the contact email, so staff can collect them after closure.
+    // Paid invoices do not need it and do not get it.
+    sqlx::query(
+        r#"UPDATE invoices
+           SET billing_snapshot = COALESCE(billing_snapshot, $2) || jsonb_build_object('contact_email', $3::text)
+           WHERE customer_id = $1
+             AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)"#,
+    )
+    .bind(customer_id)
+    .bind(sqlx::types::Json(&snapshot))
+    .bind(&customer.email)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         r#"UPDATE invoices
@@ -1462,9 +1474,21 @@ pub(crate) async fn delete_own_account(
         format!("Customer self-service account closure (id: {})", customer_id),
     );
 
+    let message = if open_invoices.0 > 0 {
+        format!(
+            "Your account has been deleted. {} open invoice{} remain{} payable; we keep only the details needed to collect {} and will contact you by email.",
+            open_invoices.0,
+            if open_invoices.0 == 1 { "" } else { "s" },
+            if open_invoices.0 == 1 { "s" } else { "" },
+            if open_invoices.0 == 1 { "it" } else { "them" },
+        )
+    } else {
+        "Your account has been successfully deleted.".to_string()
+    };
     Ok(Json(serde_json::json!({
         "ok": true,
-        "message": "Your account has been successfully deleted."
+        "message": message,
+        "open_invoices": open_invoices.0
     })))
 }
 

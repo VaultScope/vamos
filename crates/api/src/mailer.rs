@@ -36,11 +36,15 @@ pub async fn send_email_with_attachment(
     template_id: Option<Uuid>,
     attachment: Option<EmailAttachment>,
 ) -> bool {
-    let smtp_host = state.config.smtp_host.clone().unwrap_or_else(|| "mail.vaultscope.de".to_string());
+    let safe_subject = sanitize_email_header(subject);
+    let Some(smtp_host) = state.config.smtp_relay_host() else {
+        tracing::warn!("SMTP is not configured (SMTP_HOST unset); not sending \"{}\" to {}", safe_subject, to_email);
+        let _ = record_email_log(state, to_email, &safe_subject, template_id, EmailDeliveryStatus::Failed, Some("SMTP is not configured")).await;
+        return false;
+    };
     let smtp_user = state.config.smtp_username.clone().unwrap_or_else(|| "support@vaultscope.de".to_string());
     let smtp_pass = state.config.smtp_password.clone().unwrap_or_default();
     let smtp_from = state.config.smtp_from.clone().unwrap_or_else(|| "support@vaultscope.de".to_string());
-    let safe_subject = sanitize_email_header(subject);
 
     if to_email.contains(['\r', '\n', '\0']) || smtp_from.contains(['\r', '\n', '\0']) {
         tracing::warn!("Rejected email address containing header control characters");
