@@ -97,10 +97,27 @@ fn rule_max(v: &EggVariable) -> Option<usize> {
 pub fn is_secret_variable(env_variable: &str) -> bool {
     let up = env_variable.to_ascii_uppercase();
     up.contains("PASS")
+        || up.contains("PWD")
         || up.contains("SECRET")
         || up.contains("TOKEN")
+        || up.contains("APIKEY")
+        || up.contains("API_KEY")
+        || up.contains("PRIVATE")
+        || up.contains("CREDENTIAL")
+        || up.contains("TOTP")
+        || up.contains("LICENSE")
+        || up.contains("RCON")
+        || up.contains("JWT")
+        || up.contains("SALT")
+        || up.contains("SIGNATURE")
+        || up.contains("DATABASE_URL")
+        || up.contains("CONNECTION_STRING")
+        || up.contains("WEBHOOK")
+        || up.ends_with("_DSN")
+        || up == "DSN"
         || up.ends_with("_KEY")
         || up == "KEY"
+        || up.ends_with("_HASH")
 }
 
 /// Replaces every secret that is empty-but-required or still equal to the egg's published

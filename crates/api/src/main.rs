@@ -257,7 +257,7 @@ async fn async_main() {
     let state = AppState {
         db: pool.clone(),
         config: Arc::new(config.clone()),
-        csrf_config: axum_csrf::CsrfConfig::default(),
+        csrf_config: state::derive_csrf_config(&config),
         redis,
         ticket_bus,
         sse_tickets: state::new_sse_tickets(),

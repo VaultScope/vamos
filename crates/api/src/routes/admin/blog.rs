@@ -167,6 +167,41 @@ pub(crate) struct CreatePostPayload {
     tags: Option<Vec<String>>,
 }
 
+fn validate_blog_slug(slug: &str) -> Result<(), ApiError> {
+    let trimmed = slug.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 255
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || trimmed.starts_with('-')
+        || trimmed.ends_with('-')
+    {
+        return Err(ApiError::BadRequest(
+            "Blog slug must contain only lowercase letters, digits, and hyphens.".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_blog_image_url(raw: Option<&str>) -> Result<(), ApiError> {
+    let Some(url) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if url.len() > 2048 || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err(ApiError::BadRequest("Invalid blog image URL.".into()));
+    }
+    let is_safe_relative = (url.starts_with("/uploads/") || url.starts_with("/api/uploads/"))
+        && !url.contains("..");
+    let is_safe_https = url.starts_with("https://") && url.len() > "https://".len();
+    if !is_safe_relative && !is_safe_https {
+        return Err(ApiError::BadRequest(
+            "Blog image URL must be an https:// URL or a /uploads/ path.".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     post,
     path = "/",
@@ -190,6 +225,8 @@ pub(crate) async fn create(
     validate_required_string(&payload.excerpt, "excerpt")?;
     validate_required_string(&payload.content, "content")?;
     validate_string_length(&payload.slug, "slug", 255)?;
+    validate_blog_slug(&payload.slug)?;
+    validate_blog_image_url(payload.image_url.as_deref())?;
     
     let status = payload.status.unwrap_or_else(|| "draft".to_string());
     let published_at = if status == "published" { Some(chrono::Utc::now()) } else { None };
@@ -203,7 +240,7 @@ pub(crate) async fn create(
         "#,
     )
     .bind(&payload.title)
-    .bind(&payload.slug)
+    .bind(payload.slug.trim())
     .bind(&payload.excerpt)
     .bind(&payload.image_url)
     .bind(&payload.content)
@@ -280,6 +317,8 @@ pub(crate) async fn update(
     validate_required_string(&payload.excerpt, "excerpt")?;
     validate_required_string(&payload.content, "content")?;
     validate_string_length(&payload.slug, "slug", 255)?;
+    validate_blog_slug(&payload.slug)?;
+    validate_blog_image_url(payload.image_url.as_deref())?;
     
     let status = payload.status.unwrap_or_else(|| "draft".to_string());
     
@@ -314,7 +353,7 @@ pub(crate) async fn update(
         "#,
     )
     .bind(&payload.title)
-    .bind(&payload.slug)
+    .bind(payload.slug.trim())
     .bind(&payload.excerpt)
     .bind(&payload.image_url)
     .bind(&payload.content)

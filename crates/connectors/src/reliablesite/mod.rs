@@ -63,6 +63,8 @@ impl ReliableSite {
         default_payment_method: Option<String>,
     ) -> Self {
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| Client::new());

@@ -106,8 +106,13 @@ pub(crate) async fn get_one(
     // settings through a ticket.
     let related_service = match service {
         Some(s) => Some(
-            crate::routes::storefront::services::StorefrontService::for_owner(&state.db, s, api_key.as_deref())
-                .await?,
+            crate::routes::storefront::services::StorefrontService::for_owner(
+                &state.db,
+                s,
+                &auth.0,
+                api_key.as_deref(),
+            )
+            .await?,
         ),
         None => None,
     };

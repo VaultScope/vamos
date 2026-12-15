@@ -80,7 +80,11 @@ pub(crate) async fn forgot_password(
          WHERE id = (
              SELECT id FROM customers
              WHERE LOWER(email) = LOWER($1) AND status = 'active'::customer_status
-               AND NOT EXISTS (SELECT 1 FROM staff s WHERE s.external_id = 'customer_' || customers.id::text)
+               AND NOT EXISTS (
+                   SELECT 1 FROM staff s
+                   WHERE s.external_id = 'customer_' || customers.id::text
+                      OR LOWER(s.email) = LOWER(customers.email)
+               )
              LIMIT 1)
            AND (password_reset_sent_at IS NULL OR password_reset_sent_at < now() - make_interval(mins => $3))
          RETURNING id, name, email",
@@ -157,7 +161,11 @@ pub(crate) async fn reset_password(
          WHERE password_reset_token_hash = $1
            AND password_reset_expires_at > now()
            AND status = 'active'::customer_status
-           AND NOT EXISTS (SELECT 1 FROM staff s WHERE s.external_id = 'customer_' || customers.id::text)
+           AND NOT EXISTS (
+               SELECT 1 FROM staff s
+               WHERE s.external_id = 'customer_' || customers.id::text
+                  OR LOWER(s.email) = LOWER(customers.email)
+           )
          RETURNING id, name, email, COALESCE(username, '')",
     )
     .bind(hash_token(token))

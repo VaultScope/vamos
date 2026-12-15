@@ -130,14 +130,18 @@ struct UsageCounts {
 }
 
 async fn usage(conn: &mut PgConnection, coupon_id: Uuid, customer_id: Uuid) -> Result<UsageCounts, ApiError> {
+    // Count every unreleased reservation (`status = 'reserved'`), even past `expires_at`,
+    // until its Stripe PaymentIntent is confirmed cancelled and marked `status = 'released'`.
+    // Otherwise a customer could pay a PI, wait for `expires_at`, and obtain additional
+    // discounted PIs bypassing `usage_limit`, `per_customer_limit`, and `first_order_only`.
     Ok(sqlx::query_as(
         r#"SELECT
              COUNT(*) FILTER (WHERE kind = 'order' AND status = 'applied') AS applied,
-             COUNT(*) FILTER (WHERE kind = 'order' AND status = 'reserved' AND expires_at > now()) AS reserved,
+             COUNT(*) FILTER (WHERE kind = 'order' AND status = 'reserved') AS reserved,
              COUNT(*) FILTER (WHERE customer_id = $2 AND kind = 'order'
-                              AND (status = 'applied' OR (status = 'reserved' AND expires_at > now()))) AS mine,
+                              AND status IN ('applied', 'reserved')) AS mine,
              COUNT(*) FILTER (WHERE customer_id = $2 AND kind = 'order'
-                              AND status = 'reserved' AND expires_at > now()) AS my_reserved
+                              AND status = 'reserved') AS my_reserved
            FROM coupon_redemptions WHERE coupon_id = $1"#,
     )
     .bind(coupon_id)
@@ -193,7 +197,7 @@ pub async fn evaluate(
             r#"SELECT EXISTS (SELECT 1 FROM services WHERE customer_id = $1)
                    OR EXISTS (SELECT 1 FROM coupon_redemptions r JOIN coupons c ON c.id = r.coupon_id
                                WHERE r.customer_id = $1 AND c.first_order_only AND r.kind = 'order'
-                                 AND (r.status = 'applied' OR (r.status = 'reserved' AND r.expires_at > now())))"#,
+                                 AND r.status IN ('applied', 'reserved'))"#,
         )
         .bind(customer_id)
         .fetch_one(&mut *conn)

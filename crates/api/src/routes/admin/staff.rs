@@ -730,10 +730,9 @@ pub(crate) async fn update_staff(
 
     if let Some(ref new_hash) = password_hash {
         let _ = sqlx::query(
-            "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $3 OR (LOWER(email) = LOWER($2) AND email_verified = true)",
+            "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $2",
         )
         .bind(new_hash)
-        .bind(&staff.email)
         .bind(&staff.external_id)
         .execute(&state.db)
         .await;

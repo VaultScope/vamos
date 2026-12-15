@@ -238,18 +238,37 @@ pub fn sanitize_compose_identifier(raw: &str, fallback: &str) -> String {
 
 pub fn sanitize_env_key(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 128 {
         return None;
     }
     let valid = trimmed
         .chars()
         .enumerate()
         .all(|(i, c)| (i == 0 && (c.is_ascii_alphabetic() || c == '_')) || (i > 0 && (c.is_ascii_alphanumeric() || c == '_')));
-    if valid {
-        Some(trimmed.to_string())
-    } else {
-        None
+    if !valid {
+        return None;
     }
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "DOCKER_HOST"
+            | "STARTUP"
+            | "PATH"
+            | "HOME"
+            | "SHELL"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "NODE_OPTIONS"
+            | "PYTHONSTARTUP"
+    ) || upper.starts_with("P_SERVER_")
+        || upper.starts_with("PELICAN_")
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 pub fn escape_dotenv_value(val: &str) -> String {
@@ -489,16 +508,28 @@ pub fn generate_portable_stack_bundle(
     readme.push_str("## Included Applications & Open-Source License Disclosure\n\n");
     readme.push_str("| Container | Application | Image | Group | SPDX License | Upstream Source Code |\n");
     readme.push_str("| :--- | :--- | :--- | :--- | :--- | :--- |\n");
+    let escape_md_cell = |raw: &str| -> String {
+        raw.replace(['\r', '\n', '\0'], " ")
+            .replace('|', "\\|")
+            .replace('`', "'")
+            .trim()
+            .to_string()
+    };
     for app in apps {
+        let src_url = if app.source_code_url.is_empty() {
+            "—".to_string()
+        } else {
+            escape_md_cell(&app.source_code_url)
+        };
         readme.push_str(&format!(
             "| `{}` | {} | `{}:{}` | `{}` | `{}` | {} |\n",
-            app.container_name,
-            app.app_name,
-            app.image_repo,
-            app.image_tag,
-            app.group_slug,
-            app.spdx_license,
-            if app.source_code_url.is_empty() { "—" } else { &app.source_code_url }
+            escape_md_cell(&app.container_name),
+            escape_md_cell(&app.app_name),
+            escape_md_cell(&app.image_repo),
+            escape_md_cell(&app.image_tag),
+            escape_md_cell(&app.group_slug),
+            escape_md_cell(&app.spdx_license),
+            src_url
         ));
     }
     readme.push_str("\n## 1-Command VPS Restore / Migration\n\n");
@@ -996,6 +1027,7 @@ impl OcdEngine {
         default_node_id: Option<i64>,
     ) -> Self {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(20))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -1025,6 +1057,27 @@ impl OcdEngine {
             cloudflare_target_ip: "176.9.0.167".to_string(),
             client,
         }
+    }
+
+    /// Pins DNS resolution for the Pelican hostname to pre-validated public socket addresses,
+    /// eliminating DNS-rebinding TOCTOU windows.
+    pub fn with_pinned_pelican_addrs(
+        mut self,
+        host: &str,
+        addrs: &[std::net::SocketAddr],
+    ) -> Self {
+        if !host.is_empty() && !addrs.is_empty() {
+            if let Ok(pinned) = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::none())
+                .resolve_to_addrs(host, addrs)
+                .build()
+            {
+                self.client = pinned;
+            }
+        }
+        self
     }
 
     pub fn with_cloudflare(
@@ -2003,13 +2056,10 @@ impl OcdEngine {
         let zone_name = Self::extract_cloudflare_zone_name(fqdn, &self.base_domain);
 
         // Auto-discover Zone ID matching the target domain's registrable zone (e.g. vaultscope.dev or vaultscope.de)
-        let lookup_url = format!(
-            "https://api.cloudflare.com/client/v4/zones?name={}&status=active",
-            zone_name
-        );
         let resp = self
             .client
-            .get(&lookup_url)
+            .get("https://api.cloudflare.com/client/v4/zones")
+            .query(&[("name", zone_name.as_str()), ("status", "active")])
             .header("Authorization", format!("Bearer {}", token))
             .header("Accept", "application/json")
             .send()
@@ -2144,12 +2194,13 @@ impl OcdEngine {
 
         // Check if record already exists in Cloudflare
         let list_url = format!(
-            "https://api.cloudflare.com/client/v4/zones/{}/dns_records?type=A&name={}",
-            zone_id, clean_fqdn
+            "https://api.cloudflare.com/client/v4/zones/{}/dns_records",
+            zone_id
         );
         if let Ok(resp) = self
             .client
             .get(&list_url)
+            .query(&[("type", "A"), ("name", clean_fqdn.as_str())])
             .header("Authorization", format!("Bearer {}", token))
             .header("Accept", "application/json")
             .send()

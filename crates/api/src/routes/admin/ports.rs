@@ -328,7 +328,10 @@ pub(crate) async fn list_allocations(
     let allocs = engine
         .list_node_allocations(pool.node_id)
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Couldn't read the node's ports: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(node_id = pool.node_id, error = %e, "Pelican list_node_allocations failed");
+            ApiError::Connector(e)
+        })?;
     let owners: Vec<PortOwner> = sqlx::query_as(
         "SELECT sp.pelican_allocation_id, sp.service_id, s.name AS service_name, s.customer_id,
                 NULLIF(TRIM(COALESCE(c.first_name, '') || ' ' || COALESCE(c.last_name, '')), '') AS customer_name,
@@ -425,12 +428,18 @@ pub(crate) async fn add_service_port(
     let server_id = pelican_server_id(&resource_id)
         .ok_or_else(|| ApiError::BadRequest("This service has no Pelican server yet.".into()))?;
     let engine = live_engine(&state).await?;
-    let server = engine.get_server(server_id).await.map_err(|e| ApiError::BadRequest(e.to_string()))?;
+    let server = engine.get_server(server_id).await.map_err(|e| {
+        tracing::warn!(server_id, error = %e, "Pelican get_server failed");
+        ApiError::Connector(e)
+    })?;
     let purpose = if category.eq_ignore_ascii_case("gameserver") { "games" } else { "apps" };
     let pools = pools_for_purpose(&state.db, purpose).await?;
     let alloc = match body.allocation_id {
         Some(aid) => {
-            let all = engine.list_node_allocations(server.node).await.map_err(|e| ApiError::BadRequest(e.to_string()))?;
+            let all = engine.list_node_allocations(server.node).await.map_err(|e| {
+                tracing::warn!(node_id = server.node, error = %e, "Pelican list_node_allocations failed");
+                ApiError::Connector(e)
+            })?;
             let a = all.into_iter().find(|a| a.id == aid).ok_or_else(|| ApiError::NotFound("Not found".into()))?;
             if a.assigned {
                 return Err(ApiError::BadRequest(format!("Port {} is already in use.", a.port)));
@@ -443,7 +452,10 @@ pub(crate) async fn add_service_port(
         None => engine
             .find_free_allocations_in_pools(server.node, &pools, 1)
             .await
-            .map_err(|e| ApiError::BadRequest(e.to_string()))?
+            .map_err(|e| {
+                tracing::warn!(node_id = server.node, error = %e, "Pelican find_free_allocations_in_pools failed");
+                ApiError::Connector(e)
+            })?
             .into_iter()
             .next()
             .ok_or_else(|| ApiError::BadRequest(format!("No free port left in the {purpose} pools. Add a pool first.")))?,
@@ -451,7 +463,10 @@ pub(crate) async fn add_service_port(
     engine
         .change_server_allocations(server_id, &[alloc.id], &[])
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Pelican refused the change: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(server_id, alloc_id = alloc.id, error = %e, "Pelican change_server_allocations add failed");
+            ApiError::Connector(e)
+        })?;
     let row: ServicePortRow = sqlx::query_as(
         "INSERT INTO service_ports (service_id, pelican_allocation_id, node_id, ip, port, role, is_primary)
          VALUES ($1, $2, $3, $4, $5, $6, false) RETURNING *",
@@ -500,7 +515,10 @@ pub(crate) async fn remove_service_port(
     engine
         .change_server_allocations(server_id, &[], &[allocation_id])
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Pelican refused the change: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(server_id, allocation_id, error = %e, "Pelican change_server_allocations remove failed");
+            ApiError::Connector(e)
+        })?;
     sqlx::query("DELETE FROM service_ports WHERE id = $1").bind(row.id).execute(&state.db).await?;
     log(&state, &auth, "service_port.removed", format!(
         "{}:{} ← service {id}", row.ip, row.port

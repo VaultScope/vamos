@@ -424,7 +424,7 @@ pub struct LoginFinishPayload {
 pub(crate) async fn login_finish(
     State(state): State<AppState>,
     Json(payload): Json<LoginFinishPayload>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(axum::http::HeaderMap, Json<Value>), ApiError> {
     let ceremony = take_ceremony(&state, payload.challenge_id, None, "login")
         .await?
         .ok_or_else(|| ApiError::BadRequest("This sign-in expired. Please try again.".into()))?;

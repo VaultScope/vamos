@@ -699,15 +699,15 @@ pub(crate) async fn apply_costs(
 // ── Sync ─────────────────────────────────────────────────────────────────────
 
 fn describe_connector_error(provider: &str, e: ConnectorError) -> String {
+    tracing::warn!(provider, error = %e, "upstream provider connector error");
     let msg = match e {
-        ConnectorError::AuthFailed => "the provider rejected the credentials".to_string(),
-        ConnectorError::RateLimited => "the provider is rate limiting us; try again in a few minutes".to_string(),
-        ConnectorError::BadConfig => "credentials are not configured".to_string(),
-        ConnectorError::Request(err) if err.is_timeout() => "the provider did not answer in time".to_string(),
-        ConnectorError::Request(_) => "could not reach the provider".to_string(),
-        other => other.to_string(),
+        ConnectorError::AuthFailed => "the provider rejected the credentials",
+        ConnectorError::RateLimited => "the provider is rate limiting us; try again in a few minutes",
+        ConnectorError::BadConfig => "credentials are not configured",
+        ConnectorError::Request(err) if err.is_timeout() => "the provider did not answer in time",
+        ConnectorError::Request(_) => "could not reach the provider",
+        _ => "upstream provider returned an error",
     };
-    let msg: String = msg.chars().take(300).collect();
     format!("{provider}: {msg}")
 }
 
@@ -843,7 +843,10 @@ async fn sync_inner(state: &AppState, provider: &str, data_center: Option<String
             let policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
             let summary = reliablesite_catalog::sync_datacenter_to_db_with_policy(&state.db, &rs, &dc, policy)
                 .await
-                .map_err(|e| format!("reliablesite: {e:?}"))?;
+                .map_err(|e| {
+                    tracing::warn!(provider = "reliablesite", dc = %dc, error = ?e, "ReliableSite catalog sync failed");
+                    "reliablesite: upstream catalog sync failed".to_string()
+                })?;
             return Ok(SyncCounts {
                 seen: summary.servers_synced as i32,
                 ..Default::default()

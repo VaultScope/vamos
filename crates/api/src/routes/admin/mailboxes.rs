@@ -106,6 +106,17 @@ pub fn validate_smtp_port(raw_port: i64) -> Result<u16, ApiError> {
 /// ULA, CGNAT, unspecified IPs, internal hostnames, and DNS resolutions to disallowed IPs),
 /// allowing only explicit `mailpit` when `dev_mode` is enabled.
 pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result<(), ApiError> {
+    let _ = resolve_pinned_smtp_host(host, port, dev_mode).await?;
+    Ok(())
+}
+
+/// Resolves and validates an SMTP host against SSRF rules, returning the validated socket
+/// addresses so callers can connect directly to a pinned IP (preventing DNS-rebinding TOCTOU).
+pub async fn resolve_pinned_smtp_host(
+    host: &str,
+    port: u16,
+    dev_mode: bool,
+) -> Result<Vec<std::net::SocketAddr>, ApiError> {
     let trimmed = host.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(|c| {
@@ -116,7 +127,7 @@ pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result
     }
 
     if dev_mode && trimmed.eq_ignore_ascii_case("mailpit") {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Handle bracketed IPv6 literals like `[::1]`
@@ -131,7 +142,7 @@ pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result
         if is_forbidden_smtp_ip(IpAddr::V6(ipv6)) {
             return Err(ApiError::BadRequest("SMTP host is not allowed".into()));
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(IpAddr::V6(ipv6), port)]);
     }
 
     // Direct IPv4 / IPv6 literal
@@ -139,7 +150,7 @@ pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result
         if is_forbidden_smtp_ip(ip) {
             return Err(ApiError::BadRequest("SMTP host is not allowed".into()));
         }
-        return Ok(());
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
 
     // Reject embedded ports or colons in hostnames
@@ -189,9 +200,8 @@ pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result
         ApiError::BadRequest("Failed to resolve SMTP host".into())
     })?;
 
-    let mut resolved_count = 0usize;
+    let mut pinned = Vec::new();
     for addr in resolved {
-        resolved_count += 1;
         if is_forbidden_smtp_ip(addr.ip()) {
             tracing::warn!(
                 "Blocked SSRF SMTP test for host {} resolving to forbidden IP {}",
@@ -200,13 +210,14 @@ pub async fn validate_smtp_host(host: &str, port: u16, dev_mode: bool) -> Result
             );
             return Err(ApiError::BadRequest("SMTP host is not allowed".into()));
         }
+        pinned.push(addr);
     }
 
-    if resolved_count == 0 {
+    if pinned.is_empty() {
         return Err(ApiError::BadRequest("Failed to resolve SMTP host".into()));
     }
 
-    Ok(())
+    Ok(pinned)
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -466,7 +477,7 @@ async fn execute_smtp_test(
     connect_rejected_msg: &str,
 ) -> Result<Json<Value>, ApiError> {
     let port = validate_smtp_port(raw_port)?;
-    validate_smtp_host(host, port, state.config.dev_mode).await?;
+    let pinned_addrs = resolve_pinned_smtp_host(host, port, state.config.dev_mode).await?;
 
     let trimmed_host = host.trim();
     let relay_host = if trimmed_host.starts_with('[') && trimmed_host.ends_with(']') {
@@ -476,7 +487,25 @@ async fn execute_smtp_test(
     };
 
     let creds = Credentials::new(user.to_string(), pass.to_string());
-    let mailer: AsyncSmtpTransport<Tokio1Executor> =
+    let mailer: AsyncSmtpTransport<Tokio1Executor> = if let Some(pinned) = pinned_addrs.first() {
+        let tls_params = lettre::transport::smtp::client::TlsParameters::new(relay_host.to_string())
+            .map_err(|e| {
+                tracing::error!("SMTP TLS configuration error for host {}: {}", relay_host, e);
+                ApiError::Internal("Failed to configure SMTP TLS".into())
+            })?;
+        let tls = if port == 465 {
+            lettre::transport::smtp::client::Tls::Wrapper(tls_params)
+        } else {
+            lettre::transport::smtp::client::Tls::Required(tls_params)
+        };
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(pinned.ip().to_string())
+            .port(port)
+            .tls(tls)
+            .timeout(Some(Duration::from_secs(10)))
+            .credentials(creds)
+            .build()
+    } else {
+        // Explicit dev_mode mailpit fallback
         AsyncSmtpTransport::<Tokio1Executor>::relay(relay_host)
             .map_err(|e| {
                 tracing::error!("SMTP relay configuration error for host {}: {}", relay_host, e);
@@ -485,7 +514,8 @@ async fn execute_smtp_test(
             .port(port)
             .timeout(Some(Duration::from_secs(10)))
             .credentials(creds)
-            .build();
+            .build()
+    };
 
     if let Some(to_addr) = recipient.map(str::trim).filter(|s| !s.is_empty()) {
         let email = Message::builder()

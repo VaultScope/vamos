@@ -67,12 +67,25 @@ pub fn is_impersonated_route_allowed(
     if (sub == "/profile" || sub.starts_with("/profile/")) && !is_read {
         return false;
     }
+    if (sub == "/discord" || sub.starts_with("/discord/")) && !is_read {
+        return false;
+    }
     if sub.starts_with("/services/")
         && (sub.ends_with("/credentials") || sub.ends_with("/ipmi") || sub.ends_with("/console"))
     {
         return false;
     }
-    if sub == "/ocd/export" {
+    if sub == "/ocd/export"
+        || sub == "/ocd/migrate"
+        || sub == "/ocd/migrations"
+        || sub.starts_with("/ocd/migrations/")
+    {
+        return false;
+    }
+    if sub.starts_with("/ocd/instances/") && sub.ends_with("/env") && !is_read {
+        return false;
+    }
+    if sub.starts_with("/ocd/instances/") && sub.ends_with("/reset-password") {
         return false;
     }
     true
@@ -146,16 +159,27 @@ where
 
 pub async fn verify_admin_live(state: &AppState, claims: &Claims) -> Result<(), ApiError> {
     let claim_version = claims.auth_version.ok_or(ApiError::Unauthorized)?;
-    let db_version: Option<i64> = sqlx::query_scalar("SELECT auth_version FROM staff WHERE id = $1")
-        .bind(claims.sub)
-        .fetch_optional(&state.db)
-        .await?;
+    let row: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        r#"SELECT s.auth_version, s.external_id, c.status::text, c.lifecycle_state
+           FROM staff s
+           LEFT JOIN customers c ON ('customer_' || c.id::text) = s.external_id
+           WHERE s.id = $1"#,
+    )
+    .bind(claims.sub)
+    .fetch_optional(&state.db)
+    .await?;
 
-    let Some(db_ver) = db_version else {
+    let Some((db_ver, external_id, cust_status, cust_lifecycle)) = row else {
         return Err(ApiError::Unauthorized);
     };
     if claim_version != db_ver {
         return Err(ApiError::Unauthorized);
+    }
+    if external_id.starts_with("customer_") {
+        match (cust_status.as_deref(), cust_lifecycle.as_deref()) {
+            (Some("active"), Some("active")) => {}
+            _ => return Err(ApiError::Unauthorized),
+        }
     }
     Ok(())
 }
@@ -313,30 +337,97 @@ pub async fn authenticate_customer_api_key(
     Ok(verify_customer_api_key_db(&state.db, raw_token).await?.claims)
 }
 
-/// Authenticates a Bearer JWT or customer API key against the live database.
+pub const SESSION_COOKIE_STOREFRONT: &str = "vs_session";
+pub const SESSION_COOKIE_ADMIN: &str = "vs_admin_session";
+
+pub fn session_cookie_name(audience: &Audience) -> &'static str {
+    match audience {
+        Audience::Admin => SESSION_COOKIE_ADMIN,
+        Audience::Storefront => SESSION_COOKIE_STOREFRONT,
+    }
+}
+
+/// Extracts a named cookie value from incoming `Cookie` headers.
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for hdr in headers.get_all(axum::http::header::COOKIE) {
+        let Ok(raw) = hdr.to_str() else { continue };
+        for pair in raw.split(';') {
+            let mut kv = pair.trim().splitn(2, '=');
+            if kv.next().map(str::trim) == Some(name) {
+                if let Some(val) = kv.next().map(str::trim).filter(|v| !v.is_empty()) {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Builds a hardened `Set-Cookie` header value for an interactive browser session JWT.
+pub fn session_cookie_header(
+    audience: &Audience,
+    token: &str,
+    max_age_secs: i64,
+    dev_mode: bool,
+) -> axum::http::HeaderValue {
+    let name = session_cookie_name(audience);
+    let max_age = max_age_secs.max(0);
+    let secure = if dev_mode { "" } else { "; Secure" };
+    let val = format!(
+        "{name}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}"
+    );
+    axum::http::HeaderValue::from_str(&val)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(""))
+}
+
+/// Builds a `Set-Cookie` header value that clears the session cookie immediately.
+pub fn clear_session_cookie_header(audience: &Audience, dev_mode: bool) -> axum::http::HeaderValue {
+    let name = session_cookie_name(audience);
+    let secure = if dev_mode { "" } else { "; Secure" };
+    let val = format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}");
+    axum::http::HeaderValue::from_str(&val)
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static(""))
+}
+
+/// Authenticates a Bearer JWT, customer API key, or HttpOnly session cookie against the live database.
 pub async fn authenticate_any_bearer(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Claims, ApiError> {
-    let auth_header = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .ok_or(ApiError::Unauthorized)?;
-    let token = auth_header
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .ok_or(ApiError::Unauthorized)?;
+    if let Some(auth_header) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let token = auth_header
+            .strip_prefix("Bearer ")
+            .map(str::trim)
+            .ok_or(ApiError::Unauthorized)?;
 
-    if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
-        return authenticate_customer_api_key(state, token).await;
+        if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
+            return authenticate_customer_api_key(state, token).await;
+        }
+
+        let claims = jwt::verify_any_audience(token, &state.config.jwt_secret)?;
+        match claims.audience {
+            Audience::Admin => verify_admin_live(state, &claims).await?,
+            Audience::Storefront => verify_customer_live(state, &claims).await?,
+        }
+        return Ok(claims);
     }
 
-    let claims = jwt::verify_any_audience(token, &state.config.jwt_secret)?;
-    match claims.audience {
-        Audience::Admin => verify_admin_live(state, &claims).await?,
-        Audience::Storefront => verify_customer_live(state, &claims).await?,
+    if let Some(tok) = extract_cookie(headers, SESSION_COOKIE_ADMIN) {
+        if let Ok(claims) = jwt::verify(&tok, &state.config.jwt_secret, Audience::Admin) {
+            if verify_admin_live(state, &claims).await.is_ok() {
+                return Ok(claims);
+            }
+        }
     }
-    Ok(claims)
+    if let Some(tok) = extract_cookie(headers, SESSION_COOKIE_STOREFRONT) {
+        if let Ok(claims) = jwt::verify(&tok, &state.config.jwt_secret, Audience::Storefront) {
+            if verify_customer_live(state, &claims).await.is_ok() {
+                return Ok(claims);
+            }
+        }
+    }
+
+    Err(ApiError::Unauthorized)
 }
 
 async fn extract_claims(
@@ -367,6 +458,10 @@ async fn extract_claims(
             return authenticate_customer_api_key(state, token).await;
         }
         return jwt::verify(token, &state.config.jwt_secret, expected_audience);
+    }
+
+    if let Some(cookie_token) = extract_cookie(&parts.headers, session_cookie_name(&expected_audience)) {
+        return jwt::verify(&cookie_token, &state.config.jwt_secret, expected_audience);
     }
 
     // Never accept raw JWTs via `?token=` query string.
@@ -565,8 +660,23 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/ipmi"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/console"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/export"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/migrate"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/migrations"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/migrations/123"));
+        assert!(!is_impersonated_route_allowed(&Method::PUT, "/ocd/instances/1/env"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/databases/2/reset-password"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/discord/link"));
+        assert!(!is_impersonated_route_allowed(&Method::DELETE, "/discord"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/discord"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/api-keys"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/profile/password"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/profile"));
+
+        // ocd:read must not access /ocd/migrations* (which contain portable bundle .env secrets)
+        let ocd_read = vec!["ocd:read".to_string()];
+        let ocd_manage = vec!["ocd:manage".to_string()];
+        assert!(!is_api_key_authorized(&Method::GET, "/ocd/migrations", &ocd_read));
+        assert!(!is_api_key_authorized(&Method::GET, "/ocd/migrations/123", &ocd_read));
+        assert!(is_api_key_authorized(&Method::GET, "/ocd/migrations", &ocd_manage));
     }
 }

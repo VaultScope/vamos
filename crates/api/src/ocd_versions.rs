@@ -216,7 +216,28 @@ pub fn egg_by_id(eggs: &[Value], id: i64) -> Option<&Value> {
 // Latest releases (GitHub / Codeberg), cached in `ocd_app_versions`
 // ---------------------------------------------------------------------------------------
 
+fn is_safe_repo_slug(repo: &str) -> bool {
+    let mut parts = repo.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let valid_segment = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && !s.contains("..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    valid_segment(owner) && valid_segment(name)
+}
+
 pub async fn fetch_latest_release(client: &reqwest::Client, host: &str, repo: &str) -> Result<String, String> {
+    let repo = repo.trim();
+    if !is_safe_repo_slug(repo) {
+        return Err("invalid release repository slug".into());
+    }
     let url = match host {
         "github" => format!("https://api.github.com/repos/{repo}/releases/latest"),
         "codeberg" => format!("https://codeberg.org/api/v1/repos/{repo}/releases/latest"),
@@ -251,7 +272,14 @@ pub async fn refresh_latest_releases(db: &PgPool) -> usize {
             return 0;
         }
     };
-    let client = reqwest::Client::new();
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .build()
+    else {
+        return 0;
+    };
     let mut updated = 0;
     for t in &templates {
         let VersionSource::Release { host, repo } = source_of(t) else { continue };

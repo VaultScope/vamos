@@ -209,7 +209,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         if starts(sub, "/services") {
             return RouteRule::AnyOf(&["services:read"]);
         }
-        if sub == "/ocd/export" {
+        if sub == "/ocd/export" || starts(sub, "/ocd/migrations") {
             return RouteRule::AnyOf(&["ocd:manage"]);
         }
         if starts(sub, "/ocd") {
@@ -309,6 +309,16 @@ pub fn redact_service_config_for_key(config: &mut serde_json::Value, grants: &[S
             "custom_compose_yaml".into(),
             serde_json::Value::String("[redacted: needs ocd:manage]".into()),
         );
+    }
+}
+
+/// Redacts shared environment values on an OCD group for callers without `ocd:manage`
+/// (including `ocd:read`-only API keys and impersonating staff).
+pub fn redact_ocd_group_shared_env(shared_env: &mut serde_json::Value) {
+    if let Some(obj) = shared_env.as_object_mut() {
+        for value in obj.values_mut() {
+            *value = serde_json::Value::String("[redacted]".into());
+        }
     }
 }
 

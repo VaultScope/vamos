@@ -136,6 +136,8 @@ impl DiscordConfig {
 
 fn http() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .user_agent("VaultScope (https://vaultscope.de, 1.0)")
         .build()

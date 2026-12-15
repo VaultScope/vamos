@@ -14,20 +14,28 @@ use crate::state::AppState;
 use vaultscope_db::models::{Customer, CustomerBillingEmail, InvoiceBillingSnapshot};
 use totp_rs::{Algorithm, Secret, TOTP};
 
-    pub fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
-        .routes(routes!(get_profile, update_profile, delete_own_account))
+pub fn routes() -> OpenApiRouter<AppState> {
+    let strict_profile_auth_limiter = crate::middleware::rate_limit::RateLimiter::new(20, 60);
+    let sensitive_routes = OpenApiRouter::new()
         .routes(routes!(change_password))
-        .routes(routes!(list_billing_emails, add_billing_email))
-        .routes(routes!(delete_billing_email))
-        .routes(routes!(resend_billing_email_verification))
         .routes(routes!(setup_mfa))
         .routes(routes!(enable_mfa))
         .routes(routes!(disable_mfa))
+        .layer(axum::middleware::from_fn(
+            crate::middleware::rate_limit::rate_limit_middleware,
+        ))
+        .layer(axum::extract::Extension(strict_profile_auth_limiter));
+
+    OpenApiRouter::new()
+        .routes(routes!(get_profile, update_profile, delete_own_account))
+        .routes(routes!(list_billing_emails, add_billing_email))
+        .routes(routes!(delete_billing_email))
+        .routes(routes!(resend_billing_email_verification))
         .routes(routes!(verify_vat))
         .routes(routes!(request_data_export))
         .routes(routes!(reset_sftp_password))
         .nest("/passkeys", crate::routes::passkeys::profile_routes())
+        .merge(sensitive_routes)
 }
 
 #[utoipa::path(
@@ -708,12 +716,10 @@ pub(crate) async fn setup_mfa(
     .await?;
 
     let _ = sqlx::query(
-        "UPDATE staff SET totp_secret = $1, updated_at = now() WHERE (external_id = $3 OR (LOWER(email) = LOWER($2) AND $4 = true)) AND mfa_enabled = false",
+        "UPDATE staff SET totp_secret = $1, updated_at = now() WHERE external_id = $2 AND mfa_enabled = false",
     )
     .bind(&encrypted_secret)
-    .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
-    .bind(customer.email_verified)
     .execute(&state.db)
     .await;
 
@@ -1040,11 +1046,9 @@ pub(crate) async fn disable_mfa(
     .await?;
 
     sqlx::query(
-        "UPDATE staff SET mfa_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $2 OR (LOWER(email) = LOWER($1) AND $3 = true)",
+        "UPDATE staff SET mfa_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE external_id = $1",
     )
-    .bind(&customer.email)
     .bind(format!("customer_{}", auth.0.sub))
-    .bind(customer.email_verified)
     .execute(&mut *tx)
     .await?;
 

@@ -805,6 +805,8 @@ pub(crate) async fn get_comprehensive_stats(
             );
             if !key.is_empty() {
                 if let Ok(client) = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(std::time::Duration::from_secs(5))
                     .timeout(std::time::Duration::from_secs(10))
                     .build()
                 {

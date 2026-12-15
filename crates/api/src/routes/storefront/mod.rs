@@ -75,19 +75,26 @@ async fn api_key_scope_middleware(
                 "This API key does not have the permission required for this request.".into(),
             ));
         }
-    } else if let Some(tok) = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim)
-        .filter(|t| !t.starts_with(CUSTOMER_API_KEY_PREFIX))
-    {
-        if let Ok(claims) = jwt::verify(tok, &state.config.jwt_secret, Audience::Storefront) {
-            if is_impersonated_session(&claims)
-                && !is_impersonated_route_allowed(req.method(), req.uri().path())
-            {
-                return Err(ApiError::Forbidden);
+    } else {
+        let session_tok = req
+            .headers()
+            .get(AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|t| !t.starts_with(CUSTOMER_API_KEY_PREFIX))
+            .map(str::to_string)
+            .or_else(|| {
+                crate::auth::extract_cookie(req.headers(), crate::auth::SESSION_COOKIE_STOREFRONT)
+            });
+
+        if let Some(tok) = session_tok {
+            if let Ok(claims) = jwt::verify(&tok, &state.config.jwt_secret, Audience::Storefront) {
+                if is_impersonated_session(&claims)
+                    && !is_impersonated_route_allowed(req.method(), req.uri().path())
+                {
+                    return Err(ApiError::Forbidden);
+                }
             }
         }
     }

@@ -23,7 +23,7 @@ const SUB_MINIMUM_MSG: &str =
     "With this code the total would be under €0.50, which can't be paid by card. Please use another code.";
 
 /// Nodvard Deck may run once per customer (usage agreement with Nodvard, §2(2)).
-const NODVARD_DECK_SLUG: &str = "nodvard-deck";
+pub(crate) const NODVARD_DECK_SLUG: &str = "nodvard-deck";
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -139,6 +139,8 @@ pub fn verify_order_stripe_pi_response(
 
 pub(crate) fn stripe_http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| {
@@ -307,6 +309,10 @@ pub(crate) async fn create_payment_intent(
         return Err(ApiError::BadRequest(
             "Selected product is currently out of stock".into(),
         ));
+    }
+
+    if product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0 {
+        return Ok(Json(json!({ "client_secret": null, "payment_intent_id": null, "free": true })));
     }
 
     let pricing_policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
@@ -496,15 +502,19 @@ async fn cancel_payment_intent(stripe_secret: &str, pi_id: &str) -> bool {
     }
 }
 
-/// Gives back the uses this customer holds for a code from payments they did not finish,
-/// so starting a payment again (new card, reloaded page) does not count twice. A held use
-/// is only given back once Stripe confirms the old payment can no longer be paid.
+/// Gives back uses held for payments that were not finished — both this customer's own open
+/// holds and any expired holds for the same code — so abandoned checkouts do not lock a code
+/// forever. A held use is ONLY marked `released` once Stripe confirms the PaymentIntent is
+/// cancelled and can no longer be paid.
 async fn release_open_reservations(state: &AppState, stripe_secret: &str, customer_id: Uuid, code: &str) {
     let rows: Vec<(Uuid, Option<String>)> = match sqlx::query_as(
         r#"SELECT r.id, r.payment_intent_id FROM coupon_redemptions r
              JOIN coupons c ON c.id = r.coupon_id
-            WHERE r.customer_id = $1 AND upper(c.code) = $2
-              AND r.status = 'reserved' AND r.expires_at > now()"#,
+            WHERE upper(c.code) = $2
+              AND r.status = 'reserved'
+              AND (r.customer_id = $1 OR r.expires_at <= now())
+            ORDER BY r.expires_at ASC
+            LIMIT 25"#,
     )
     .bind(customer_id)
     .bind(code)

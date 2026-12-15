@@ -247,7 +247,7 @@ pub(crate) async fn login(
     headers: HeaderMap,
     OptionalPeerIp(peer_ip): OptionalPeerIp,
     Json(payload): Json<LoginPayload>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
     let identifier = if !payload.email.trim().is_empty() {
         payload.email.trim().to_string()
     } else if let Some(ref u) = payload.username {
@@ -287,13 +287,12 @@ pub(crate) async fn login(
         .fetch_optional(&state.db)
         .await?;
 
-        let linked_customer: Option<(Uuid, String, Option<String>, bool, Option<String>)> =
+        let linked_customer_raw: Option<(Uuid, String, Option<String>, bool, Option<String>, String, String)> =
             if let Some((_, _, _, _, _, _, _, _, ref s_ext_id, _)) = staff {
                 sqlx::query_as(
-                    "SELECT id, email, password_hash, two_factor_enabled, totp_secret
+                    "SELECT id, email, password_hash, two_factor_enabled, totp_secret, status::text, lifecycle_state
                      FROM customers
                      WHERE ('customer_' || id::text) = $1
-                       AND email_verified = true
                      LIMIT 1",
                 )
                 .bind(s_ext_id)
@@ -301,6 +300,26 @@ pub(crate) async fn login(
                 .await?
             } else {
                 None
+            };
+
+        let linked_customer_blocked = staff
+            .as_ref()
+            .is_some_and(|s| s.8.starts_with("customer_"))
+            && !linked_customer_raw
+                .as_ref()
+                .is_some_and(|c| c.5 == "active" && c.6 == "active");
+
+        let linked_customer: Option<(Uuid, String, Option<String>, bool, Option<String>)> =
+            if linked_customer_blocked {
+                None
+            } else {
+                linked_customer_raw.and_then(|(cid, cemail, cpw, c2fa, ctotp, status, lifecycle)| {
+                    if status == "active" && lifecycle == "active" {
+                        Some((cid, cemail, cpw, c2fa, ctotp))
+                    } else {
+                        None
+                    }
+                })
             };
 
         let staff_hash = staff.as_ref().and_then(|row| row.3.as_deref());
@@ -317,7 +336,7 @@ pub(crate) async fn login(
             matched_via_customer_hash = true;
         }
 
-        if !password_ok {
+        if !password_ok || linked_customer_blocked {
             return Err(ApiError::Unauthorized);
         }
 
@@ -396,12 +415,12 @@ pub(crate) async fn login(
                 } else {
                     format!("{storefront_base}/dashboard/profile/mfa")
                 };
-            return Ok(Json(json!({
+            return Ok((HeaderMap::new(), Json(json!({
                 "mfa_enrollment_required": true,
                 "redirect_url": mfa_dashboard_url,
                 "email": email,
                 "message": "Two-factor authentication (2FA) is mandatory for CAMOS staff accounts. Redirecting to VaultScope MFA setup..."
-            })));
+            }))));
         }
 
         let provided_code = payload
@@ -411,11 +430,11 @@ pub(crate) async fn login(
             .filter(|s| !s.is_empty());
 
         let Some(raw_code) = provided_code else {
-            return Ok(Json(json!({
+            return Ok((HeaderMap::new(), Json(json!({
                 "mfa_required": true,
                 "email": email,
                 "message": "Two-factor authentication code required"
-            })));
+            }))));
         };
 
         let mut mfa_ok = false;
@@ -525,7 +544,18 @@ pub(crate) async fn login(
             obj.insert("permissions".to_string(), json!(role_permissions));
         }
 
-        Ok(Json(json!({ "token": token, "claims": claims_json, "email_verified": email_verified })))
+        let mut resp_headers = HeaderMap::new();
+        resp_headers.insert(
+            axum::http::header::SET_COOKIE,
+            crate::auth::session_cookie_header(
+                &Audience::Admin,
+                &token,
+                claims.exp - claims.iat,
+                state.config.dev_mode,
+            ),
+        );
+
+        Ok((resp_headers, Json(json!({ "token": token, "claims": claims_json, "email_verified": email_verified }))))
     } else {
         if identifier.contains('@') {
             validate_email(&identifier)?;
@@ -654,11 +684,11 @@ pub(crate) async fn login(
                     ));
                 }
             } else {
-                return Ok(Json(json!({
+                return Ok((HeaderMap::new(), Json(json!({
                     "mfa_required": true,
                     "email": email,
                     "message": "Two-factor authentication code required"
-                })));
+                }))));
             }
         }
 
@@ -678,7 +708,7 @@ pub(crate) async fn finish_customer_login(
     email_verified: bool,
     auth_version: i64,
     via: &str,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
     sqlx::query("UPDATE customers SET last_login = now() WHERE id = $1")
         .bind(customer_id)
         .execute(&state.db)
@@ -728,13 +758,24 @@ pub(crate) async fn finish_customer_login(
         format!("Customer login by {}{}", email, via),
     );
 
-    Ok(Json(json!({
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::SET_COOKIE,
+        crate::auth::session_cookie_header(
+            &Audience::Storefront,
+            &token,
+            claims.exp - claims.iat,
+            state.config.dev_mode,
+        ),
+    );
+
+    Ok((resp_headers, Json(json!({
         "token": token,
         "claims": claims,
         "username": username,
         "name": name,
         "email_verified": email_verified
-    })))
+    }))))
 }
 
 #[utoipa::path(
@@ -750,7 +791,7 @@ pub(crate) async fn finish_customer_login(
 pub(crate) async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
     let claims = authenticate_any_bearer(&headers, &state).await?;
     if is_api_key_session(&claims) {
         return Err(ApiError::Forbidden);
@@ -777,7 +818,13 @@ pub(crate) async fn logout(
         return Err(ApiError::Unauthorized);
     }
 
-    Ok(Json(json!({ "ok": true })))
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::SET_COOKIE,
+        crate::auth::clear_session_cookie_header(&claims.audience, state.config.dev_mode),
+    );
+
+    Ok((resp_headers, Json(json!({ "ok": true }))))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1005,12 +1052,11 @@ pub(crate) async fn admin_mfa_enable(
     .execute(&state.db)
     .await?;
 
-    // Synchronize 2FA activation to linked VaultScope customer account if verified
+    // Synchronize 2FA activation to linked VaultScope customer account strictly by external_id
     let _ = sqlx::query(
-        "UPDATE customers SET two_factor_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $3 OR (LOWER(email) = LOWER($2) AND email_verified = true)",
+        "UPDATE customers SET two_factor_enabled = true, totp_secret = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $2",
     )
     .bind(&encrypted_secret)
-    .bind(&email)
     .bind(&external_id)
     .execute(&state.db)
     .await;
@@ -1049,9 +1095,8 @@ pub(crate) async fn admin_mfa_disable(
         row.ok_or_else(|| ApiError::NotFound("Staff account not found".into()))?;
 
     let linked_cust: Option<(Uuid, Option<String>, bool, Option<String>)> = sqlx::query_as(
-        "SELECT id, password_hash, two_factor_enabled, totp_secret FROM customers WHERE ('customer_' || id::text) = $2 OR (LOWER(email) = LOWER($1) AND email_verified = true) LIMIT 1",
+        "SELECT id, password_hash, two_factor_enabled, totp_secret FROM customers WHERE ('customer_' || id::text) = $1 LIMIT 1",
     )
-    .bind(&email)
     .bind(&external_id)
     .fetch_optional(&state.db)
     .await?;
@@ -1533,9 +1578,8 @@ pub(crate) async fn verify_email(
 
     if let Some((customer_id, email)) = verified_customer {
         let _ = sqlx::query(
-            "UPDATE staff SET email_verified = true, updated_at = now() WHERE LOWER(email) = LOWER($1) OR external_id = $2",
+            "UPDATE staff SET email_verified = true, updated_at = now() WHERE external_id = $1",
         )
-        .bind(&email)
         .bind(format!("customer_{customer_id}"))
         .execute(&state.db)
         .await;
@@ -1595,7 +1639,7 @@ pub(crate) struct ExchangeImpersonationPayload {
 pub(crate) async fn exchange_impersonation_code(
     State(state): State<AppState>,
     Json(payload): Json<ExchangeImpersonationPayload>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
     let raw_code = payload.code.trim();
     if raw_code.len() < 16 || raw_code.len() > 256 {
         return Err(ApiError::BadRequest("Invalid or expired impersonation code.".into()));
@@ -1629,12 +1673,24 @@ pub(crate) async fn exchange_impersonation_code(
         return Err(ApiError::BadRequest("Invalid or expired impersonation code.".into()));
     };
 
-    Ok(Json(json!({
+    let max_age = (valid.claims.exp - now).max(60);
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::SET_COOKIE,
+        crate::auth::session_cookie_header(
+            &Audience::Storefront,
+            &valid.token,
+            max_age,
+            state.config.dev_mode,
+        ),
+    );
+
+    Ok((resp_headers, Json(json!({
         "token": valid.token,
         "claims": valid.claims,
         "username": valid.username,
         "name": valid.name,
-    })))
+    }))))
 }
 
 #[derive(Deserialize, ToSchema)]

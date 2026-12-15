@@ -433,15 +433,34 @@ async fn reservations_count_against_limits_and_turn_into_uses() {
     assert!(coupons::find_reservation(&mut conn, &pi_a, b, prod, false).await.is_err());
     assert!(coupons::find_reservation(&mut conn, &pi_a, a, Uuid::now_v7(), false).await.is_err());
 
-    // An expired reservation no longer blocks B.
+    // An expired reservation MUST still block B (and A) until Stripe confirms cancellation
+    // and marks it `released`, preventing post-expiry PaymentIntent limit bypasses.
     sqlx::query("UPDATE coupon_redemptions SET expires_at = now() - interval '1 minute' WHERE payment_intent_id = $1")
         .bind(&pi_a)
         .execute(&pool)
         .await
         .unwrap();
-    assert!(coupons::evaluate(&mut conn, &c, b, &target, false).await.is_ok());
+    assert!(coupons::evaluate(&mut conn, &c, b, &target, false).await.is_err());
+    assert!(coupons::evaluate(&mut conn, &c, a, &target, false).await.is_err());
 
-    // A paid anyway: the reservation is honoured and becomes the use.
+    // Once Stripe cancellation confirms and the row is marked `released`, B can use the code
+    // and `find_reservation` refuses the released intent.
+    let pi_released = format!("pi_rel{}", Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO coupon_redemptions (coupon_id, customer_id, product_id, payment_intent_id, code, kind, status, discount_net, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'order', 'released', 5, now() - interval '1 minute')",
+    )
+    .bind(coupon_id)
+    .bind(b)
+    .bind(prod)
+    .bind(&pi_released)
+    .bind(&c)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(coupons::find_reservation(&mut conn, &pi_released, b, prod, false).await.is_err());
+
+    // A paid anyway (so Stripe could not cancel pi_a): the reservation is honoured and becomes the use.
     let mut tx = pool.begin().await.unwrap();
     let res = coupons::find_reservation(&mut tx, &pi_a, a, prod, true).await.unwrap().expect("reservation");
     let svc = Uuid::now_v7();

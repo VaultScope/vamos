@@ -313,7 +313,7 @@ async fn execute_and_persist_job(
                             ("running", "active")
                         };
 
-                    if let Err(e) = sqlx::query(
+                    let update_res = sqlx::query(
                         r#"UPDATE services
                            SET status = $1::service_status,
                                config = COALESCE(services.config, '{}'::jsonb) || $2,
@@ -323,7 +323,8 @@ async fn execute_and_persist_job(
                                encrypted_password = COALESCE($6, encrypted_password),
                                order_state = $7,
                                order_state_updated_at = now()
-                           WHERE id = $8"#,
+                           WHERE id = $8
+                             AND status != 'terminated'::service_status"#,
                     )
                     .bind(target_status)
                     .bind(&sanitized_response)
@@ -334,9 +335,43 @@ async fn execute_and_persist_job(
                     .bind(target_order_state)
                     .bind(service_id)
                     .execute(&mut *tx)
-                    .await
-                    {
-                        error!("Failed to update service after provisioning {}: {}", service_id, e);
+                    .await;
+
+                    let updated_rows = match update_res {
+                        Ok(res) => res.rows_affected(),
+                        Err(e) => {
+                            error!("Failed to update service after provisioning {}: {}", service_id, e);
+                            0
+                        }
+                    };
+
+                    if updated_rows == 0 {
+                        if !resource_id.is_empty() {
+                            tracing::warn!(
+                                service_id = %service_id,
+                                resource_id = %resource_id,
+                                "Service was already terminated before provision completed; scheduling compensating provider delete"
+                            );
+                            let cleanup_job_id = uuid::Uuid::now_v7();
+                            let cleanup_payload = serde_json::json!({
+                                "resource_id": resource_id,
+                            });
+                            let _ = sqlx::query(
+                                "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
+                                 VALUES ($1, 'delete', $2, $3, $4, $5, now())",
+                            )
+                            .bind(cleanup_job_id)
+                            .bind(&job.target_api)
+                            .bind(job.customer_id)
+                            .bind(service_id)
+                            .bind(cleanup_payload)
+                            .execute(&mut *tx)
+                            .await;
+                        }
+                        if let Err(e) = tx.commit().await {
+                            error!("Failed to commit job completion for terminated service {}: {}", service_id, e);
+                        }
+                        return;
                     }
 
                     // Every OCD app and game server gets its own VaultScope subdomain (`*.vaultscope.dev`);

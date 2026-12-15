@@ -197,12 +197,14 @@ pub fn is_trusted_proxy(ip: IpAddr, extra_cidrs: &[IpCidr]) -> bool {
     if norm.is_loopback() {
         return true;
     }
-    match norm {
-        IpAddr::V4(v4) if v4.is_private() => return true,
-        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => return true,
-        _ => {}
+    if !extra_cidrs.is_empty() {
+        return extra_cidrs.iter().any(|cidr| cidr.contains(norm));
     }
-    extra_cidrs.iter().any(|cidr| cidr.contains(norm))
+    match norm {
+        IpAddr::V4(v4) if v4.is_private() => true,
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xfe00) == 0xfc00 => true,
+        _ => false,
+    }
 }
 
 static CACHED_TRUSTED_PROXY_CIDRS: OnceLock<Vec<IpCidr>> = OnceLock::new();

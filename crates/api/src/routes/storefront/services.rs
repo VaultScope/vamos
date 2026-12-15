@@ -82,8 +82,9 @@ pub(crate) async fn list_mine(
             .into_iter()
             .map(|s| {
                 let (product_category, product_provider) = kinds.get(&s.product_id).cloned().unzip();
-                let service = redact_for_key(
+                let service = redact_for_session(
                     crate::reliablesite_catalog::sanitize_service_for_storefront(s),
+                    &auth.0,
                     api_key.as_deref(),
                 );
                 StorefrontService { service, product_category, product_provider }
@@ -105,11 +106,12 @@ pub(crate) struct StorefrontService {
 
 impl StorefrontService {
     /// One service as its owner sees it: sanitized, with its product's category and provider,
-    /// and with OCD settings left out for API keys that may not see them. Every endpoint that
-    /// returns a single customer service should build it here.
+    /// and with OCD settings left out for API keys without `ocd:manage` or impersonating staff.
+    /// Every endpoint that returns a single customer service should build it here.
     pub(crate) async fn for_owner(
         db: &sqlx::PgPool,
         service: Service,
+        claims: &crate::auth::Claims,
         api_key: Option<&crate::auth::AuthenticatedApiKey>,
     ) -> Result<Self, ApiError> {
         let kind: Option<(String, String)> = sqlx::query_as("SELECT category, provider FROM products WHERE id = $1")
@@ -117,14 +119,25 @@ impl StorefrontService {
             .fetch_optional(db)
             .await?;
         let (product_category, product_provider) = kind.unzip();
-        let service = redact_for_key(crate::reliablesite_catalog::sanitize_service_for_storefront(service), api_key);
+        let service = redact_for_session(
+            crate::reliablesite_catalog::sanitize_service_for_storefront(service),
+            claims,
+            api_key,
+        );
         Ok(Self { service, product_category, product_provider })
     }
 }
 
-/// API keys without `ocd:manage` never receive OCD environment values or inline Compose files.
-fn redact_for_key(mut service: Service, api_key: Option<&crate::auth::AuthenticatedApiKey>) -> Service {
-    if let Some(key) = api_key {
+/// API keys without `ocd:manage` and impersonating staff sessions never receive OCD
+/// environment values or inline Compose files.
+fn redact_for_session(
+    mut service: Service,
+    claims: &crate::auth::Claims,
+    api_key: Option<&crate::auth::AuthenticatedApiKey>,
+) -> Service {
+    if crate::auth::is_impersonated_session(claims) {
+        crate::auth::permissions::redact_service_config_for_key(&mut service.config, &[]);
+    } else if let Some(key) = api_key {
         crate::auth::permissions::redact_service_config_for_key(&mut service.config, &key.scopes);
     }
     service
@@ -154,7 +167,7 @@ pub(crate) async fn get_one(
             .fetch_optional(&state.db)
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
-    Ok(Json(StorefrontService::for_owner(&state.db, service, api_key.as_deref()).await?))
+    Ok(Json(StorefrontService::for_owner(&state.db, service, &auth.0, api_key.as_deref()).await?))
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow, ToSchema)]
@@ -648,9 +661,13 @@ pub(crate) async fn delete_service(
     let is_ocd = is_ocd_provider(&provider);
 
     if is_ocd {
-        if service.status == vaultscope_db::models::ServiceStatus::Terminated {
+        if matches!(
+            service.status,
+            vaultscope_db::models::ServiceStatus::Suspended
+                | vaultscope_db::models::ServiceStatus::Terminated
+        ) {
             return Err(ApiError::BadRequest(
-                "Service is already terminated.".into(),
+                "Suspended or already terminated services cannot be self-deleted. Please contact support.".into(),
             ));
         }
     } else if matches!(
@@ -661,6 +678,18 @@ pub(crate) async fn delete_service(
     ) {
         return Err(ApiError::BadRequest(
             "Cannot delete a running, suspended, or already terminated service.".into(),
+        ));
+    }
+
+    let has_in_progress_job: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM jobs WHERE service_id = $1 AND status = 'in_progress'::job_status)",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await?;
+    if has_in_progress_job {
+        return Err(ApiError::BadRequest(
+            "This service has a provisioning or lifecycle job currently in progress. Please wait for it to finish and try again.".into(),
         ));
     }
 
@@ -924,7 +953,10 @@ pub(crate) async fn uncancel_service(
 }
 
 async fn send_cancellation_email(state: &AppState, email_to: &str, service_name: &str, effective_date: &str) {
-    let smtp_host = state.config.smtp_host.clone().unwrap_or_else(|| "mail.vaultscope.de".to_string());
+    let Some(smtp_host) = state.config.smtp_relay_host() else {
+        tracing::info!(to = %email_to, service = %service_name, "SMTP_HOST not configured; skipping cancellation email");
+        return;
+    };
     let smtp_user = state.config.smtp_username.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());
     let smtp_pass = state.config.smtp_password.clone().unwrap_or_default();
     let smtp_from = state.config.smtp_from.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());
@@ -939,14 +971,30 @@ async fn send_cancellation_email(state: &AppState, email_to: &str, service_name:
         if let Ok(email) = lettre::Message::builder()
             .from(from_addr)
             .to(to_addr)
-            .subject(subject)
+            .subject(subject.clone())
             .body(body)
         {
             let creds = lettre::transport::smtp::authentication::Credentials::new(smtp_user, smtp_pass);
-            if let Ok(mailer) = lettre::SmtpTransport::relay(&smtp_host) {
+            let sent = if let Ok(mailer) = lettre::SmtpTransport::relay(&smtp_host) {
                 let mailer = mailer.credentials(creds).build();
-                let _ = tokio::task::spawn_blocking(move || lettre::Transport::send(&mailer, &email)).await;
-            }
+                tokio::task::spawn_blocking(move || lettre::Transport::send(&mailer, &email))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+            } else {
+                false
+            };
+            let status = if sent { "sent" } else { "failed" };
+            let _ = sqlx::query(
+                "INSERT INTO email_log (id, recipient, subject, status, sent_at) VALUES ($1, $2, $3, $4, now())",
+            )
+            .bind(Uuid::now_v7())
+            .bind(email_to)
+            .bind(&subject)
+            .bind(status)
+            .execute(&state.db)
+            .await;
         }
     }
 }

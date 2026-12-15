@@ -491,16 +491,32 @@ impl Config {
 
         let base_domain = ocd_domain_base.unwrap_or_else(|| "vaultscope.dev".to_string());
 
-        vaultscope_connectors::ocd_engine::OcdEngine::with_pelican(
+        let (effective_pelican_url, pinned_pelican) = if !pelican_url.is_empty() && !self.dev_mode {
+            match crate::routes::admin::settings::resolve_pinned_external_https_url(&pelican_url).await {
+                Ok((host, addrs)) => (pelican_url, Some((host, addrs))),
+                Err(e) => {
+                    tracing::warn!(url = %pelican_url, error = ?e, "Pelican URL failed external HTTPS/SSRF validation; refusing to connect");
+                    (String::new(), None)
+                }
+            }
+        } else {
+            (pelican_url, None)
+        };
+
+        let mut engine = vaultscope_connectors::ocd_engine::OcdEngine::with_pelican(
             "Frankfurt (DE-FRA1)".to_string(),
             base_domain,
-            pelican_url,
+            effective_pelican_url,
             app_key,
             client_key,
             default_egg_id,
             default_node_id,
         )
-        .with_cloudflare(cf_token, cf_zone_id, cf_target_ip)
+        .with_cloudflare(cf_token, cf_zone_id, cf_target_ip);
+        if let Some((host, addrs)) = pinned_pelican {
+            engine = engine.with_pinned_pelican_addrs(&host, &addrs);
+        }
+        engine
     }
 
     pub async fn ocd_ingress_sync_token(&self, db: Option<&sqlx::PgPool>) -> Option<String> {
@@ -555,14 +571,14 @@ fn validate_encryption_key(key: &str) {
     let weak_keys = [
         "dev", "test", "secret", "password", "changeme", "localhost",
         "development", "testing", "mysecret", "key", "encryption",
-        "12345", "qwerty", "admin", "root", "demo",
+        "12345", "qwerty", "admin", "root", "demo", "placeholder", "example",
     ];
 
     let is_prod = env::var("ENVIRONMENT").unwrap_or_default() == "production";
     let key_lower = key.to_lowercase();
     if is_prod {
         for weak in &weak_keys {
-            if key_lower.contains(weak) && key.len() < 64 {
+            if key_lower.contains(weak) {
                 panic!(
                     "ENCRYPTION_KEY appears to be a weak development key containing '{}'. \
                      Use a cryptographically secure random key. \
@@ -583,6 +599,17 @@ fn validate_encryption_key(key: &str) {
              Generate one with: openssl rand -hex 32",
             unique_chars.len()
         );
+    }
+    let trimmed_key = key.trim();
+    let is_64_hex = trimmed_key.len() == 64 && trimmed_key.bytes().all(|b| b.is_ascii_hexdigit());
+    if !is_64_hex {
+        let prefix_unique: std::collections::HashSet<u8> = key.as_bytes().iter().take(32).copied().collect();
+        if prefix_unique.len() < 8 {
+            panic!(
+                "ENCRYPTION_KEY first 32 bytes have insufficient entropy (only {} unique bytes). Generate a secure 64-hex key with: openssl rand -hex 32",
+                prefix_unique.len()
+            );
+        }
     }
 
     #[cfg(not(debug_assertions))]

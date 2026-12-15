@@ -270,7 +270,158 @@ impl BillingRunner {
         Ok(())
     }
 
+    /// Suspends running services and active OCD domain add-ons whose renewal invoices are
+    /// overdue past the grace period, independent of `next_due <= now()` (since `next_due`
+    /// advances when a renewal invoice is issued).
+    pub async fn process_overdue_suspensions(&self) -> Result<(), sqlx::Error> {
+        let policy = SuspensionPolicy::load(&self.pool).await;
+        if policy.auto_suspend {
+            #[derive(sqlx::FromRow)]
+            struct OverdueServiceRow {
+                id: Uuid,
+                customer_id: Uuid,
+                provider_resource_id: String,
+                provider: String,
+            }
+
+            let mut seen: HashSet<Uuid> = HashSet::new();
+            loop {
+                let mut tx = self.pool.begin().await?;
+                let skip_ids: Vec<Uuid> = seen.iter().copied().collect();
+                let candidate: Option<OverdueServiceRow> = sqlx::query_as(
+                    r#"
+                    SELECT s.id, s.customer_id, s.provider_resource_id, p.provider
+                    FROM services s
+                    JOIN products p ON s.product_id = p.id
+                    WHERE s.status = 'running'::service_status
+                      AND NOT (s.id = ANY($1))
+                      AND EXISTS (
+                          SELECT 1
+                          FROM invoice_line_items ili
+                          JOIN invoices i ON i.id = ili.invoice_id
+                          WHERE ili.service_id = s.id
+                            AND i.status = 'overdue'::invoice_status
+                            AND i.due_date < CURRENT_DATE - $2::int
+                      )
+                    ORDER BY s.id ASC
+                    LIMIT 1
+                    FOR UPDATE OF s SKIP LOCKED
+                    "#,
+                )
+                .bind(&skip_ids)
+                .bind(policy.grace_days)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                let Some(row) = candidate else {
+                    let _ = tx.rollback().await;
+                    break;
+                };
+                seen.insert(row.id);
+
+                // Re-lock the overdue invoice row so concurrent payment marking it paid serializes cleanly.
+                let still_overdue: Option<Uuid> = sqlx::query_scalar(
+                    r#"
+                    SELECT i.id
+                    FROM invoice_line_items ili
+                    JOIN invoices i ON i.id = ili.invoice_id
+                    WHERE ili.service_id = $1
+                      AND i.status = 'overdue'::invoice_status
+                      AND i.due_date < CURRENT_DATE - $2::int
+                    LIMIT 1
+                    FOR UPDATE OF i
+                    "#,
+                )
+                .bind(row.id)
+                .bind(policy.grace_days)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+                if still_overdue.is_none() {
+                    let _ = tx.rollback().await;
+                    continue;
+                }
+
+                tracing::warn!(
+                    grace_days = policy.grace_days,
+                    "service {} has an overdue invoice past grace period; suspending immediately",
+                    row.id
+                );
+                sqlx::query(
+                    "UPDATE services SET status = 'suspended'::service_status, suspended_for_nonpayment = true, updated_at = now() WHERE id = $1",
+                )
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
+
+                if !row.provider_resource_id.is_empty() {
+                    let stop_already_queued: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT EXISTS (
+                            SELECT 1 FROM jobs
+                            WHERE service_id = $1
+                              AND task = 'power_action'
+                              AND COALESCE(request_payload->>'action', '') = 'stop'
+                              AND status IN ('queued'::job_status, 'in_progress'::job_status)
+                        )
+                        "#,
+                    )
+                    .bind(row.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+
+                    if !stop_already_queued {
+                        let job_id = Uuid::now_v7();
+                        let stop_payload = serde_json::json!({
+                            "resource_id": row.provider_resource_id,
+                            "action": "stop",
+                        });
+                        sqlx::query(
+                            r#"
+                            INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
+                            VALUES ($1, 'power_action', $2, $3, $4, $5, now())
+                            "#,
+                        )
+                        .bind(job_id)
+                        .bind(&row.provider)
+                        .bind(row.customer_id)
+                        .bind(row.id)
+                        .bind(stop_payload)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+
+                tx.commit().await?;
+            }
+        }
+
+        // Also suspend active OCD domain add-ons with overdue unpaid add-on invoices
+        // independent of `next_due`.
+        sqlx::query(
+            r#"
+            UPDATE ocd_domain_addons a
+            SET status = 'suspended', updated_at = now()
+            WHERE a.status = 'active'
+              AND EXISTS (
+                  SELECT 1 FROM invoices i
+                  WHERE i.customer_id = a.customer_id
+                    AND i.status = 'overdue'::invoice_status
+                    AND i.due_date < CURRENT_DATE - $1::int
+                    AND i.notes LIKE '%OCD Domain & Subdomain Add-On%'
+              )
+            "#,
+        )
+        .bind(policy.grace_days)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
     pub async fn process_renewals(&self) -> Result<(), sqlx::Error> {
+        self.process_overdue_suspensions().await?;
+
         let mut seen_ids: HashSet<Uuid> = HashSet::new();
         let policy = SuspensionPolicy::load(&self.pool).await;
 

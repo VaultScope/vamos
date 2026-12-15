@@ -767,6 +767,7 @@ pub struct OcdGroupWithServices {
 pub(crate) async fn list_groups(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Vec<OcdGroupWithServices>>, ApiError> {
     let groups: Vec<OcdGroup> = sqlx::query_as(
         "SELECT * FROM ocd_groups WHERE customer_id = $1 ORDER BY created_at ASC",
@@ -774,6 +775,11 @@ pub(crate) async fn list_groups(
     .bind(auth.0.sub)
     .fetch_all(&state.db)
     .await?;
+
+    let should_redact_env = crate::auth::is_impersonated_session(&auth.0)
+        || api_key.as_ref().is_some_and(|axum::Extension(key)| {
+            !crate::auth::permissions::expand_grants(&key.scopes).contains("ocd:manage")
+        });
 
     let services: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, ocd_group_id FROM services WHERE customer_id = $1 AND status != 'terminated'::service_status",
@@ -791,7 +797,10 @@ pub(crate) async fn list_groups(
 
     let out = groups
         .into_iter()
-        .map(|g| {
+        .map(|mut g| {
+            if should_redact_env {
+                crate::auth::permissions::redact_ocd_group_shared_env(&mut g.shared_env);
+            }
             let member_ids: Vec<Uuid> = services
                 .iter()
                 .filter_map(|(sid, gid)| if *gid == Some(g.id) { Some(*sid) } else { None })
@@ -838,6 +847,11 @@ pub(crate) async fn create_group(
     if name.is_empty() || name.len() > 80 {
         return Err(ApiError::BadRequest("Group name must be 1..80 characters".into()));
     }
+    let sanitized_shared_env = Value::Object(sanitize_ocd_order_env(
+        payload.shared_env.as_ref(),
+        None,
+        true,
+    )?);
     let base_slug = sanitize_compose_identifier(name, "ocd-group");
     let short_suffix = vaultscope_common::crypto::generate_random_secret(6).to_ascii_lowercase();
     let slug = format!("{}-{}", base_slug, short_suffix);
@@ -871,7 +885,7 @@ pub(crate) async fn create_group(
     .bind(&network_name)
     .bind(&target_type)
     .bind(payload.target_node_id)
-    .bind(payload.shared_env.unwrap_or_else(|| json!({})))
+    .bind(sanitized_shared_env)
     .fetch_one(&state.db)
     .await?;
 
@@ -929,6 +943,11 @@ pub(crate) async fn update_group(
     Path(id): Path<Uuid>,
     Json(payload): Json<UpdateGroupPayload>,
 ) -> Result<Json<OcdGroup>, ApiError> {
+    let sanitized_shared_env = match payload.shared_env.as_ref() {
+        Some(v) => Some(Value::Object(sanitize_ocd_order_env(Some(v), None, true)?)),
+        None => None,
+    };
+
     let mut resolved_target_type: Option<String> = None;
     if let Some(node_id) = payload.target_node_id {
         let node: Option<OcdTargetNode> = sqlx::query_as(
@@ -958,7 +977,7 @@ pub(crate) async fn update_group(
     .bind(payload.name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
     .bind(payload.description.as_deref())
     .bind(payload.target_node_id)
-    .bind(payload.shared_env)
+    .bind(sanitized_shared_env)
     .bind(id)
     .bind(auth.0.sub)
     .bind(resolved_target_type)
@@ -1203,6 +1222,45 @@ pub(crate) async fn create_target_node(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ApiError::BadRequest("Host IP or hostname is required for external VPS targets".into()))?;
+        if raw_ip.len() > 253 || raw_ip.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return Err(ApiError::BadRequest("Invalid host IP or hostname.".into()));
+        }
+        if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+            let is_private_or_special = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || v4.is_multicast()
+                        || v4.is_broadcast()
+                }
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_loopback()
+                        || v6.is_unspecified()
+                        || v6.is_multicast()
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                        || (v6.segments()[0] & 0xffc0) == 0xfe80
+                }
+            };
+            if is_private_or_special {
+                return Err(ApiError::BadRequest(
+                    "External target node host must be a publicly routable IP address or hostname.".into(),
+                ));
+            }
+        } else {
+            let host_lower = raw_ip.to_ascii_lowercase();
+            if host_lower == "localhost"
+                || host_lower.ends_with(".localhost")
+                || host_lower.ends_with(".local")
+                || host_lower.ends_with(".internal")
+                || validate_fqdn(&host_lower).is_err()
+            {
+                return Err(ApiError::BadRequest(
+                    "External target node host must be a valid public IP address or FQDN.".into(),
+                ));
+            }
+        }
         let ntype = payload
             .node_type
             .as_deref()
@@ -1620,6 +1678,9 @@ pub(crate) async fn list_migrations(
     auth: AuthCustomer,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<OcdMigration>>, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
     let migrations: Vec<OcdMigration> = sqlx::query_as(
         "SELECT * FROM ocd_migrations WHERE customer_id = $1 ORDER BY created_at DESC LIMIT 25",
     )
@@ -1642,6 +1703,9 @@ pub(crate) async fn get_migration(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<OcdMigration>, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
     let mig: OcdMigration = sqlx::query_as(
         "SELECT * FROM ocd_migrations WHERE id = $1 AND customer_id = $2",
     )
@@ -1786,29 +1850,42 @@ pub(crate) async fn update_instance_env(
         None => None,
     };
 
+    let mut partner_locked_egg_uuid: Option<String> = None;
     if let Some(pid) = existing.partner_id {
-        let locked_slug: Option<String> = sqlx::query_scalar(
-            "SELECT ocd_template_slug FROM partners WHERE id = $1",
+        let partner_lock: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT ocd_template_slug, ocd_egg_uuid FROM partners WHERE id = $1",
         )
         .bind(pid)
         .fetch_optional(&state.db)
-        .await?
-        .flatten();
+        .await?;
 
-        if let Some(ref locked) = locked_slug {
-            let locked_lower = locked.trim().to_ascii_lowercase();
-            if !locked_lower.is_empty() {
-                if payload.custom_compose_yaml.is_some() {
-                    return Err(ApiError::BadRequest(
-                        "Custom compose YAML is not permitted for partner-locked container plans.".into(),
-                    ));
-                }
-                if let Some(ref req_slug) = normalized_requested_slug {
-                    if req_slug != &locked_lower {
+        if let Some((locked_slug, locked_egg)) = partner_lock {
+            if let Some(ref locked) = locked_slug {
+                let locked_lower = locked.trim().to_ascii_lowercase();
+                if !locked_lower.is_empty() {
+                    if payload.custom_compose_yaml.is_some() {
                         return Err(ApiError::BadRequest(
-                            "This partner campaign is locked to its assigned OCD application.".into(),
+                            "Custom compose YAML is not permitted for partner-locked container plans.".into(),
                         ));
                     }
+                    if let Some(ref req_slug) = normalized_requested_slug {
+                        if req_slug != &locked_lower {
+                            return Err(ApiError::BadRequest(
+                                "This partner campaign is locked to its assigned OCD application.".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(egg) = locked_egg {
+                let egg_trimmed = egg.trim().to_ascii_lowercase();
+                if !egg_trimmed.is_empty() {
+                    if payload.custom_compose_yaml.is_some() {
+                        return Err(ApiError::BadRequest(
+                            "Custom compose YAML is not permitted for partner-locked container plans.".into(),
+                        ));
+                    }
+                    partner_locked_egg_uuid = Some(egg_trimmed);
                 }
             }
         }
@@ -1837,6 +1914,9 @@ pub(crate) async fn update_instance_env(
         ));
     }
 
+    let current_slug = existing.ocd_template_slug.as_deref().map(|s| s.trim().to_ascii_lowercase());
+    let switching_app = normalized_requested_slug.is_some() && normalized_requested_slug != current_slug;
+
     let active_template: Option<OcdAppTemplate> = match effective_slug.as_deref() {
         Some(slug) if slug != "custom-compose" => {
             let tpl: Option<OcdAppTemplate> =
@@ -1849,6 +1929,19 @@ pub(crate) async fn update_instance_env(
                     "Unknown OCD application template slug.".into(),
                 ));
             };
+            if let Some(ref required_egg) = partner_locked_egg_uuid {
+                let tpl_egg = t
+                    .compose_template
+                    .get("pelican_egg_uuid")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if tpl_egg != *required_egg {
+                    return Err(ApiError::BadRequest(
+                        "This partner campaign is locked to its assigned OCD application.".into(),
+                    ));
+                }
+            }
             if !is_byo_vps && !t.allow_managed_commercial {
                 return Err(ApiError::BadRequest(format!(
                     "Application '{}' is not licensed for managed commercial cloud hosting.",
@@ -1862,6 +1955,31 @@ pub(crate) async fn update_instance_env(
                         t.name, reason
                     )));
                 }
+                if !is_managed_deployable(&t) {
+                    return Err(ApiError::BadRequest(format!(
+                        "Application '{}' is not deployable on managed hosting yet.",
+                        t.name
+                    )));
+                }
+            }
+            if switching_app && slug == crate::routes::storefront::orders::NODVARD_DECK_SLUG {
+                let existing_nodvard: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM services
+                     WHERE customer_id = $1
+                       AND id != $2
+                       AND ocd_template_slug = $3
+                       AND status != 'terminated'::service_status",
+                )
+                .bind(auth.0.sub)
+                .bind(existing.id)
+                .bind(crate::routes::storefront::orders::NODVARD_DECK_SLUG)
+                .fetch_one(&state.db)
+                .await?;
+                if existing_nodvard > 0 {
+                    return Err(ApiError::BadRequest(
+                        "Only one active Nodvard Deck instance is allowed per customer account.".into(),
+                    ));
+                }
             }
             check_product_specs_meet_ocd_template(&product, &t)?;
             Some(t)
@@ -1871,8 +1989,6 @@ pub(crate) async fn update_instance_env(
 
     // Game servers keep the game they were ordered with (its ports, disk and EULA were set up
     // for it), and an app can't be turned into a game: both need a new order.
-    let current_slug = existing.ocd_template_slug.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let switching_app = normalized_requested_slug.is_some() && normalized_requested_slug != current_slug;
     if switching_app
         && (is_game_product(&product) || active_template.as_ref().is_some_and(is_game_template))
     {
@@ -2584,7 +2700,17 @@ pub(crate) async fn create_instance_database(
             "Database name must contain 1..48 alphanumeric or underscore characters".into(),
         ));
     }
-    let remote = payload.remote.as_deref().unwrap_or("%");
+    let remote = payload.remote.as_deref().map(str::trim).unwrap_or("%");
+    if remote.is_empty()
+        || remote.len() > 255
+        || !remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b':' | b'/' | b'%' | b'_' | b'-'))
+    {
+        return Err(ApiError::BadRequest(
+            "Invalid remote access host pattern. Use '%', an IP address, CIDR, or hostname.".into(),
+        ));
+    }
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
@@ -2662,11 +2788,21 @@ pub(crate) async fn reset_instance_database_password(
     State(state): State<AppState>,
     Path((id, db_id)): Path<(Uuid, i64)>,
 ) -> Result<Json<Value>, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
     let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
 
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
         if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
+            let owned_dbs = engine.list_server_databases(pid).await.map_err(|e| {
+                tracing::error!("Pelican database lookup failed for {}/{}: {}", id, db_id, e);
+                ApiError::Internal("Failed to verify container database ownership".into())
+            })?;
+            if !owned_dbs.iter().any(|d| d.id == db_id) {
+                return Err(ApiError::NotFound("Container database not found".into()));
+            }
             engine
                 .reset_server_database_password(pid, db_id)
                 .await
@@ -2700,6 +2836,13 @@ pub(crate) async fn delete_instance_database(
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     if engine.is_live_pelican() {
         if let Some(pid) = engine.parse_pelican_server_id(&srv.provider_resource_id) {
+            let owned_dbs = engine.list_server_databases(pid).await.map_err(|e| {
+                tracing::error!("Pelican database lookup failed for {}/{}: {}", id, db_id, e);
+                ApiError::Internal("Failed to verify container database ownership".into())
+            })?;
+            if !owned_dbs.iter().any(|d| d.id == db_id) {
+                return Err(ApiError::NotFound("Container database not found".into()));
+            }
             engine
                 .delete_server_database(pid, db_id)
                 .await
@@ -3144,6 +3287,28 @@ pub(crate) async fn activate_ocd_domain_addon(
     .bind(auth.0.sub)
     .fetch_optional(&mut *tx)
     .await?;
+
+    if existing
+        .as_ref()
+        .is_some_and(|a| a.status.eq_ignore_ascii_case("suspended"))
+    {
+        let has_unpaid_addon_invoice: bool = sqlx::query_scalar(
+            r#"SELECT EXISTS(
+                   SELECT 1 FROM invoices
+                   WHERE customer_id = $1
+                     AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)
+                     AND notes LIKE '%OCD Domain & Subdomain Add-On%'
+               )"#,
+        )
+        .bind(auth.0.sub)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_unpaid_addon_invoice {
+            return Err(ApiError::BadRequest(
+                "Your Domain Add-On is suspended due to an unpaid invoice. Please pay the open invoice in Billing to reactivate it.".into(),
+            ));
+        }
+    }
 
     let was_already_active_and_current = existing.as_ref().is_some_and(|a| {
         a.status.eq_ignore_ascii_case("active") && a.next_due > now_utc
@@ -3845,6 +4010,22 @@ pub(crate) async fn verify_ocd_domain(
         })));
     }
 
+    let mut tx = state.db.begin().await?;
+
+    if dom.domain_type == "custom_domain" {
+        sqlx::query(
+            "DELETE FROM ocd_domains
+             WHERE lower(domain) = lower($1)
+               AND id != $2
+               AND domain_type = 'custom_domain'
+               AND dns_verified = false",
+        )
+        .bind(&dom.domain)
+        .bind(dom.id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     let updated: OcdDomain = sqlx::query_as(
         r#"UPDATE ocd_domains
            SET dns_verified = true,
@@ -3864,8 +4045,18 @@ pub(crate) async fn verify_ocd_domain(
     .bind(game.as_ref().map(|g| g.port))
     .bind(game.as_ref().map(|g| format!("{}:{}", g.ip, g.port)))
     .bind(game.as_ref().and_then(|g| g.srv_service.clone()))
-    .fetch_one(&state.db)
-    .await?;
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if crate::routes::storefront::orders::is_unique_violation(&e) {
+            ApiError::BadRequest(format!(
+                "Domain '{}' is already verified on another account.",
+                dom.domain
+            ))
+        } else {
+            ApiError::from(e)
+        }
+    })?;
 
     if payload.set_as_primary_hostname.unwrap_or(true) {
         sqlx::query(
@@ -3874,9 +4065,11 @@ pub(crate) async fn verify_ocd_domain(
         .bind(&updated.domain)
         .bind(updated.service_id)
         .bind(auth.0.sub)
-        .execute(&state.db)
+        .execute(&mut *tx)
         .await?;
     }
+
+    tx.commit().await?;
 
     Ok(Json(json!({
         "verified": true,

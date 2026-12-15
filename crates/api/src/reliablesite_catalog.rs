@@ -112,6 +112,8 @@ pub fn parse_live_fx_rate_json(body: &serde_json::Value) -> Option<Decimal> {
 
 pub async fn fetch_live_usd_to_eur_from_urls(urls: &[&str]) -> Option<Decimal> {
     let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(1000))
         .timeout(Duration::from_millis(1500))
         .user_agent("VaultScope-Billing/1.0")
         .build()

@@ -425,14 +425,17 @@ pub(crate) async fn pelican_status(
                 "servers_count": srv_list.len(),
             })))
         }
-        Err(e) => Ok(Json(json!({
-            "configured": true,
-            "connected": false,
-            "pelican_url": engine.pelican_url,
-            "default_egg_id": engine.default_egg_id,
-            "default_node_id": engine.default_node_id,
-            "error": e.to_string(),
-        }))),
+        Err(e) => {
+            tracing::warn!(error = %e, "Pelican status check failed");
+            Ok(Json(json!({
+                "configured": true,
+                "connected": false,
+                "pelican_url": engine.pelican_url,
+                "default_egg_id": engine.default_egg_id,
+                "default_node_id": engine.default_node_id,
+                "error": "Could not connect to Pelican Panel.",
+            })))
+        }
     }
 }
 
@@ -473,7 +476,10 @@ pub(crate) async fn pelican_import_egg(
     let imported = engine
         .import_egg(&payload)
         .await
-        .map_err(|e| ApiError::BadRequest(format!("Pelican Egg import failed: {e}")))?;
+        .map_err(|e| {
+            tracing::warn!(egg = %egg_name, error = %e, "Pelican Egg import failed");
+            ApiError::Connector(e)
+        })?;
     crate::activity::spawn_record(
         state.db.clone(),
         Some(auth.0.sub),

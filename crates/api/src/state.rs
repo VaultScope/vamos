@@ -57,6 +57,22 @@ pub struct AppState {
     pub impersonation_codes: ImpersonationCodeStore,
 }
 
+/// Builds a deterministic `CsrfConfig` derived from `JWT_SECRET` so CSRF cookies survive
+/// process restarts and work consistently across multiple API replicas.
+pub fn derive_csrf_config(config: &Config) -> axum_csrf::CsrfConfig {
+    use sha2::{Digest, Sha256};
+
+    let h1 = Sha256::digest(format!("vaultscope:csrf:v1:1:{}", config.jwt_secret).as_bytes());
+    let h2 = Sha256::digest(format!("vaultscope:csrf:v1:2:{}", config.jwt_secret).as_bytes());
+    let mut key_bytes = [0u8; 64];
+    key_bytes[..32].copy_from_slice(&h1);
+    key_bytes[32..].copy_from_slice(&h2);
+
+    axum_csrf::CsrfConfig::default()
+        .with_key(Some(axum_csrf::Key::from(&key_bytes)))
+        .with_secure(!config.dev_mode)
+}
+
 impl axum::extract::FromRef<AppState> for axum_csrf::CsrfConfig {
     fn from_ref(state: &AppState) -> Self {
         state.csrf_config.clone()

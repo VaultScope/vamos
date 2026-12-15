@@ -414,6 +414,15 @@ pub(crate) async fn update(
     .await?
     .ok_or(ApiError::NotFound("customer not found".into()))?;
 
+    if customer.status != vaultscope_db::models::CustomerStatus::Active {
+        let _ = sqlx::query(
+            "UPDATE staff SET auth_version = auth_version + 1, updated_at = now() WHERE external_id = $1",
+        )
+        .bind(format!("customer_{id}"))
+        .execute(&state.db)
+        .await;
+    }
+
     crate::activity::spawn_record(
         state.db.clone(),
         Some(auth.0.sub),
@@ -574,8 +583,6 @@ pub(crate) async fn impersonate_customer(
     );
 
     Ok(Json(serde_json::json!({
-        "token": token,
-        "claims": claims,
         "impersonation_url": impersonation_url,
         "expires_in": 60,
         "customer": {
@@ -683,9 +690,8 @@ pub(crate) async fn mark_email_verified(
     .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
 
     let _ = sqlx::query(
-        "UPDATE staff SET email_verified = true, updated_at = now() WHERE LOWER(email) = LOWER($1) OR external_id = $2",
+        "UPDATE staff SET email_verified = true, updated_at = now() WHERE external_id = $1",
     )
-    .bind(&customer.email)
     .bind(format!("customer_{id}"))
     .execute(&state.db)
     .await;
