@@ -22,7 +22,8 @@ pub(crate) struct DashboardStats {
     total_customers: i64,
     open_tickets: i64,
     pending_jobs: i64,
-    mrr: f64,
+    /// Only for staff who may see billing (`billing.view`); null otherwise.
+    mrr: Option<f64>,
 }
 
 #[utoipa::path(
@@ -39,7 +40,11 @@ pub(crate) async fn stats(
     auth: AuthAdmin,
     State(state): State<AppState>,
 ) -> Result<Json<DashboardStats>, ApiError> {
-    crate::require_permission!(auth, state, "staff.view");
+    // Every staff member sees the counts (the CAMOS dashboard and sidebar load them for all roles);
+    // revenue only for those who may see billing.
+    let can_see_revenue = crate::middleware::rbac::check_permission(&auth, &state, "billing.view")
+        .await
+        .is_ok();
     let (active_services,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM services WHERE status IN ('running', 'pending')")
             .fetch_one(&state.db)
@@ -60,13 +65,15 @@ pub(crate) async fn stats(
             .fetch_one(&state.db)
             .await?;
 
-    let mrr_row: Option<(rust_decimal::Decimal,)> =
-        sqlx::query_as("SELECT COALESCE(SUM(price), 0) FROM services WHERE status = 'running'")
-            .fetch_optional(&state.db)
-            .await?;
-    let mrr = mrr_row
-        .map(|(v,)| v.to_string().parse::<f64>().unwrap_or(0.0))
-        .unwrap_or(0.0);
+    let mrr = if can_see_revenue {
+        let (sum,): (rust_decimal::Decimal,) =
+            sqlx::query_as("SELECT COALESCE(SUM(price), 0) FROM services WHERE status = 'running'")
+                .fetch_one(&state.db)
+                .await?;
+        Some(sum.to_string().parse::<f64>().unwrap_or(0.0))
+    } else {
+        None
+    };
 
     Ok(Json(DashboardStats {
         active_services,
@@ -93,7 +100,7 @@ pub(crate) async fn export_invoices(
 ) -> Result<impl axum::response::IntoResponse, ApiError> {
     crate::require_permission!(auth, state, "invoices.view");
     let invoices: Vec<(uuid::Uuid, String, rust_decimal::Decimal, String)> =
-        sqlx::query_as("SELECT id, invoice_number, total, status FROM invoices")
+        sqlx::query_as("SELECT id, invoice_number, total, status::text FROM invoices ORDER BY created_at")
             .fetch_all(&state.db)
             .await?;
 

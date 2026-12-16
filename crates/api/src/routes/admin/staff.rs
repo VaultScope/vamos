@@ -107,11 +107,43 @@ async fn hash_staff_password(pw: String) -> Result<String, ApiError> {
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list, create_staff))
+        .routes(routes!(directory))
         .routes(routes!(update_staff, delete_staff))
         .routes(routes!(upload_avatar))
         .routes(routes!(me, update_me))
         .routes(routes!(list_roles, create_role))
         .routes(routes!(get_role, update_role, delete_role))
+}
+
+/// A colleague's name, for showing and choosing ticket assignees.
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
+pub(crate) struct StaffDirectoryEntry {
+    id: Uuid,
+    username: String,
+    first_name: String,
+    last_name: String,
+    email: String,
+    avatar_url: String,
+}
+
+#[utoipa::path(
+    get,
+    path = "/directory",
+    tag = "Admin Staff",
+    security(("bearer_auth" = [])),
+    responses((status = 200, description = "Names of all staff members, for any staff member", body = Vec<StaffDirectoryEntry>))
+)]
+pub(crate) async fn directory(
+    _auth: AuthAdmin,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<StaffDirectoryEntry>>, ApiError> {
+    // Support staff assign tickets without `staff.view`, which also exposes roles, logins and MFA.
+    let entries: Vec<StaffDirectoryEntry> = sqlx::query_as(
+        "SELECT id, username, first_name, last_name, email, avatar_url FROM staff ORDER BY first_name, last_name",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    Ok(Json(entries))
 }
 
 #[derive(Serialize, ToSchema)]

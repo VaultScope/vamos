@@ -556,14 +556,21 @@ pub async fn update_order_state(
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(1000).collect());
 
-    let validated_ip = validate_optional_client_ip(payload.ip.as_deref())?;
-
     let mut tx = state.db.begin().await?;
     let current: Service = sqlx::query_as("SELECT * FROM services WHERE id = $1")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::NotFound("Service not found".into()))?;
+
+    // CAMOS sends the IP field back as it was loaded. OCD and game services store `ip:port`, which
+    // is not a bare IP: an unchanged value is not a new assignment, so it is left alone.
+    let new_ip = payload
+        .ip
+        .as_deref()
+        .map(str::trim)
+        .filter(|ip| !ip.is_empty() && *ip != current.ip.trim());
+    let validated_ip = validate_optional_client_ip(new_ip)?;
 
     if order_state == "cancelled" && !current.provider_resource_id.trim().is_empty() {
         return Err(ApiError::BadRequest(

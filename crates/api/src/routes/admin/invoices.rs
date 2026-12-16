@@ -790,42 +790,41 @@ pub(crate) async fn get_comprehensive_stats(
     let revenue = revenue_row.0.unwrap_or_default();
     let profit = revenue - infrastructure_cost;
 
-    // 3. Stripe Balance
+    // 3. Stripe Balance. Payments use the server's STRIPE_SECRET_KEY, so the balance does too
+    // (there is no Stripe secret in `settings`).
     let mut stripe_balance = rust_decimal::Decimal::from(0);
-    if let Ok(Some((key_val,))) = sqlx::query_as::<_, (serde_json::Value,)>(
-        "SELECT value FROM settings WHERE key = 'stripe_secret_key'",
-    )
-    .fetch_optional(&state.db)
-    .await
-    {
-        if let Some(raw_key) = key_val.as_str() {
-            let key = crate::routes::admin::settings::decrypt_setting_secret(
-                &state.config.encryption_key_bytes(),
-                raw_key,
-            );
-            if !key.is_empty() {
-                if let Ok(client) = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .timeout(std::time::Duration::from_secs(10))
-                    .build()
-                {
-                    if let Ok(resp) = client
-                        .get("https://api.stripe.com/v1/balance")
-                        .bearer_auth(&key)
-                        .send()
-                        .await
-                    {
-                        if let Ok(json) = resp.json::<serde_json::Value>().await {
-                            if let Some(available) = json.get("available").and_then(|a| a.as_array()) {
-                                if let Some(first) = available.first() {
-                                    if let Some(amount) = first.get("amount").and_then(|a| a.as_i64()) {
-                                        stripe_balance = rust_decimal::Decimal::new(amount, 2);
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let stripe_key = state
+        .config
+        .stripe_secret_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    if let Some(key) = stripe_key {
+        if let Ok(client) = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .build()
+        {
+            if let Ok(resp) = client
+                .get("https://api.stripe.com/v1/balance")
+                .bearer_auth(key)
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let eur_cents: i64 = json
+                        .get("available")
+                        .and_then(|a| a.as_array())
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter(|e| e.get("currency").and_then(|c| c.as_str()) == Some("eur"))
+                                .filter_map(|e| e.get("amount").and_then(|a| a.as_i64()))
+                                .sum()
+                        })
+                        .unwrap_or(0);
+                    stripe_balance = rust_decimal::Decimal::new(eur_cents, 2);
                 }
             }
         }
