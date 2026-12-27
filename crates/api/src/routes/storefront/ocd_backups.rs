@@ -8,7 +8,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 use vaultscope_connectors::ocd_engine::OcdEngine;
-use vaultscope_connectors::ocd_live::{BackupError, DailyBackup, ServerBackup};
+use vaultscope_connectors::ocd_live::{PanelError, DailyBackup, ServerBackup};
 use vaultscope_db::models::Service;
 
 use super::ocd::{require_running_ocd_service, spawn_start_when_done};
@@ -95,34 +95,35 @@ fn nightly_minute(service: Uuid) -> u32 {
     120 + (service.as_u128() % 180) as u32
 }
 
-fn explain(e: BackupError, what: &str) -> ApiError {
+fn explain(e: PanelError, what: &str) -> ApiError {
     match e {
-        BackupError::NotConfigured => ApiError::BadRequest("Backups aren't available for this server yet.".into()),
-        BackupError::Refused => {
+        PanelError::NotConfigured => ApiError::BadRequest("Backups aren't available for this server yet.".into()),
+        PanelError::Refused => {
             tracing::error!("The panel refused the client API key ({what}): it has to belong to an administrator.");
             ApiError::BadRequest("Backups aren't available right now. Please contact support.".into())
         }
-        BackupError::NotFound => ApiError::NotFound("This backup doesn't exist any more.".into()),
-        BackupError::Busy => ApiError::BadRequest(
+        PanelError::NotFound => ApiError::NotFound("This backup doesn't exist any more.".into()),
+        PanelError::Busy => ApiError::BadRequest(
             "The server is being installed or restored right now. Try again once that is done.".into(),
         ),
-        BackupError::TooSoon { retry_after_seconds } => ApiError::BadRequest(match retry_after_seconds {
+        PanelError::TooSoon { retry_after_seconds } => ApiError::BadRequest(match retry_after_seconds {
             Some(s) if s > 60 => format!("That was too often in a short time. Try again in {} minutes.", s.div_ceil(60)),
             Some(_) => "That was too often in a short time. Try again in a minute.".into(),
             None => "That was too often in a short time. Try again in a few minutes.".into(),
         }),
-        BackupError::LimitReached => {
+        PanelError::LimitReached => {
             ApiError::BadRequest("All backup slots of this server are used. Delete a backup first.".into())
         }
-        BackupError::Panel(e) => {
+        PanelError::Panel(e) => {
             tracing::warn!("Backup request failed ({what}): {e}");
             ApiError::Connector(e)
         }
+        other @ (PanelError::File(_) | PanelError::Offline) => ApiError::Internal(format!("unexpected answer about backups ({what}): {other}")),
     }
 }
 
 /// The customer's own running server and how the panel calls it.
-async fn managed_server(
+pub(crate) async fn managed_server(
     state: &AppState,
     customer: Uuid,
     id: Uuid,
@@ -173,7 +174,7 @@ pub(crate) async fn list_instance_backups(
             daily: daily.unwrap_or_default().into(),
             unavailable: None,
         })),
-        (Err(BackupError::Refused), _) => {
+        (Err(PanelError::Refused), _) => {
             tracing::error!("The panel refused the client API key: it has to belong to an administrator.");
             none("not_set_up")
         }
@@ -370,9 +371,9 @@ mod tests {
             ApiError::BadRequest(m) | ApiError::NotFound(m) => m,
             other => panic!("{other:?}"),
         };
-        assert!(text(BackupError::LimitReached).contains("Delete a backup first"));
-        assert!(text(BackupError::TooSoon { retry_after_seconds: Some(241) }).contains("5 minutes"));
-        assert!(text(BackupError::TooSoon { retry_after_seconds: Some(20) }).contains("in a minute"));
-        assert!(text(BackupError::NotFound).contains("doesn't exist"));
+        assert!(text(PanelError::LimitReached).contains("Delete a backup first"));
+        assert!(text(PanelError::TooSoon { retry_after_seconds: Some(241) }).contains("5 minutes"));
+        assert!(text(PanelError::TooSoon { retry_after_seconds: Some(20) }).contains("in a minute"));
+        assert!(text(PanelError::NotFound).contains("doesn't exist"));
     }
 }

@@ -128,7 +128,7 @@ pub struct DailyBackup {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum BackupError {
+pub enum PanelError {
     #[error("no client API key is set for the panel")]
     NotConfigured,
     #[error("the panel refused the client API key")]
@@ -143,8 +143,20 @@ pub enum BackupError {
     TooSoon { retry_after_seconds: Option<u64> },
     #[error("all backup slots are used")]
     LimitReached,
+    /// The panel can't do this with this file, for example because it is too large to be edited.
+    #[error("not possible with this file: {0}")]
+    File(String),
+    /// Commands reach only a server that runs.
+    #[error("the server is off")]
+    Offline,
     #[error(transparent)]
     Panel(#[from] ConnectorError),
+}
+
+pub(crate) enum ClientBody {
+    Json(Value),
+    /// The contents of a file.
+    Raw(Vec<u8>),
 }
 
 impl OcdEngine {
@@ -256,48 +268,68 @@ impl OcdEngine {
         server_identifier: &str,
         path: &str,
         body: Option<Value>,
-    ) -> Result<Value, BackupError> {
-        let key = self.pelican_client_api_key.as_deref().ok_or(BackupError::NotConfigured)?;
+    ) -> Result<Value, PanelError> {
+        let answer = self.send_client_api(method, server_identifier, path, &[], body.map(ClientBody::Json)).await?;
+        Ok(serde_json::from_slice(&answer).unwrap_or(Value::Null))
+    }
+
+    /// One request to the panel's client API. The answer is given back as it came.
+    pub(crate) async fn send_client_api(
+        &self,
+        method: Method,
+        server_identifier: &str,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<ClientBody>,
+    ) -> Result<Vec<u8>, PanelError> {
+        let key = self.pelican_client_api_key.as_deref().ok_or(PanelError::NotConfigured)?;
         if self.pelican_url.is_empty() {
-            return Err(BackupError::NotConfigured);
+            return Err(PanelError::NotConfigured);
         }
         if server_identifier.is_empty()
             || server_identifier.len() > 64
             || !server_identifier.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(BackupError::NotFound);
+            return Err(PanelError::NotFound);
         }
         let mut req = self
             .client
             .request(method, format!("{}/api/client/servers/{}{}", self.pelican_url, server_identifier, path))
             .header("Accept", "application/json")
             .header("Authorization", format!("Bearer {key}"));
-        if let Some(body) = &body {
-            req = req.json(body);
+        if !query.is_empty() {
+            req = req.query(query);
         }
+        req = match body {
+            Some(ClientBody::Json(value)) => req.json(&value),
+            Some(ClientBody::Raw(bytes)) => req.header("Content-Type", "application/octet-stream").body(bytes),
+            None => req,
+        };
         let resp = req.send().await.map_err(ConnectorError::from)?;
         let status = resp.status();
         let retry_after_seconds =
             resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
-        let text = resp.text().await.map_err(ConnectorError::from)?;
-        let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let bytes = resp.bytes().await.map_err(ConnectorError::from)?;
         if status.is_success() {
-            return Ok(answer);
+            return Ok(bytes.to_vec());
         }
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         let code = answer.pointer("/errors/0/code").and_then(Value::as_str).unwrap_or("");
         let detail = answer.pointer("/errors/0/detail").and_then(Value::as_str).unwrap_or("");
         Err(match status {
-            StatusCode::NOT_FOUND => BackupError::NotFound,
-            StatusCode::CONFLICT => BackupError::Busy,
-            StatusCode::TOO_MANY_REQUESTS => BackupError::TooSoon { retry_after_seconds },
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => BackupError::Refused,
-            _ if code.contains("TooManyBackups") => BackupError::LimitReached,
-            _ => BackupError::Panel(ConnectorError::Api(format!("panel answered {status} ({code}): {detail}"))),
+            StatusCode::NOT_FOUND => PanelError::NotFound,
+            StatusCode::CONFLICT => PanelError::Busy,
+            StatusCode::TOO_MANY_REQUESTS => PanelError::TooSoon { retry_after_seconds },
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => PanelError::Refused,
+            _ if code.contains("TooManyBackups") => PanelError::LimitReached,
+            StatusCode::BAD_GATEWAY if path == "/command" => PanelError::Offline,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY if path.starts_with("/files") => PanelError::File(detail.to_string()),
+            _ => PanelError::Panel(ConnectorError::Api(format!("panel answered {status} ({code}): {detail}"))),
         })
     }
 
     /// All backups of a server, newest first.
-    pub async fn list_backups(&self, server_identifier: &str) -> Result<Vec<ServerBackup>, BackupError> {
+    pub async fn list_backups(&self, server_identifier: &str) -> Result<Vec<ServerBackup>, PanelError> {
         let mut all: Vec<ServerBackup> = Vec::new();
         for page in 1..=10 {
             let answer = self
@@ -319,17 +351,17 @@ impl OcdEngine {
     }
 
     /// Starts a backup. It is made in the background: `completed_at` is set once it is done.
-    pub async fn create_backup(&self, server_identifier: &str, name: Option<&str>) -> Result<ServerBackup, BackupError> {
+    pub async fn create_backup(&self, server_identifier: &str, name: Option<&str>) -> Result<ServerBackup, PanelError> {
         let answer = self
             .ask_client_api(Method::POST, server_identifier, "/backups", Some(json!({ "name": name, "is_locked": false })))
             .await?;
         serde_json::from_value(answer.get("attributes").cloned().unwrap_or_default())
-            .map_err(|e| BackupError::Panel(ConnectorError::Api(format!("unreadable backup from the panel: {e}"))))
+            .map_err(|e| PanelError::Panel(ConnectorError::Api(format!("unreadable backup from the panel: {e}"))))
     }
 
     /// Puts the files of a backup back. The panel stops the server for it and leaves it stopped.
     /// With `replace_all`, files that are not in the backup are deleted.
-    pub async fn restore_backup(&self, server_identifier: &str, backup: Uuid, replace_all: bool) -> Result<(), BackupError> {
+    pub async fn restore_backup(&self, server_identifier: &str, backup: Uuid, replace_all: bool) -> Result<(), PanelError> {
         self.ask_client_api(
             Method::POST,
             server_identifier,
@@ -340,12 +372,12 @@ impl OcdEngine {
         .map(|_| ())
     }
 
-    pub async fn delete_backup(&self, server_identifier: &str, backup: Uuid) -> Result<(), BackupError> {
+    pub async fn delete_backup(&self, server_identifier: &str, backup: Uuid) -> Result<(), PanelError> {
         self.ask_client_api(Method::DELETE, server_identifier, &format!("/backups/{backup}"), None).await.map(|_| ())
     }
 
     /// The daily backup of a server, if it was switched on.
-    pub async fn daily_backup(&self, server_identifier: &str) -> Result<Option<DailyBackup>, BackupError> {
+    pub async fn daily_backup(&self, server_identifier: &str) -> Result<Option<DailyBackup>, PanelError> {
         let answer = self.ask_client_api(Method::GET, server_identifier, "/schedules", None).await?;
         Ok(answer
             .get("data")
@@ -369,7 +401,7 @@ impl OcdEngine {
 
     /// Switches the daily backup on, at `minute` of the day (Europe/Berlin), or off. When all slots
     /// are used, the panel deletes the oldest backup that isn't locked before it makes the new one.
-    pub async fn set_daily_backup(&self, server_identifier: &str, minute: Option<u32>) -> Result<(), BackupError> {
+    pub async fn set_daily_backup(&self, server_identifier: &str, minute: Option<u32>) -> Result<(), PanelError> {
         // Also one without its task: what is left of a failed attempt.
         let answer = self.ask_client_api(Method::GET, server_identifier, "/schedules", None).await?;
         let old = answer.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -396,7 +428,7 @@ impl OcdEngine {
         let id = made
             .pointer("/attributes/id")
             .and_then(Value::as_i64)
-            .ok_or_else(|| BackupError::Panel(ConnectorError::Api("unreadable schedule from the panel".into())))?;
+            .ok_or_else(|| PanelError::Panel(ConnectorError::Api("unreadable schedule from the panel".into())))?;
         let task = json!({ "action": "backup", "payload": "", "time_offset": 0, "continue_on_failure": false });
         if let Err(e) =
             self.ask_client_api(Method::POST, server_identifier, &format!("/schedules/{id}/tasks"), Some(task)).await
@@ -408,7 +440,7 @@ impl OcdEngine {
     }
 
     /// A download address for a finished backup. It works once and only for some minutes.
-    pub async fn backup_download_url(&self, server_identifier: &str, backup: Uuid) -> Result<String, BackupError> {
+    pub async fn backup_download_url(&self, server_identifier: &str, backup: Uuid) -> Result<String, PanelError> {
         let answer = self
             .ask_client_api(Method::GET, server_identifier, &format!("/backups/{backup}/download"), None)
             .await?;
@@ -417,7 +449,7 @@ impl OcdEngine {
             .and_then(Value::as_str)
             .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
             .map(str::to_string)
-            .ok_or_else(|| BackupError::Panel(ConnectorError::Api("no download address from the panel".into())))
+            .ok_or_else(|| PanelError::Panel(ConnectorError::Api("no download address from the panel".into())))
     }
 }
 
@@ -615,13 +647,13 @@ mod tests {
     #[tokio::test]
     async fn the_panels_refusals_are_told_apart() {
         let (engine, _) = panel("node-token").await;
-        assert!(matches!(engine.create_backup("full0000", None).await, Err(BackupError::LimitReached)));
-        assert!(matches!(engine.create_backup("fast0000", None).await, Err(BackupError::TooSoon { retry_after_seconds: Some(240) })));
-        assert!(matches!(engine.create_backup("busy0000", None).await, Err(BackupError::Busy)));
-        assert!(matches!(engine.create_backup("deny0000", None).await, Err(BackupError::Refused)));
-        assert!(matches!(engine.create_backup("../users", None).await, Err(BackupError::NotFound)));
+        assert!(matches!(engine.create_backup("full0000", None).await, Err(PanelError::LimitReached)));
+        assert!(matches!(engine.create_backup("fast0000", None).await, Err(PanelError::TooSoon { retry_after_seconds: Some(240) })));
+        assert!(matches!(engine.create_backup("busy0000", None).await, Err(PanelError::Busy)));
+        assert!(matches!(engine.create_backup("deny0000", None).await, Err(PanelError::Refused)));
+        assert!(matches!(engine.create_backup("../users", None).await, Err(PanelError::NotFound)));
         let without_key = OcdEngine::with_pelican("FSN1".into(), "vaultscope.dev".into(), "http://127.0.0.1:9".into(), Some("k".into()), None, 1, None);
         assert!(!without_key.can_manage_backups());
-        assert!(matches!(without_key.list_backups("1a2b3c4d").await, Err(BackupError::NotConfigured)));
+        assert!(matches!(without_key.list_backups("1a2b3c4d").await, Err(PanelError::NotConfigured)));
     }
 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::{Duration, Utc};
@@ -258,6 +259,52 @@ fn database() -> Value {
     } })
 }
 
+/// A folder with files, as the panel's client API shows it.
+fn files() -> Router {
+    type Files = Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+    let kept: Files = Arc::new(std::sync::Mutex::new([("/.env".to_string(), b"KEY=1".to_vec()), ("/logo.png".to_string(), vec![0xff, 0xd8, 0])].into()));
+    let answer = move |axum::extract::Path((_, what)): axum::extract::Path<(String, String)>,
+                       axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+                       body: axum::body::Bytes| {
+        let kept = kept.clone();
+        async move {
+            let mut kept = kept.lock().unwrap();
+            let json: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let of = |name: &str| q.get(name).cloned().unwrap_or_default();
+            match what.as_str() {
+                "list" if of("directory") == "/" => {
+                    let mut data = vec![json!({ "attributes": { "name": "world", "size": 4096, "is_file": false, "is_symlink": false, "mimetype": "inode/directory", "modified_at": "2026-12-01T10:00:00+00:00" } })];
+                    data.extend(kept.iter().rev().map(|(path, content)| json!({ "attributes": {
+                        "name": path.trim_start_matches('/'), "size": content.len(), "is_file": true, "is_symlink": false,
+                        "mimetype": if path.ends_with(".png") { "image/png" } else { "text/plain; charset=utf-8" }, "modified_at": "2026-12-01T10:00:00+00:00"
+                    } })));
+                    axum::Json(json!({ "data": data })).into_response()
+                }
+                "contents" => kept.get(&of("file")).map_or(StatusCode::NOT_FOUND.into_response(), |c| c.clone().into_response()),
+                "write" => {
+                    kept.insert(of("file"), body.to_vec());
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                "delete" => {
+                    for name in json["files"].as_array().unwrap() {
+                        kept.remove(&format!("/{}", name.as_str().unwrap()));
+                    }
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                "decompress" => (StatusCode::BAD_REQUEST, axum::Json(json!({ "errors": [{ "code": "DaemonFileSystemException", "detail": "unknown archive /var/lib/pelican/x" }] }))).into_response(),
+                "download" => axum::Json(json!({ "attributes": { "url": "https://node.example.net/download/file?token=1" } })).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    };
+    let command = |body: axum::Json<Value>| async move {
+        if body["command"] == "list" { StatusCode::NO_CONTENT } else { StatusCode::BAD_GATEWAY }
+    };
+    Router::new()
+        .route("/api/client/servers/{server}/files/{what}", axum::routing::any(answer))
+        .route("/api/client/servers/{server}/command", post(command))
+}
+
 async fn panel(ident: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -325,6 +372,7 @@ async fn panel(ident: String) -> String {
                 axum::Json(db)
             }),
         );
+    let app = app.merge(files());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://127.0.0.1:{port}")
 }
@@ -582,6 +630,65 @@ async fn with_panel(ident: &str) -> AppState {
     state.config = Arc::new(config);
     sqlx::query("DELETE FROM settings WHERE key LIKE 'pelican%'").execute(&state.db).await.unwrap();
     state
+}
+
+#[tokio::test]
+async fn files_are_listed_read_saved_and_deleted_by_their_owner_only() {
+    let ident = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let state = with_panel(&ident).await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (owner, tok) = customer(&state).await;
+    let (_, stranger) = customer(&state).await;
+    let id = service(&state, owner, &format!("pelican-41:{ident}")).await;
+    let base = format!("/api/storefront/ocd/instances/{id}");
+
+    let (status, list) = send(&app, &tok, "GET", &format!("{base}/files"), None).await;
+    assert_eq!((status, &list["directory"], &list["unavailable"]), (StatusCode::OK, &json!("/"), &Value::Null), "{list}");
+    let shown: Vec<_> = list["files"].as_array().unwrap().iter().map(|f| (f["name"].as_str().unwrap(), f["folder"] == true, f["editable"] == true)).collect();
+    assert_eq!(shown, [("world", true, false), (".env", false, true), ("logo.png", false, false)]);
+
+    let content = |path: &str| format!("{base}/files/content?path={path}");
+    let (status, file) = send(&app, &tok, "GET", &content("/.env"), None).await;
+    assert_eq!((status, &file["text"]), (StatusCode::OK, &json!("KEY=1")));
+    // The body is the file, whatever its type says.
+    let (status, _) = send(&app, &tok, "PUT", &content("config%2Fa%20b.json"), Some(json!({ "a": 1 }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "GET", &content("/config/a%20b.json"), None).await.1["text"], "{\"a\":1}");
+
+    for (path, expected) in [("/logo.png", "text file"), ("..%2Fetc%2Fpasswd", "path on this server"), ("/", "Name a file")] {
+        let (status, no) = send(&app, &tok, "GET", &content(path), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(no["error"].as_str().unwrap().contains(expected), "{path}: {no}");
+    }
+    assert_eq!(send(&app, &tok, "GET", &content("/gone"), None).await.0, StatusCode::NOT_FOUND);
+    // What the node says can hold its own paths, so it stays here.
+    let (status, no) = send(&app, &tok, "POST", &format!("{base}/files/extract"), Some(json!({ "name": "x.zip" }))).await;
+    assert_eq!((status, no.to_string().contains("/var/lib")), (StatusCode::BAD_REQUEST, false), "{no}");
+
+    let (status, link) = send(&app, &tok, "POST", &format!("{base}/files/download-link"), Some(json!({ "path": "/.env" }))).await;
+    assert_eq!((status, link["url"].as_str()), (StatusCode::OK, Some("https://node.example.net/download/file?token=1")));
+
+    let delete = format!("{base}/files/delete");
+    assert_eq!(send(&app, &tok, "POST", &delete, Some(json!({ "names": ["../x"] }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, &tok, "POST", &delete, Some(json!({ "names": [".env"] }))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "GET", &content("/.env"), None).await.0, StatusCode::NOT_FOUND);
+
+    let command = format!("{base}/command");
+    assert_eq!(send(&app, &tok, "POST", &command, Some(json!({ "command": " list " }))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "POST", &command, Some(json!({ "command": "a\nb" }))).await.0, StatusCode::BAD_REQUEST);
+    let (status, off) = send(&app, &tok, "POST", &command, Some(json!({ "command": "say hi" }))).await;
+    assert_eq!((status, off["error"].as_str().unwrap().contains("The server is off")), (StatusCode::BAD_REQUEST, true), "{off}");
+
+    for (method, path, body) in [
+        ("GET", "files".to_string(), None),
+        ("GET", "files/content?path=/logo.png".into(), None),
+        ("PUT", "files/content?path=/logo.png".into(), Some(json!({}))),
+        ("POST", "files/delete".into(), Some(json!({ "names": ["logo.png"] }))),
+        ("POST", "files/download-link".into(), Some(json!({ "path": "/logo.png" }))),
+        ("POST", "command".into(), Some(json!({ "command": "list" }))),
+    ] {
+        assert_eq!(send(&app, &stranger, method, &format!("{base}/{path}"), body).await.0, StatusCode::NOT_FOUND, "{method} {path}");
+    }
 }
 
 #[tokio::test]

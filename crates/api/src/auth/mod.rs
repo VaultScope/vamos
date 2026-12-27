@@ -98,6 +98,10 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/ocd/instances/") && sub.ends_with("/env") && !is_read {
         return false;
     }
+    // Files hold passwords and the data of the customer's own users.
+    if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/") || sub.ends_with("/command")) {
+        return false;
+    }
     if sub.starts_with("/ocd/instances/") && (sub.ends_with("/password") || sub.ends_with("/reset-password") || sub.ends_with("/download-link")) {
         return false;
     }
@@ -711,6 +715,9 @@ mod tests {
         // A backup holds all data of the customer's app.
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/backups/2/download-link"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/backups"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/files"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/api/storefront/ocd/instances/1/files/content"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/command"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/stats"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/forum/threads"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/forum/posts/1"));

@@ -13,6 +13,7 @@ pub mod meta;
 pub mod notices;
 pub mod ocd;
 pub mod ocd_backups;
+pub mod ocd_files;
 pub mod ocd_usage;
 pub mod options;
 pub mod orders;
@@ -131,7 +132,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/meta", meta::routes())
         .nest("/notices", notices::routes())
         .nest("/sessions", sessions::routes())
-        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()))
+        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()).merge(ocd_files::routes()))
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())
         .nest("/partners", partners::routes())

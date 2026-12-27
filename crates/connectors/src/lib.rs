@@ -4,6 +4,7 @@ pub mod hetzner_cloud;
 pub mod hetzner_live;
 pub mod hetzner_robot;
 pub mod ocd_engine;
+pub mod ocd_files;
 pub mod ocd_live;
 pub mod reliablesite;
 pub mod sftpgo;
