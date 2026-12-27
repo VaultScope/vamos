@@ -97,18 +97,8 @@ pub(crate) async fn forgot_password(
 
     if let Some((customer_id, name, email)) = target {
         let link = format!("{}/reset-password?token={}", state.config.storefront_url.trim_end_matches('/'), token);
-        let body = format!(
-            "Hello {},\n\nSomeone asked to reset the password of your VaultScope account. To choose a new password, open this link within 1 hour:\n{}\n\nIf you did not ask for this, you can ignore this email: your password stays the same.\n\nBest regards,\nThe VaultScope Team",
-            if name.trim().is_empty() { "there" } else { name.trim() },
-            link
-        );
-        crate::routes::auth::dispatch_plain_email(
-            &state.config,
-            Some(state.db.clone()),
-            email,
-            "Reset your VaultScope password".to_string(),
-            body,
-        );
+        // Uses the CAMOS "Password Reset" template, with the built-in text as fallback.
+        crate::mailer::spawn_password_reset_email(state.clone(), email, name, link);
         tracing::info!(%customer_id, "password reset link sent");
     }
 

@@ -1,4 +1,4 @@
-use chrono::Utc;
+use chrono::{Datelike, Utc};
 use uuid::Uuid;
 use vaultscope_db::models::EmailDeliveryStatus;
 
@@ -36,6 +36,29 @@ pub async fn send_email_with_attachment(
     template_id: Option<Uuid>,
     attachment: Option<EmailAttachment>,
 ) -> bool {
+    dispatch_email(state, to_email, subject, body, template_id, attachment, false).await
+}
+
+/// Like [`send_email`], but `body` is sent as HTML (used for CAMOS email templates).
+pub async fn send_html_email(
+    state: &AppState,
+    to_email: &str,
+    subject: &str,
+    body: &str,
+    template_id: Option<Uuid>,
+) -> bool {
+    dispatch_email(state, to_email, subject, body, template_id, None, true).await
+}
+
+async fn dispatch_email(
+    state: &AppState,
+    to_email: &str,
+    subject: &str,
+    body: &str,
+    template_id: Option<Uuid>,
+    attachment: Option<EmailAttachment>,
+    html: bool,
+) -> bool {
     let safe_subject = sanitize_email_header(subject);
     let Some(smtp_host) = state.config.smtp_relay_host() else {
         tracing::warn!("SMTP is not configured (SMTP_HOST unset); not sending \"{}\" to {}", safe_subject, to_email);
@@ -63,13 +86,23 @@ pub async fn send_email_with_attachment(
 
     let builder = lettre::Message::builder().from(from_addr).to(to_addr).subject(&safe_subject);
     let built = match attachment {
+        // HTML-only mail is penalised by spam filters, so send a plain-text twin as well.
+        None if html => builder.multipart(lettre::message::MultiPart::alternative_plain_html(
+            html_to_text(body),
+            body.to_string(),
+        )),
         None => builder.body(body.to_string()),
         Some(file) => {
             let content_type = lettre::message::header::ContentType::parse(&file.content_type)
                 .unwrap_or(lettre::message::header::ContentType::TEXT_PLAIN);
+            let text_part = if html {
+                lettre::message::SinglePart::html(body.to_string())
+            } else {
+                lettre::message::SinglePart::plain(body.to_string())
+            };
             builder.multipart(
                 lettre::message::MultiPart::mixed()
-                    .singlepart(lettre::message::SinglePart::plain(body.to_string()))
+                    .singlepart(text_part)
                     .singlepart(
                         lettre::message::Attachment::new(sanitize_email_header(&file.filename))
                             .body(file.bytes, content_type),
@@ -145,47 +178,413 @@ async fn record_email_log(
     Ok(())
 }
 
-/// Spawns a background task to notify the customer of a staff reply to their ticket.
+fn extract_href(tag: &str) -> Option<String> {
+    let idx = tag.to_ascii_lowercase().find("href=")?;
+    let rest = &tag[idx + 5..];
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let inner = &rest[1..];
+        let end = inner.find(quote)?;
+        Some(inner[..end].to_string())
+    } else {
+        rest.split_whitespace().next().map(str::to_string)
+    }
+}
+
+/// Position of the next `<` that really opens a tag (`<p`, `</p`, `<!--`), so "a < b" stays text.
+fn find_tag_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    (0..bytes.len()).find(|&i| {
+        bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'/' || *c == b'!')
+    })
+}
+
+/// Plain-text version of an HTML template body. Links keep their address in brackets so
+/// buttons such as "Reset Password" stay usable in text-only mail clients.
+pub fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut href: Option<String> = None;
+    let mut rest = html;
+    while let Some(lt) = find_tag_start(rest) {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt + 1..];
+        let Some(gt) = after.find('>') else {
+            rest = &rest[lt..];
+            break;
+        };
+        let tag = &after[..gt];
+        rest = &after[gt + 1..];
+        let closing = tag.starts_with('/');
+        let name: String = tag
+            .trim_start_matches('/')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "br" | "p" | "div" | "li" | "tr" | "blockquote" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                out.push('\n')
+            }
+            "a" if !closing => href = extract_href(tag),
+            "a" => {
+                if let Some(h) = href.take() {
+                    if !h.is_empty() && !h.starts_with('#') {
+                        out.push_str(&format!(" ({h})"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(rest);
+
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let mut lines: Vec<&str> = Vec::new();
+    let mut previous_blank = false;
+    for line in decoded.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !previous_blank && !lines.is_empty() {
+                lines.push("");
+            }
+            previous_blank = true;
+        } else {
+            lines.push(line);
+            previous_blank = false;
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Replaces `{{name}}` placeholders in a single pass, so a value that itself contains `{{...}}`
+/// is never expanded again. Unknown placeholders are left as written. With `html_escape` the
+/// values are HTML-escaped (template bodies); subjects are plain text and use raw values.
+pub fn render_template(text: &str, vars: &[(&str, String)], html_escape: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = after[..end].trim();
+        match vars.iter().find(|(k, _)| *k == key) {
+            Some((_, value)) if html_escape => out.push_str(&escape_html(value).replace('\n', "<br>")),
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What happened when a CAMOS email template was asked to send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateOutcome {
+    /// Rendered and accepted by SMTP for at least one recipient.
+    Sent,
+    /// The template is enabled but SMTP delivery failed (the reason is in `email_log`).
+    Failed,
+    /// The template exists but was switched off in CAMOS.
+    Disabled,
+    /// No template with that name exists (deleted, or never seeded).
+    Missing,
+}
+
+/// A text setting from the `settings` table (JSON string), if set and non-empty.
+async fn setting_text(state: &AppState, key: &str) -> Option<String> {
+    let value: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+    value
+        .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+/// The "Global Variables" listed in the CAMOS template editor, available in every template.
+/// `company_*` can be overridden with settings of the same name; the defaults are the sender
+/// line printed on every invoice.
+pub async fn global_vars(state: &AppState) -> Vec<(&'static str, String)> {
+    let base = state.config.storefront_url.trim_end_matches('/').to_string();
+    let company_name = setting_text(state, "company_name")
+        .await
+        .unwrap_or_else(|| "VaultScope".to_string());
+    let company_address = setting_text(state, "company_address").await.unwrap_or_else(|| {
+        "Anton Schmidt, Gottlob-Spiess-Strasse 2, 74343 Sachsenheim, Deutschland".to_string()
+    });
+    let company_email = match setting_text(state, "company_email").await {
+        Some(v) => v,
+        None => state
+            .config
+            .smtp_from
+            .clone()
+            .unwrap_or_else(|| "support@vaultscope.de".to_string()),
+    };
+    let company_phone = setting_text(state, "company_phone").await.unwrap_or_default();
+    vec![
+        ("company_name", company_name),
+        ("company_address", company_address),
+        ("company_email", company_email),
+        ("company_phone", company_phone),
+        ("tos_url", format!("{base}/legal/terms")),
+        ("privacy_url", format!("{base}/legal/privacy")),
+        ("refund_url", format!("{base}/legal/cancellation")),
+        ("imprint_url", format!("{base}/legal/imprint")),
+        ("storefront_url", base),
+        ("current_year", Utc::now().year().to_string()),
+    ]
+}
+
+/// Renders the CAMOS template called `template_name` and sends it to every address in
+/// `recipients`. Global variables are added to `vars`; a variable passed in `vars` wins.
+pub async fn send_template_to(
+    state: &AppState,
+    template_name: &str,
+    recipients: &[String],
+    vars: &[(&str, String)],
+) -> TemplateOutcome {
+    let template: Option<vaultscope_db::models::EmailTemplate> =
+        match sqlx::query_as("SELECT * FROM email_templates WHERE name = $1")
+            .bind(template_name)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!("Failed to load email template \"{}\": {}", template_name, e);
+                return TemplateOutcome::Failed;
+            }
+        };
+    let Some(template) = template else {
+        tracing::warn!("Email template \"{}\" does not exist", template_name);
+        return TemplateOutcome::Missing;
+    };
+    if !template.enabled {
+        tracing::info!("Email template \"{}\" is disabled in CAMOS; not sending", template_name);
+        return TemplateOutcome::Disabled;
+    }
+
+    let mut all: Vec<(&str, String)> = vars.to_vec();
+    all.extend(global_vars(state).await);
+    let subject = render_template(&template.subject, &all, false);
+    let body = render_template(&template.body, &all, true);
+
+    let mut sent = false;
+    for to in recipients {
+        if send_html_email(state, to, &subject, &body, Some(template.id)).await {
+            sent = true;
+        }
+    }
+    if sent {
+        TemplateOutcome::Sent
+    } else {
+        TemplateOutcome::Failed
+    }
+}
+
+/// Sends a notification through its CAMOS template.
+///
+/// * Template missing: the `fallback` (subject, plain-text body) is sent instead, if there is one.
+/// * Template disabled in CAMOS: nothing is sent, unless `essential` (account verification and
+///   password reset must not be switchable off by accident), which sends the fallback.
+///
+/// Returns whether an email was accepted by SMTP.
+pub async fn notify(
+    state: &AppState,
+    template_name: &str,
+    recipients: &[String],
+    vars: &[(&str, String)],
+    fallback: Option<(String, String)>,
+    essential: bool,
+) -> bool {
+    match send_template_to(state, template_name, recipients, vars).await {
+        TemplateOutcome::Sent => true,
+        TemplateOutcome::Failed => false,
+        TemplateOutcome::Disabled if !essential => false,
+        TemplateOutcome::Disabled | TemplateOutcome::Missing => {
+            let Some((subject, body)) = fallback else {
+                return false;
+            };
+            let mut sent = false;
+            for to in recipients {
+                if send_email(state, to, &subject, &body, None).await {
+                    sent = true;
+                }
+            }
+            sent
+        }
+    }
+}
+
+fn customer_vars(name: &str, email: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("name", name.to_string()),
+        ("customer_name", name.to_string()),
+        ("customer_email", email.to_string()),
+    ]
+}
+
+/// Variables with believable sample values for every template, used by the CAMOS "Send Test".
+pub async fn sample_vars(state: &AppState, recipient: &str) -> Vec<(&'static str, String)> {
+    let base = state.config.storefront_url.trim_end_matches('/').to_string();
+    let due = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%d").to_string();
+    let mut vars = customer_vars("Test Customer", recipient);
+    vars.extend([
+        ("login_url", format!("{base}/login")),
+        ("verification_url", format!("{base}/verify-email?token=sample-token")),
+        ("reset_url", format!("{base}/reset-password?token=sample-token")),
+        ("expires_in", "1 hour".to_string()),
+        ("service_name", "Cloud VPS Starter".to_string()),
+        ("service_url", format!("{base}/dashboard/vps/sample")),
+        ("username", "root".to_string()),
+        ("password", "Available in your dashboard".to_string()),
+        ("terminated_at", Utc::now().format("%Y-%m-%d").to_string()),
+        ("invoice_id", "INV-202612-000123".to_string()),
+        ("invoice_number", "INV-202612-000123".to_string()),
+        ("amount", "9.99".to_string()),
+        ("total", "9.99".to_string()),
+        ("currency", "EUR".to_string()),
+        ("due_date", due),
+        ("invoice_url", format!("{base}/dashboard/profile/billing")),
+        ("payment_url", format!("{base}/dashboard/profile/billing")),
+        ("ticket_id", "TKT-1234".to_string()),
+        ("ticket_number", "TKT-1234".to_string()),
+        ("ticket_subject", "Sample ticket subject".to_string()),
+        ("ticket_url", format!("{base}/dashboard/support/sample")),
+        ("reply_text", "This is a sample reply from our support team.".to_string()),
+    ]);
+    vars
+}
+
+struct TicketContext {
+    id: Uuid,
+    ticket_number: String,
+    subject: String,
+    name: String,
+    email: String,
+    url: String,
+}
+
+async fn load_ticket_context(state: &AppState, ticket_id: Uuid) -> Option<TicketContext> {
+    let ticket: Option<(String, String, Uuid)> =
+        match sqlx::query_as("SELECT ticket_number, subject, customer_id FROM tickets WHERE id = $1")
+            .bind(ticket_id)
+            .fetch_optional(&state.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Failed to query ticket {} for notification: {}", ticket_id, e);
+                return None;
+            }
+        };
+    let (ticket_number, subject, customer_id) = ticket?;
+    let (name, email): (String, String) = sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
+        .bind(customer_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()?;
+    let url = format!(
+        "{}/dashboard/support/{}",
+        state.config.storefront_url.trim_end_matches('/'),
+        ticket_id
+    );
+    Some(TicketContext { id: ticket_id, ticket_number, subject, name, email, url })
+}
+
+fn ticket_vars(ctx: &TicketContext) -> Vec<(&'static str, String)> {
+    let mut vars = customer_vars(&ctx.name, &ctx.email);
+    vars.extend([
+        ("ticket_id", ctx.ticket_number.clone()),
+        ("ticket_number", ctx.ticket_number.clone()),
+        ("ticket_subject", ctx.subject.clone()),
+        ("ticket_url", ctx.url.clone()),
+    ]);
+    vars
+}
+
+/// Spawns a background task that tells the customer their ticket was received
+/// (CAMOS template "Ticket Opened").
+pub fn spawn_ticket_opened_notification(state: AppState, ticket_id: Uuid) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_ticket_context(&state, ticket_id).await else {
+            return;
+        };
+        notify(&state, "Ticket Opened", std::slice::from_ref(&ctx.email), &ticket_vars(&ctx), None, false).await;
+    });
+}
+
+/// Spawns a background task that tells the customer their ticket was closed
+/// (CAMOS template "Ticket Closed").
+pub fn spawn_ticket_closed_notification(state: AppState, ticket_id: Uuid) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_ticket_context(&state, ticket_id).await else {
+            return;
+        };
+        notify(&state, "Ticket Closed", std::slice::from_ref(&ctx.email), &ticket_vars(&ctx), None, false).await;
+    });
+}
+
+/// Spawns a background task to notify the customer of a staff reply to their ticket
+/// (CAMOS template "Ticket Reply").
 pub fn spawn_staff_reply_notification(
     state: AppState,
     ticket_id: Uuid,
     message_content: String,
 ) {
     tokio::spawn(async move {
-        // Fetch ticket and customer
-        let ticket_opt: Option<(String, Uuid)> = match sqlx::query_as(
-            "SELECT subject, customer_id FROM tickets WHERE id = $1"
-        )
-        .bind(ticket_id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("Failed to query ticket for notification {}: {}", ticket_id, e);
-                return;
-            }
+        let Some(ctx) = load_ticket_context(&state, ticket_id).await else {
+            return;
         };
+        let mut vars = ticket_vars(&ctx);
+        vars.push(("reply_text", message_content.clone()));
 
-        if let Some((subject, customer_id)) = ticket_opt {
-            let customer_opt: Option<(String, String)> = sqlx::query_as(
-                "SELECT name, email FROM customers WHERE id = $1"
-            )
-            .bind(customer_id)
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
-
-            if let Some((name, email)) = customer_opt {
-                let email_subject = format!("[Ticket #{}] Support Reply: {}", &ticket_id.to_string()[..8], subject);
-                let body = format!(
-                    "Hello {},\n\nOur support team has posted a reply to your ticket \"{}\":\n\n----------------------------------------\n{}\n----------------------------------------\n\nYou can reply directly by logging into your VaultScope Customer Portal:\nhttps://vaultscope.de/dashboard/support/{}\n\nBest regards,\nVaultScope Support Team",
-                    name, subject, message_content, ticket_id
-                );
-
-                send_email(&state, &email, &email_subject, &body, None).await;
-            }
-        }
+        let fallback_subject = format!("[Ticket #{}] Support Reply: {}", &ctx.id.to_string()[..8], ctx.subject);
+        let fallback_body = format!(
+            "Hello {},\n\nOur support team has posted a reply to your ticket \"{}\":\n\n----------------------------------------\n{}\n----------------------------------------\n\nYou can reply directly by logging into your VaultScope Customer Portal:\n{}\n\nBest regards,\nVaultScope Support Team",
+            ctx.name, ctx.subject, message_content, ctx.url
+        );
+        notify(
+            &state,
+            "Ticket Reply",
+            std::slice::from_ref(&ctx.email),
+            &vars,
+            Some((fallback_subject, fallback_body)),
+            false,
+        )
+        .await;
     });
 }
 
@@ -258,6 +657,14 @@ pub fn is_dedicated_product(provider: &str, category: &str) -> bool {
         || cat == "bare-metal"
 }
 
+/// Whether a provisioned service is an SFTP storage box (different access details than a server).
+fn welcome_is_sftp(service_name: &str, response_payload: &serde_json::Value) -> bool {
+    response_payload.get("sftpgo_user").is_some()
+        || response_payload.get("raw_response").and_then(|r| r.get("sftpgo_user")).is_some()
+        || service_name.to_lowercase().contains("sftp")
+        || service_name.to_lowercase().contains("storage")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_service_welcome_email(
     customer_name: &str,
@@ -272,10 +679,7 @@ pub fn build_service_welcome_email(
     response_payload: &serde_json::Value,
 ) -> (String, String) {
     let is_dedicated = is_dedicated_product(provider, category);
-    let is_sftp = response_payload.get("sftpgo_user").is_some()
-        || response_payload.get("raw_response").and_then(|r| r.get("sftpgo_user")).is_some()
-        || service_name.to_lowercase().contains("sftp")
-        || service_name.to_lowercase().contains("storage");
+    let is_sftp = welcome_is_sftp(service_name, response_payload);
 
     if is_sftp {
         let email_subject = format!("[VaultScope] Your service is ready: {}", service_name);
@@ -297,7 +701,7 @@ pub fn build_service_welcome_email(
             format!("Subscription: Regular Plan ({} GB) - €{}/mo", quota, price)
         };
         let details_block = format!(
-            "SERVICE DETAILS & ACCESS CREDENTIALS\n----------------------------------------\nProduct: {}\n{}\nStorage Quota: {} GB\n\nProtocol: SFTP (SSH File Transfer Protocol) / FTPS / WebDAV\nHost: {}\nPort: 2022 (SFTP)\nUsername: {}\nPassword: {}\n----------------------------------------\n\nManage your service in Dashboard: https://vaultscope.de/dashboard/storage",
+            "SERVICE DETAILS & ACCESS CREDENTIALS\n----------------------------------------\nProduct: {}\n{}\nStorage Quota: {} GB\n\nProtocol: SFTP (SSH File Transfer Protocol) / FTPS / WebDAV\nHost: {}\nPort: 2022 (SFTP)\nUsername: {}\nPassword: {}\n----------------------------------------\n\nManage your service in Dashboard: https://vaultscope.de/dashboard/sftp",
             service_name, billing_line, quota, hostname, username, password
         );
         let body = format!(
@@ -403,7 +807,8 @@ pub fn spawn_order_confirmation_notification(
     });
 }
 
-/// Spawns a background task to notify the customer that their ordered service is provisioned and ready.
+/// Spawns a background task to notify the customer that their ordered service is provisioned and ready
+/// (CAMOS template "Service Provisioned").
 pub fn spawn_service_welcome_notification(
     state: AppState,
     service_id: Uuid,
@@ -460,7 +865,212 @@ pub fn spawn_service_welcome_notification(
             &response_payload,
         );
 
-        send_email(&state, &customer_email, &email_subject, &body, None).await;
+        let is_dedicated = is_dedicated_product(&provider, &category);
+        let has_ip = response_payload
+            .get("ip")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if is_dedicated && !has_ip {
+            // Hardware is still being set up, so the "service is ready" template would be wrong;
+            // the customer gets the provisioning-timeline mail instead.
+            send_email(&state, &customer_email, &email_subject, &body, None).await;
+            return;
+        }
+
+        let is_sftp = welcome_is_sftp(&service_name, &response_payload);
+        let base = state.config.storefront_url.trim_end_matches('/').to_string();
+        let service_url = if is_sftp {
+            format!("{base}/dashboard/sftp")
+        } else if is_dedicated {
+            format!("{base}/dashboard/ds/{service_id}")
+        } else if matches!(provider.as_str(), "ocd_engine" | "odp" | "ocd" | "pelican") {
+            format!("{base}/dashboard/odp/{service_id}")
+        } else {
+            format!("{base}/dashboard/vps/{service_id}")
+        };
+        let username = if is_sftp {
+            response_payload
+                .get("resource_id")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    response_payload
+                        .get("raw_response")
+                        .and_then(|r| r.get("sftpgo_user"))
+                        .and_then(|u| u.get("username"))
+                        .and_then(|v| v.as_str())
+                })
+                .unwrap_or("vs_user")
+                .to_string()
+        } else {
+            "root".to_string()
+        };
+        let mut vars = customer_vars(&customer_name, &customer_email);
+        vars.extend([
+            ("service_name", service_name.clone()),
+            ("service_url", service_url),
+            ("username", username),
+            // Credentials are never sent by email; they are shown once in the dashboard.
+            ("password", "Available in your dashboard".to_string()),
+        ]);
+        notify(
+            &state,
+            "Service Provisioned",
+            std::slice::from_ref(&customer_email),
+            &vars,
+            Some((email_subject, body)),
+            false,
+        )
+        .await;
+    });
+}
+
+/// Tells the customer a service was suspended for an unpaid invoice (CAMOS template "Service Suspended").
+pub fn spawn_service_suspended_notification(state: AppState, service_id: Uuid, invoice_id: Option<Uuid>) {
+    tokio::spawn(async move {
+        let service: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT customer_id, name FROM services WHERE id = $1")
+                .bind(service_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        let Some((customer_id, service_name)) = service else {
+            return;
+        };
+        let customer: Option<(String, String)> =
+            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
+                .bind(customer_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        let Some((name, email)) = customer else {
+            return;
+        };
+        let invoice_number: String = match invoice_id {
+            Some(id) => sqlx::query_scalar("SELECT invoice_number FROM invoices WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let billing_url = format!(
+            "{}/dashboard/profile/billing",
+            state.config.storefront_url.trim_end_matches('/')
+        );
+        let mut vars = customer_vars(&name, &email);
+        vars.extend([
+            ("service_name", service_name),
+            ("invoice_id", invoice_number.clone()),
+            ("invoice_number", invoice_number),
+            ("invoice_url", billing_url.clone()),
+            ("payment_url", billing_url),
+        ]);
+        let recipients = billing_recipients(&state, customer_id, &email).await;
+        notify(&state, "Service Suspended", &recipients, &vars, None, false).await;
+    });
+}
+
+/// Tells the customer a service was terminated (CAMOS template "Service Terminated").
+pub fn spawn_service_terminated_notification(state: AppState, service_id: Uuid) {
+    tokio::spawn(async move {
+        let service: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT customer_id, name FROM services WHERE id = $1")
+                .bind(service_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        let Some((customer_id, service_name)) = service else {
+            return;
+        };
+        let customer: Option<(String, String)> =
+            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
+                .bind(customer_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        let Some((name, email)) = customer else {
+            return;
+        };
+        let mut vars = customer_vars(&name, &email);
+        vars.extend([
+            ("service_name", service_name),
+            ("terminated_at", Utc::now().format("%Y-%m-%d").to_string()),
+        ]);
+        notify(&state, "Service Terminated", std::slice::from_ref(&email), &vars, None, false).await;
+    });
+}
+
+/// Welcomes a customer once their email address is verified (CAMOS template "Sign-Up Confirmation").
+pub fn spawn_signup_confirmation(state: AppState, customer_id: Uuid) {
+    tokio::spawn(async move {
+        let customer: Option<(String, String)> =
+            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
+                .bind(customer_id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        let Some((name, email)) = customer else {
+            return;
+        };
+        let mut vars = customer_vars(&name, &email);
+        vars.push((
+            "login_url",
+            format!("{}/login", state.config.storefront_url.trim_end_matches('/')),
+        ));
+        notify(&state, "Sign-Up Confirmation", std::slice::from_ref(&email), &vars, None, false).await;
+    });
+}
+
+/// Sends the account verification link (CAMOS template "Email Verification"). Always sent: if the
+/// template is missing or switched off, the built-in text is used so sign-ups cannot get stuck.
+pub fn spawn_email_verification(state: AppState, to_email: String, to_name: String, verify_link: String) {
+    tokio::spawn(async move {
+        let body = format!(
+            "Hello {},\n\nWelcome to VaultScope!\n\nPlease confirm and verify your email address by clicking the link below:\n{}\n\nImportant: If you don't see our emails in your inbox, please make sure to check your Spam or Junk folder.\n\nIf you did not sign up for a VaultScope account, please safely ignore this email.\n\nBest regards,\nThe VaultScope Team",
+            to_name, verify_link
+        );
+        let mut vars = customer_vars(&to_name, &to_email);
+        vars.push(("verification_url", verify_link));
+        notify(
+            &state,
+            "Email Verification",
+            std::slice::from_ref(&to_email),
+            &vars,
+            Some(("Verify your VaultScope email address".to_string(), body)),
+            true,
+        )
+        .await;
+    });
+}
+
+/// Sends the password reset link (CAMOS template "Password Reset"). Always sent, like the
+/// verification email, so a customer can never be locked out by a disabled template.
+pub fn spawn_password_reset_email(state: AppState, to_email: String, to_name: String, reset_url: String) {
+    tokio::spawn(async move {
+        let greeting = if to_name.trim().is_empty() { "there" } else { to_name.trim() };
+        let body = format!(
+            "Hello {},\n\nSomeone asked to reset the password of your VaultScope account. To choose a new password, open this link within 1 hour:\n{}\n\nIf you did not ask for this, you can ignore this email: your password stays the same.\n\nBest regards,\nThe VaultScope Team",
+            greeting, reset_url
+        );
+        let mut vars = customer_vars(&to_name, &to_email);
+        vars.extend([("reset_url", reset_url), ("expires_in", "1 hour".to_string())]);
+        notify(
+            &state,
+            "Password Reset",
+            std::slice::from_ref(&to_email),
+            &vars,
+            Some(("Reset your VaultScope password".to_string(), body)),
+            true,
+        )
+        .await;
     });
 }
 
@@ -544,128 +1154,141 @@ pub fn spawn_upcoming_payment_7d_notification(
     });
 }
 
-/// Sends a notification when a new invoice is generated.
-pub fn spawn_new_invoice_notification(state: AppState, invoice_id: Uuid) {
-    tokio::spawn(async move {
-        let row: Option<(String, Option<Uuid>, rust_decimal::Decimal, chrono::NaiveDate)> =
-            sqlx::query_as(
-                "SELECT invoice_number, customer_id, total, due_date FROM invoices WHERE id = $1",
-            )
-            .bind(invoice_id)
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
-
-        let Some((invoice_number, Some(customer_id), total, due_date)) = row else {
-            return;
-        };
-
-        let customer_opt: Option<(String, String)> =
-            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
-                .bind(customer_id)
-                .fetch_optional(&state.db)
-                .await
-                .unwrap_or(None);
-
-        let Some((name, email)) = customer_opt else {
-            return;
-        };
-
-        let billing_url = format!(
-            "{}/dashboard/profile/billing",
-            state.config.storefront_url.trim_end_matches('/')
-        );
-        let subject = format!("[VaultScope] New Invoice {} (€{:.2})", invoice_number, total);
-        let body = format!(
-            "Hello {},\n\nA new invoice has been issued for your VaultScope account.\n\nInvoice Number: {}\nAmount Due: €{:.2}\nDue Date: {}\n\nPlease pay this invoice online via Stripe (Card, SEPA, Apple Pay, Google Pay, PayPal, Klarna) in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
-            name, invoice_number, total, due_date, billing_url
-        );
-
-        send_billing_email_with_cc(&state, customer_id, &email, &subject, &body).await;
-    });
+struct InvoiceContext {
+    customer_id: Uuid,
+    name: String,
+    email: String,
+    invoice_number: String,
+    total: rust_decimal::Decimal,
+    due_date: chrono::NaiveDate,
+    billing_url: String,
 }
 
-/// Sends a payment warning email for a pending invoice approaching its due date or an overdue invoice.
-pub fn spawn_payment_warning_notification(state: AppState, invoice_id: Uuid, is_overdue: bool) {
-    tokio::spawn(async move {
-        let row: Option<(String, Option<Uuid>, rust_decimal::Decimal, chrono::NaiveDate)> =
-            sqlx::query_as(
-                "SELECT invoice_number, customer_id, total, due_date FROM invoices WHERE id = $1",
-            )
-            .bind(invoice_id)
-            .fetch_optional(&state.db)
-            .await
-            .unwrap_or(None);
-
-        let Some((invoice_number, Some(customer_id), total, due_date)) = row else {
-            return;
-        };
-
-        let customer_opt: Option<(String, String)> =
-            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
-                .bind(customer_id)
-                .fetch_optional(&state.db)
-                .await
-                .unwrap_or(None);
-
-        let Some((name, email)) = customer_opt else {
-            return;
-        };
-
-        let billing_url = format!(
-            "{}/dashboard/profile/billing",
-            state.config.storefront_url.trim_end_matches('/')
-        );
-        let subject = if is_overdue {
-            format!(
-                "[VaultScope] Payment Overdue Warning: Invoice {} (€{:.2})",
-                invoice_number, total
-            )
-        } else {
-            format!(
-                "[VaultScope] Payment Reminder: Invoice {} due on {}",
-                invoice_number, due_date
-            )
-        };
-        let body = if is_overdue {
-            format!(
-                "Hello {},\n\nYour VaultScope invoice {} for €{:.2} is now overdue (due date was {}).\n\nPlease settle this invoice as soon as possible to avoid service interruption:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
-                name, invoice_number, total, due_date, billing_url
-            )
-        } else {
-            format!(
-                "Hello {},\n\nThis is a friendly reminder that your VaultScope invoice {} for €{:.2} is due on {}.\n\nYou can pay this invoice directly via Stripe in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
-                name, invoice_number, total, due_date, billing_url
-            )
-        };
-
-        send_billing_email_with_cc(&state, customer_id, &email, &subject, &body).await;
-    });
-}
-
-/// Sends a confirmation email after an invoice is paid.
-pub fn spawn_invoice_paid_notification(state: AppState, invoice_id: Uuid) {
-    tokio::spawn(async move {
-        let row: Option<(String, Option<Uuid>, rust_decimal::Decimal)> = sqlx::query_as(
-            "SELECT invoice_number, customer_id, total FROM invoices WHERE id = $1",
-        )
-        .bind(invoice_id)
+async fn load_invoice_context(state: &AppState, invoice_id: Uuid) -> Option<InvoiceContext> {
+    let row: Option<(String, Option<Uuid>, rust_decimal::Decimal, chrono::NaiveDate)> = sqlx::query_as(
+        "SELECT invoice_number, customer_id, total, due_date FROM invoices WHERE id = $1",
+    )
+    .bind(invoice_id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap_or(None);
+    let (invoice_number, Some(customer_id), total, due_date) = row? else {
+        return None;
+    };
+    let (name, email): (String, String) = sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
+        .bind(customer_id)
         .fetch_optional(&state.db)
         .await
-        .unwrap_or(None);
+        .ok()
+        .flatten()?;
+    let billing_url = format!(
+        "{}/dashboard/profile/billing",
+        state.config.storefront_url.trim_end_matches('/')
+    );
+    Some(InvoiceContext { customer_id, name, email, invoice_number, total, due_date, billing_url })
+}
 
-        let Some((invoice_number, Some(customer_id), total)) = row else {
+fn invoice_vars(ctx: &InvoiceContext) -> Vec<(&'static str, String)> {
+    let amount = format!("{:.2}", ctx.total);
+    let mut vars = customer_vars(&ctx.name, &ctx.email);
+    vars.extend([
+        ("invoice_id", ctx.invoice_number.clone()),
+        ("invoice_number", ctx.invoice_number.clone()),
+        ("amount", amount.clone()),
+        ("total", amount),
+        ("currency", "EUR".to_string()),
+        ("due_date", ctx.due_date.to_string()),
+        ("invoice_url", ctx.billing_url.clone()),
+        ("payment_url", ctx.billing_url.clone()),
+    ]);
+    vars
+}
+
+/// The customer's primary address plus their verified billing CC addresses.
+async fn billing_recipients(state: &AppState, customer_id: Uuid, primary: &str) -> Vec<String> {
+    let mut out = vec![primary.to_string()];
+    let cc: Vec<String> = sqlx::query_scalar(
+        "SELECT email FROM customer_billing_emails WHERE customer_id = $1 AND verified = true",
+    )
+    .bind(customer_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+    for email in cc {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&email)) {
+            out.push(email);
+        }
+    }
+    out
+}
+
+/// Sends a notification when a new invoice is generated (CAMOS template "New Invoice").
+pub fn spawn_new_invoice_notification(state: AppState, invoice_id: Uuid) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_invoice_context(&state, invoice_id).await else {
             return;
         };
+        let subject = format!("[VaultScope] New Invoice {} (€{:.2})", ctx.invoice_number, ctx.total);
+        let body = format!(
+            "Hello {},\n\nA new invoice has been issued for your VaultScope account.\n\nInvoice Number: {}\nAmount Due: €{:.2}\nDue Date: {}\n\nPlease pay this invoice online via Stripe (Card, SEPA, Apple Pay, Google Pay, PayPal, Klarna) in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
+            ctx.name, ctx.invoice_number, ctx.total, ctx.due_date, ctx.billing_url
+        );
+        let recipients = billing_recipients(&state, ctx.customer_id, &ctx.email).await;
+        notify(&state, "New Invoice", &recipients, &invoice_vars(&ctx), Some((subject, body)), false).await;
+    });
+}
 
-        let customer_opt: Option<(String, String)> =
-            sqlx::query_as("SELECT name, email FROM customers WHERE id = $1")
-                .bind(customer_id)
-                .fetch_optional(&state.db)
-                .await
-                .unwrap_or(None);
+/// Sends a payment warning email for a pending invoice approaching its due date
+/// (CAMOS template "Invoice Payment awaiting") or an overdue invoice ("Invoice Payment Warning").
+pub fn spawn_payment_warning_notification(state: AppState, invoice_id: Uuid, is_overdue: bool) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_invoice_context(&state, invoice_id).await else {
+            return;
+        };
+        let (subject, body) = if is_overdue {
+            (
+                format!(
+                    "[VaultScope] Payment Overdue Warning: Invoice {} (€{:.2})",
+                    ctx.invoice_number, ctx.total
+                ),
+                format!(
+                    "Hello {},\n\nYour VaultScope invoice {} for €{:.2} is now overdue (due date was {}).\n\nPlease settle this invoice as soon as possible to avoid service interruption:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
+                    ctx.name, ctx.invoice_number, ctx.total, ctx.due_date, ctx.billing_url
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "[VaultScope] Payment Reminder: Invoice {} due on {}",
+                    ctx.invoice_number, ctx.due_date
+                ),
+                format!(
+                    "Hello {},\n\nThis is a friendly reminder that your VaultScope invoice {} for €{:.2} is due on {}.\n\nYou can pay this invoice directly via Stripe in your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
+                    ctx.name, ctx.invoice_number, ctx.total, ctx.due_date, ctx.billing_url
+                ),
+            )
+        };
+        let template = if is_overdue { "Invoice Payment Warning" } else { "Invoice Payment awaiting" };
+        let recipients = billing_recipients(&state, ctx.customer_id, &ctx.email).await;
+        notify(&state, template, &recipients, &invoice_vars(&ctx), Some((subject, body)), false).await;
+    });
+}
 
-        let Some((name, email)) = customer_opt else {
+/// Sends an email when a card/SEPA payment for an invoice failed (CAMOS template "Invoice Payment Failed").
+pub fn spawn_invoice_payment_failed_notification(state: AppState, invoice_id: Uuid) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_invoice_context(&state, invoice_id).await else {
+            return;
+        };
+        let recipients = billing_recipients(&state, ctx.customer_id, &ctx.email).await;
+        notify(&state, "Invoice Payment Failed", &recipients, &invoice_vars(&ctx), None, false).await;
+    });
+}
+
+/// Sends a confirmation email after an invoice is paid (CAMOS template "Invoice Paid").
+pub fn spawn_invoice_paid_notification(state: AppState, invoice_id: Uuid) {
+    tokio::spawn(async move {
+        let Some(ctx) = load_invoice_context(&state, invoice_id).await else {
             return;
         };
 
@@ -690,21 +1313,13 @@ pub fn spawn_invoice_paid_notification(state: AppState, invoice_id: Uuid) {
         } else {
             ""
         };
-
-        let billing_url = format!(
-            "{}/dashboard/profile/billing",
-            state.config.storefront_url.trim_end_matches('/')
-        );
-        let subject = format!(
-            "[VaultScope] Payment Confirmation for Invoice {}",
-            invoice_number
-        );
+        let subject = format!("[VaultScope] Payment Confirmation for Invoice {}", ctx.invoice_number);
         let body = format!(
             "Hello {},\n\nThank you! We have received your payment of €{:.2} for invoice {}.\n{}You can download the PDF receipt anytime from your Billing Dashboard:\n{}\n\nBest regards,\nThe VaultScope Billing Team",
-            name, total, invoice_number, dedicated_note, billing_url
+            ctx.name, ctx.total, ctx.invoice_number, dedicated_note, ctx.billing_url
         );
-
-        send_billing_email_with_cc(&state, customer_id, &email, &subject, &body).await;
+        let recipients = billing_recipients(&state, ctx.customer_id, &ctx.email).await;
+        notify(&state, "Invoice Paid", &recipients, &invoice_vars(&ctx), Some((subject, body)), false).await;
     });
 }
 
@@ -782,6 +1397,50 @@ mod tests {
     use crate::reliablesite_catalog::TaxPolicy;
     use rust_decimal::Decimal;
     use std::str::FromStr;
+
+    #[test]
+    fn render_template_fills_known_variables_and_escapes_html() {
+        let vars = [("name", "A <b>&Co".to_string()), ("ticket_id", "TKT-1".to_string())];
+        let html = render_template("<p>Hi {{name}}, #{{ ticket_id }}</p>", &vars, true);
+        assert_eq!(html, "<p>Hi A &lt;b&gt;&amp;Co, #TKT-1</p>");
+        let subject = render_template("Ticket #{{ticket_id}} Closed", &vars, false);
+        assert_eq!(subject, "Ticket #TKT-1 Closed");
+    }
+
+    #[test]
+    fn render_template_turns_newlines_in_values_into_line_breaks() {
+        let vars = [("reply_text", "line one\nline <two>".to_string())];
+        assert_eq!(
+            render_template("<blockquote>{{reply_text}}</blockquote>", &vars, true),
+            "<blockquote>line one<br>line &lt;two&gt;</blockquote>"
+        );
+    }
+
+    #[test]
+    fn html_to_text_keeps_link_targets_and_paragraph_breaks() {
+        let html = "<p>Hi Sam,</p><p>Your ticket <strong>#TKT-1</strong> was closed.</p><p><a href=\"https://vaultscope.de/dashboard/support/1?a=1&amp;b=2\">View Ticket</a></p>";
+        assert_eq!(
+            html_to_text(html),
+            "Hi Sam,\n\nYour ticket #TKT-1 was closed.\n\nView Ticket (https://vaultscope.de/dashboard/support/1?a=1&b=2)"
+        );
+    }
+
+    #[test]
+    fn html_to_text_survives_unterminated_tags() {
+        assert_eq!(html_to_text("a < b and <br>c"), "a < b and\nc");
+    }
+
+    #[test]
+    fn render_template_keeps_unknown_and_unterminated_placeholders() {
+        let vars = [("a", "1".to_string())];
+        assert_eq!(render_template("{{a}} {{missing}} {{open", &vars, false), "1 {{missing}} {{open");
+    }
+
+    #[test]
+    fn render_template_does_not_expand_values_twice() {
+        let vars = [("subject", "{{customer_email}}".to_string()), ("customer_email", "x@y.z".to_string())];
+        assert_eq!(render_template("{{subject}}", &vars, false), "{{customer_email}}");
+    }
 
     #[test]
     fn renewal_reminder_shows_no_vat_for_small_business() {

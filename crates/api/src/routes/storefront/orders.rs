@@ -935,6 +935,13 @@ pub(crate) async fn place_order(
         .or_else(|| coupon_eval.as_ref().map(|e| e.discount_net))
         .unwrap_or(Decimal::ZERO);
     let charged_net = (subtotal_net - coupon_discount).max(Decimal::ZERO);
+    // A coupon reservation belongs to a paid PaymentIntent; never let it make a
+    // cheaper or trial order free and skip Stripe verification and mark_applied.
+    if coupon_reservation.is_some() && (has_trial || charged_net <= Decimal::ZERO) {
+        return Err(ApiError::BadRequest(
+            "This payment was started for a different order. Please start checkout again.".into(),
+        ));
+    }
 
     let (invoice_subtotal, invoice_tax_amount, invoice_total, total_cents) =
         compute_order_totals_with_rate(charged_net, tax_policy.rate_percent);

@@ -20,6 +20,10 @@ pub trait BillingNotifier: Send + Sync {
     );
     async fn on_invoice_created(&self, invoice_id: Uuid);
     async fn on_invoice_payment_warning(&self, invoice_id: Uuid, is_overdue: bool);
+    /// A service was suspended because `invoice_id` stayed unpaid past the grace period.
+    async fn on_service_suspended_for_nonpayment(&self, _service_id: Uuid, _invoice_id: Uuid) {}
+    /// A service was terminated at the end of its period because the customer cancelled it.
+    async fn on_service_terminated(&self, _service_id: Uuid) {}
 }
 
 #[derive(sqlx::FromRow)]
@@ -34,6 +38,7 @@ struct RenewalRow {
     product_category: String,
     provider: String,
     product_price: rust_decimal::Decimal,
+    product_billing_cycle: String,
     partner_id: Option<Uuid>,
     product_quota_gb: Option<i32>,
     partner_quota_gb_override: Option<i32>,
@@ -375,6 +380,8 @@ impl BillingRunner {
                         let stop_payload = serde_json::json!({
                             "resource_id": row.provider_resource_id,
                             "action": "stop",
+                            // Also suspend at the provider so the customer cannot restart it.
+                            "suspend": true,
                         });
                         sqlx::query(
                             r#"
@@ -393,6 +400,9 @@ impl BillingRunner {
                 }
 
                 tx.commit().await?;
+                if let (Some(notifier), Some(invoice_id)) = (&self.notifier, still_overdue) {
+                    notifier.on_service_suspended_for_nonpayment(row.id, invoice_id).await;
+                }
             }
         }
 
@@ -438,12 +448,14 @@ impl BillingRunner {
                     s.coupon_cycles_remaining,
                     p.category as product_category, p.provider, p.price as product_price,
                     p.quota_gb as product_quota_gb,
+                    p.billing_cycle::text AS product_billing_cycle,
                     part.quota_gb_override as partner_quota_gb_override
                 FROM services s
                 JOIN products p ON s.product_id = p.id
                 LEFT JOIN partners part ON s.partner_id = part.id
                 WHERE s.status = 'running'
                   AND s.next_due <= now()
+                  AND p.billing_cycle <> 'one_time'::billing_cycle
                   AND NOT (s.id = ANY($1))
                 ORDER BY s.next_due ASC, s.id ASC
                 LIMIT 1
@@ -510,6 +522,9 @@ impl BillingRunner {
 
                 tx.commit().await?;
                 info!("service {} terminated due to scheduled cancellation", row.id);
+                if let Some(ref notifier) = self.notifier {
+                    notifier.on_service_terminated(row.id).await;
+                }
                 continue;
             }
 
@@ -562,6 +577,8 @@ impl BillingRunner {
                         let stop_payload = serde_json::json!({
                             "resource_id": row.provider_resource_id,
                             "action": "stop",
+                            // Also suspend at the provider so the customer cannot restart it.
+                            "suspend": true,
                         });
                         sqlx::query(
                             r#"
@@ -580,6 +597,9 @@ impl BillingRunner {
                 }
 
                 tx.commit().await?;
+                if let (Some(notifier), Some(invoice_id)) = (&self.notifier, severely_overdue_invoice) {
+                    notifier.on_service_suspended_for_nonpayment(row.id, invoice_id).await;
+                }
                 continue;
             }
 
@@ -783,7 +803,11 @@ impl BillingRunner {
                     .map(|c| c.period_days())
                     .unwrap_or(30)
             } else {
-                30
+                // Use the product's billing cycle for non-ReliableSite providers.
+                match row.product_billing_cycle.as_str() {
+                    "yearly" => 365,
+                    _ => 30,
+                }
             };
             let next_due = Utc::now() + chrono::Duration::days(renewal_days);
 

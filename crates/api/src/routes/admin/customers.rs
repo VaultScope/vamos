@@ -630,8 +630,7 @@ pub(crate) async fn resend_verification_email(
     .await?;
 
     crate::routes::auth::send_verification_email(
-        &state.config,
-        Some(state.db.clone()),
+        &state,
         &customer.email,
         &customer.name,
         &verification_token,
@@ -822,7 +821,9 @@ pub(crate) async fn promote_to_staff(
         }
     }
 
-    // Hash password only after all RBAC & target-staff checks succeed
+    // Hash password only after all RBAC & target-staff checks succeed.
+    // Never write a pre-existing customer's password_hash during promotion; only the staff row
+    // receives the explicit password.
     let explicit_password_hash = match validated_password {
         Some(pw) => {
             let hashed =
@@ -830,11 +831,6 @@ pub(crate) async fn promote_to_staff(
                     .await
                     .map_err(|e| ApiError::Internal(e.to_string()))?
                     .map_err(|e| ApiError::Internal(e.to_string()))?;
-            sqlx::query("UPDATE customers SET password_hash = COALESCE(password_hash, $1), updated_at = now() WHERE id = $2")
-                .bind(&hashed)
-                .bind(customer.id)
-                .execute(&state.db)
-                .await?;
             Some(hashed)
         }
         None => None,

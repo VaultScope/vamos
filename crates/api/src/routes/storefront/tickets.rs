@@ -243,6 +243,8 @@ pub(crate) async fn create_ticket(
         }),
     );
 
+    crate::mailer::spawn_ticket_opened_notification(state.clone(), ticket.id);
+
     Ok(Json(ticket))
 }
 

@@ -657,6 +657,7 @@ pub(crate) async fn mark_paid(
 
     if existing.status != InvoiceStatus::Paid {
         crate::payments::spawn_after_invoice_paid(&state, invoice.id, "Marked paid by staff");
+        crate::mailer::spawn_invoice_paid_notification(state.clone(), invoice.id);
     }
     Ok(Json(invoice))
 }

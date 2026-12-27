@@ -3005,7 +3005,7 @@ impl ProvisioningProvider for OcdEngine {
 
             let prefers_debian_runtime = matches!(
                 app_slug,
-                "forgejo" | "gitea" | "pocketbase" | "filebrowser" | "minio" | "ntfy" | "caddy"
+                "forgejo" | "gitea" | "pocketbase" | "filebrowser" | "minio" | "ntfy" | "caddy" | "wordpress"
             );
 
             // The image map is keyed by label, so its first entry is alphabetical, not the newest
@@ -3362,6 +3362,19 @@ impl ProvisioningProvider for OcdEngine {
                     PowerAction::Restart | PowerAction::Reset => {
                         self.unsuspend_server(server_id).await?;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_suspended(&self, resource_id: &str, suspended: bool) -> ConnectorResult<()> {
+        if self.is_live_pelican() {
+            if let Some(server_id) = self.parse_pelican_server_id(resource_id) {
+                if suspended {
+                    self.suspend_server(server_id).await?;
+                } else {
+                    self.unsuspend_server(server_id).await?;
                 }
             }
         }
@@ -3902,6 +3915,56 @@ services:
         let vars = crate::egg_env::egg_variables(&pg_egg());
         let err = crate::egg_env::validate_egg_environment(&vars, &env).unwrap_err();
         assert!(err.contains("Superuser Password") && err.contains("20"), "{err}");
+    }
+
+    /// The shipped VaultScope Apps egg accepts a WordPress server, with and without a MySQL host,
+    /// and never invents a database password when none is set.
+    #[test]
+    fn vaultscope_apps_egg_accepts_wordpress() {
+        let export: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../deploy/pelican/eggs/egg-vaultscope-apps.json"
+        ))
+        .expect("egg JSON");
+        // The panel API returns the export's variables under relationships.variables.data[].attributes.
+        let mut egg = export.clone();
+        egg["relationships"] = serde_json::json!({ "variables": { "data":
+            export["variables"].as_array().expect("variables").iter()
+                .map(|v| serde_json::json!({ "attributes": v })).collect::<Vec<_>>() } });
+        let vars = crate::egg_env::egg_variables(&egg);
+        assert_eq!(vars.len(), 6);
+
+        let env = build_egg_environment(Some(&egg), "wordpress", None, None, "Abcdefghij0123456789");
+        assert_eq!(env["OCD_APP_SLUG"], serde_json::json!("wordpress"));
+        assert_eq!(env["WORDPRESS_DB_HOST"], serde_json::json!(""));
+        assert_eq!(env["WORDPRESS_DB_PASSWORD"], serde_json::json!(""));
+        crate::egg_env::validate_egg_environment(&vars, &env).expect("SQLite WordPress env is valid");
+
+        let mut cfg = serde_json::Map::new();
+        for (k, v) in [
+            ("WORDPRESS_DB_HOST", "db.example:3306"),
+            ("WORDPRESS_DB_NAME", "wp"),
+            ("WORDPRESS_DB_USER", "wp"),
+            ("WORDPRESS_DB_PASSWORD", "s3cret-pass"),
+        ] {
+            cfg.insert(k.into(), serde_json::json!(v));
+        }
+        let env = build_egg_environment(Some(&egg), "wordpress", Some(&cfg), None, "pw");
+        assert_eq!(env["WORDPRESS_DB_HOST"], serde_json::json!("db.example:3306"));
+        assert_eq!(env["WORDPRESS_DB_PASSWORD"], serde_json::json!("s3cret-pass"));
+        crate::egg_env::validate_egg_environment(&vars, &env).expect("MySQL WordPress env is valid");
+
+        assert!(
+            evaluate_spdx_license_compliance("GPL-2.0-or-later", false, "https://github.com/WordPress/WordPress").is_ok(),
+            "WordPress's licence is allowed on managed hosting"
+        );
+
+        let script = egg["scripts"]["installation"]["script"].as_str().unwrap_or_default();
+        assert!(script.contains("  wordpress)"), "install script handles wordpress");
+        assert_eq!(
+            script,
+            include_str!("../../../deploy/pelican/eggs/src/install.sh").replace("\r\n", "\n"),
+            "egg JSON embeds deploy/pelican/eggs/src/install.sh"
+        );
     }
 
     #[test]

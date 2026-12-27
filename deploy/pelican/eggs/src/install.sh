@@ -65,6 +65,171 @@ case "$SLUG" in
     rm -rf "$SERVER/node_modules" "$SERVER/server" "$SERVER/src" "$SERVER/dist" "$SERVER/db"
     (cd "$TMP/uk" && rm -rf .git && npm ci --omit=dev --no-audit --no-fund >/dev/null && npm run download-dist >/dev/null)
     cp -a "$TMP/uk/." "$SERVER/" ;;
+  wordpress)
+    [ -n "$VER" ] || VER=$(curl -fsSL --retry 3 https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].current')
+    case "$VER" in [0-9]*) ;; *) echo "Could not find the latest WordPress release"; exit 1 ;; esac
+    # PHP runtime: FrankenPHP (PHP and Caddy in one static binary). Pinned, and checked against
+    # the digest GitHub publishes for the release asset. Downloaded again only when the pin changes.
+    FP_VER=1.14.1
+    case "$ARCH" in amd64) FP_ASSET=frankenphp-linux-x86_64 ;; *) FP_ASSET=frankenphp-linux-aarch64 ;; esac
+    if [ "$(cat "$SERVER/.vs-frankenphp-version" 2>/dev/null || true)" != "$FP_VER" ] || [ ! -x "$SERVER/frankenphp" ]; then
+      FP_SHA=$(curl -fsSL --retry 3 "https://api.github.com/repos/php/frankenphp/releases/tags/v${FP_VER}" \
+        | jq -r --arg n "$FP_ASSET" '.assets[] | select(.name == $n) | .digest' | sed 's/^sha256://')
+      case "$FP_SHA" in [0-9a-f]*) ;; *) echo "No checksum published for $FP_ASSET"; exit 1 ;; esac
+      fetch "https://github.com/php/frankenphp/releases/download/v${FP_VER}/${FP_ASSET}" "$TMP/frankenphp"
+      echo "$FP_SHA  $TMP/frankenphp" | sha256sum -c - >/dev/null || { echo "Checksum mismatch for $FP_ASSET"; exit 1; }
+      install -m 755 "$TMP/frankenphp" "$SERVER/frankenphp"
+      printf '%s\n' "$FP_VER" > "$SERVER/.vs-frankenphp-version"
+    fi
+    # WordPress core (wordpress.org publishes SHA-1 sums). wp-content/ and wp-config.php are
+    # never replaced, so this also updates an existing site.
+    U="https://wordpress.org/wordpress-${VER}.tar.gz"
+    fetch "$U" "$TMP/wp.tgz"; fetch "$U.sha1" "$TMP/wp.sha1"
+    echo "$(cut -d' ' -f1 "$TMP/wp.sha1")  $TMP/wp.tgz" | sha1sum -c - >/dev/null || { echo "Checksum mismatch for WordPress"; exit 1; }
+    tar -xzf "$TMP/wp.tgz" -C "$TMP"
+    mkdir -p "$SERVER/wordpress"
+    [ ! -d "$SERVER/wordpress/wp-content" ] || rm -rf "$TMP/wordpress/wp-content"
+    cp -a "$TMP/wordpress/." "$SERVER/wordpress/"
+    # SQLite driver (the official WordPress "SQLite Database Integration" plugin), used when no
+    # MySQL/MariaDB server is set. Kept outside the site so deleting plugins can't break the database.
+    fetch "https://downloads.wordpress.org/plugin/sqlite-database-integration.zip" "$TMP/sqlite.zip"
+    unzip -q -o "$TMP/sqlite.zip" -d "$TMP"
+    rm -rf "$SERVER/wp-sqlite" && mv "$TMP/sqlite-database-integration" "$SERVER/wp-sqlite"
+    # wp-config.php reads the database settings from the server's startup variables.
+    if [ ! -f "$SERVER/wordpress/wp-config.php" ]; then
+      cat > "$SERVER/wordpress/wp-config.php" <<'PHP'
+<?php
+// Written by VaultScope OCD. The database settings come from the server's startup variables:
+// with WORDPRESS_DB_HOST empty the site uses SQLite (data/sqlite/), otherwise MySQL/MariaDB.
+$vs_env = static function (string $key, string $default = ''): string {
+    $value = getenv($key);
+    return ($value === false || $value === '') ? $default : $value;
+};
+define('DB_NAME', $vs_env('WORDPRESS_DB_NAME', 'wordpress'));
+define('DB_USER', $vs_env('WORDPRESS_DB_USER', 'wordpress'));
+define('DB_PASSWORD', $vs_env('WORDPRESS_DB_PASSWORD'));
+define('DB_HOST', $vs_env('WORDPRESS_DB_HOST', 'localhost'));
+define('DB_CHARSET', 'utf8mb4');
+define('DB_COLLATE', '');
+define('DB_DIR', '/home/container/data/sqlite/');
+define('DB_FILE', 'wordpress.sqlite');
+$table_prefix = 'wp_';
+require '/home/container/data/wp-salts.php';
+// The VaultScope HTTPS ingress forwards plain HTTP and says so in X-Forwarded-Proto.
+if (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https') {
+    $_SERVER['HTTPS'] = 'on';
+}
+define('FS_METHOD', 'direct');
+define('WP_DEBUG', false);
+if (!defined('ABSPATH')) {
+    define('ABSPATH', __DIR__ . '/');
+}
+require_once ABSPATH . 'wp-settings.php';
+PHP
+    fi
+    mkdir -p "$SERVER/.vs-wordpress"
+    cat > "$SERVER/.vs-wordpress/Caddyfile" <<'CADDY'
+{
+	admin off
+	auto_https off
+	persist_config off
+	frankenphp {
+		num_threads {$VS_PHP_THREADS}
+	}
+}
+
+:{$SERVER_PORT} {
+	root * /home/container/wordpress
+	encode zstd br gzip
+	request_body {
+		max_size 64MB
+	}
+	@blocked {
+		path /wp-config.php /wp-content/debug.log /wp-content/uploads/*.php /.user.ini
+		path */.ht* */.git/*
+	}
+	respond @blocked 403
+	php_server
+}
+CADDY
+    cat > "$SERVER/.vs-wordpress/php.ini" <<'INI'
+; VaultScope defaults. Put your own settings in data/php/*.ini, they are read after this file.
+memory_limit = 256M
+upload_max_filesize = 64M
+post_max_size = 64M
+max_execution_time = 120
+max_input_vars = 3000
+expose_php = Off
+opcache.enable = 1
+opcache.memory_consumption = 64
+opcache.max_accelerated_files = 20000
+opcache.validate_timestamps = 1
+opcache.revalidate_freq = 2
+INI
+    cat > "$SERVER/.vs-wordpress/start.sh" <<'SH'
+#!/bin/sh
+# Starts WordPress on FrankenPHP. Run by entrypoint.sh.
+set -eu
+cd /home/container
+WP=/home/container/wordpress
+DATA=/home/container/data
+mkdir -p "$DATA/sqlite" "$DATA/php"
+# Secret keys and salts: made on first start, kept in data/.
+if [ ! -s "$DATA/wp-salts.php" ]; then
+  umask 077
+  {
+    echo '<?php'
+    for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+      printf "define('%s', '%s');\n" "$k" "$(head -c 48 /dev/urandom | base64 | tr -d '\n=+/')"
+    done
+  } > "$DATA/wp-salts.php.tmp"
+  mv "$DATA/wp-salts.php.tmp" "$DATA/wp-salts.php"
+  umask 022
+fi
+# Database: SQLite unless WORDPRESS_DB_HOST names a MySQL/MariaDB server. Only our own
+# db.php drop-in is ever replaced or removed.
+DROPIN="$WP/wp-content/db.php"
+if [ -z "${WORDPRESS_DB_HOST:-}" ]; then
+  if [ ! -f "$DROPIN" ] || grep -q 'VaultScope SQLite' "$DROPIN"; then
+    sed -e '1a // VaultScope SQLite drop-in, rewritten on every start.' \
+        -e 's#{SQLITE_IMPLEMENTATION_FOLDER_PATH}#/home/container/wp-sqlite#' \
+        -e 's#{SQLITE_PLUGIN}#sqlite-database-integration/load.php#' /home/container/wp-sqlite/db.copy > "$DROPIN.tmp"
+    mv "$DROPIN.tmp" "$DROPIN"
+  fi
+elif [ -f "$DROPIN" ] && grep -q 'VaultScope SQLite' "$DROPIN"; then
+  rm -f "$DROPIN"
+fi
+# Show the version WordPress actually runs (it can update itself).
+v=$(sed -n "s/^\$wp_version = '\([0-9A-Za-z._-]*\)';.*/\1/p" "$WP/wp-includes/version.php" 2>/dev/null || true)
+[ -z "$v" ] || printf '%s\n' "$v" > /home/container/.vs-app-version
+# After a core update (VaultScope's update button reinstalls the core), run the database upgrade
+# WordPress would otherwise ask for in wp-admin, once the server is up.
+if [ -n "$v" ] && [ "$(cat "$DATA/.vs-db-upgraded" 2>/dev/null || true)" != "$v" ]; then
+  ( for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      sleep 2
+      if curl -fsS -o /dev/null "http://127.0.0.1:${SERVER_PORT}/wp-admin/upgrade.php?step=1" 2>/dev/null; then
+        printf '%s\n' "$v" > "$DATA/.vs-db-upgraded"; break
+      fi
+    done ) &
+fi
+# PHP workers: up to 4 per CPU, but no more than the memory allows (about 96 MB each).
+cpus=1
+quota=max period=100000
+[ ! -r /sys/fs/cgroup/cpu.max ] || read -r quota period < /sys/fs/cgroup/cpu.max || true
+[ "$quota" = max ] || cpus=$(( (quota + period - 1) / period ))
+mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
+[ "$mem" != max ] || mem=8589934592
+mem_mb=$(( mem / 1048576 ))
+threads=$(( cpus * 4 ))
+by_mem=$(( (mem_mb - 192) / 96 ))
+[ "$by_mem" -ge "$threads" ] || threads=$by_mem
+[ "$threads" -ge 2 ] || threads=2
+export VS_PHP_THREADS="$threads"
+export PHP_INI_SCAN_DIR="/home/container/.vs-wordpress:$DATA/php"
+echo "==> PHP workers: ${threads} (${cpus} CPU, ${mem_mb} MB)"
+exec ./frankenphp run --config /home/container/.vs-wordpress/Caddyfile --adapter caddyfile
+SH
+    chmod +x "$SERVER/.vs-wordpress/start.sh" ;;
   docker-container)
     VER="static" ;;
   *)
@@ -97,7 +262,8 @@ case "$SLUG" in
   ntfy)        exec ./ntfy serve --listen-http "0.0.0.0:${PORT}" --cache-file /home/container/data/cache.db ;;
   caddy)       exec ./caddy file-server --listen "0.0.0.0:${PORT}" --root /home/container/public ;;
   uptime-kuma) export DATA_DIR=/home/container/data/; exec node server/server.js --port="$PORT" ;;
-  *)           exec ./busybox httpd -f -p "0.0.0.0:${PORT}" -h /home/container/public ;;
+  wordpress)   export SERVER_PORT="$PORT"; exec sh ./.vs-wordpress/start.sh ;;
+  *)          exec ./busybox httpd -f -p "0.0.0.0:${PORT}" -h /home/container/public ;;
 esac
 SH
 chmod +x "$SERVER/entrypoint.sh"

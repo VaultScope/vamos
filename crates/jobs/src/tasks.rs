@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tracing::info;
+use tracing::{info, warn};
 use vaultscope_common::types::{PowerAction, ProvisionParams, ReinstallParams};
 use vaultscope_connectors::{ConnectorError, ProvisioningProvider};
 use vaultscope_db::models::Job;
@@ -77,7 +77,34 @@ async fn power_action(
     let action: PowerAction = serde_json::from_value(payload["action"].clone())
         .map_err(|e| ConnectorError::Api(e.to_string()))?;
 
-    connector.power_action(resource_id, action).await?;
+    let suspend = payload
+        .get("suspend")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let unsuspend = payload
+        .get("unsuspend")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Unsuspend at the provider before powering on so suspended servers accept start.
+    if unsuspend {
+        connector.set_suspended(resource_id, false).await?;
+    }
+
+    if suspend {
+        // Best-effort power action before marking the resource suspended at the provider.
+        if let Err(e) = connector.power_action(resource_id, action).await {
+            warn!(
+                job_id = %job.id,
+                resource_id = %resource_id,
+                error = %e,
+                "power_action failed prior to provider suspend; proceeding with set_suspended"
+            );
+        }
+        connector.set_suspended(resource_id, true).await?;
+    } else {
+        connector.power_action(resource_id, action).await?;
+    }
     Ok(serde_json::json!({"ok": true}))
 }
 

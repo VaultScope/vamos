@@ -225,6 +225,8 @@ pub async fn suspend(
             let payload = serde_json::json!({
                 "resource_id": service.provider_resource_id,
                 "action": "stop",
+                // Suspend at the provider so the customer cannot start the server directly.
+                "suspend": true,
             });
             let _ = sqlx::query(
                 "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload) VALUES ($1, 'power_action', $2, $3, $4, $5)",
@@ -292,6 +294,8 @@ pub async fn reactivate(
             let payload = serde_json::json!({
                 "resource_id": service.provider_resource_id,
                 "action": "start",
+                // Unsuspend at the provider before starting so suspended servers accept start.
+                "unsuspend": true,
             });
             let _ = sqlx::query(
                 "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload) VALUES ($1, 'power_action', $2, $3, $4, $5)",
@@ -338,6 +342,14 @@ pub async fn terminate(
 ) -> Result<axum::Json<Service>, ApiError> {
     // Permanent termination is destructive: require explicit `services.terminate` (or `*`), never `services.power`.
     crate::require_permission!(auth, state, "services.terminate");
+    // Terminating an already terminated service again must not email the customer a second time.
+    let was_terminated = sqlx::query_scalar::<_, vaultscope_db::models::ServiceStatus>(
+        "SELECT status FROM services WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+        == Some(vaultscope_db::models::ServiceStatus::Terminated);
     let service: Service = sqlx::query_as(
         r#"UPDATE services
            SET status = 'terminated', cancel_at_period_end = false, updated_at = now()
@@ -411,6 +423,10 @@ pub async fn terminate(
         service.name.clone(),
         format!("Terminated service {} ({})", service.name, service.id),
     );
+
+    if !was_terminated {
+        crate::mailer::spawn_service_terminated_notification(state.clone(), service.id);
+    }
 
     Ok(axum::Json(service))
 }

@@ -52,7 +52,12 @@ pub async fn reactivate_paid_services(tx: &mut Transaction<'_, Postgres>, invoic
         if svc.provider_resource_id.is_empty() || provider.is_empty() || provider == "manual" {
             continue;
         }
-        let payload = serde_json::json!({ "resource_id": svc.provider_resource_id, "action": "start" });
+        // Unsuspend at the provider before starting so suspended servers accept power-on.
+        let payload = serde_json::json!({
+            "resource_id": svc.provider_resource_id,
+            "action": "start",
+            "unsuspend": true,
+        });
         if let Err(e) = sqlx::query(
             "INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
              VALUES ($1, 'power_action', $2, $3, $4, $5, now())",

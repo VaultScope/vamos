@@ -410,18 +410,22 @@ impl Config {
             .fetch_all(pool)
             .await
             {
+                let mut db_pelican_url: Option<String> = None;
+                let mut db_app_key: Option<String> = None;
+                let mut db_client_key: Option<String> = None;
+
                 for r in rows {
                     match r.key.as_str() {
                         "pelican_url" => {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                pelican_url = s.to_string();
+                                db_pelican_url = Some(s.to_string());
                             }
                         }
                         "pelican_app_api_key" => {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                                 let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
                                 if !dec.is_empty() {
-                                    app_key = Some(dec);
+                                    db_app_key = Some(dec);
                                 }
                             }
                         }
@@ -429,7 +433,7 @@ impl Config {
                             if let Some(s) = r.value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
                                 let dec = crate::routes::admin::settings::decrypt_setting_secret(&enc_key, s);
                                 if !dec.is_empty() {
-                                    client_key = Some(dec);
+                                    db_client_key = Some(dec);
                                 }
                             }
                         }
@@ -485,6 +489,22 @@ impl Config {
                         }
                         _ => {}
                     }
+                }
+
+                if let Some(url) = db_pelican_url {
+                    if url.trim().trim_end_matches('/')
+                        != self.pelican_url.trim().trim_end_matches('/')
+                    {
+                        app_key = None;
+                        client_key = None;
+                    }
+                    pelican_url = url;
+                }
+                if let Some(key) = db_app_key {
+                    app_key = Some(key);
+                }
+                if let Some(key) = db_client_key {
+                    client_key = Some(key);
                 }
             }
         }

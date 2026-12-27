@@ -182,6 +182,8 @@ pub(crate) async fn create(
     .fetch_one(&state.db)
     .await?;
 
+    crate::mailer::spawn_ticket_opened_notification(state.clone(), ticket.id);
+
     Ok(Json(ticket))
 }
 
@@ -225,6 +227,17 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateTicket>,
 ) -> Result<Json<Ticket>, ApiError> {
     crate::require_permission!(auth, state, "tickets.reply");
+    // Only a change *to* closed notifies the customer, not re-saving an already closed ticket.
+    let closing = matches!(payload.status, Some(TicketStatus::Closed));
+    let was_closed = if closing {
+        sqlx::query_scalar::<_, TicketStatus>("SELECT status FROM tickets WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?
+            == Some(TicketStatus::Closed)
+    } else {
+        false
+    };
     let ticket: Ticket = sqlx::query_as(
         r#"UPDATE tickets
            SET subject = COALESCE($1, subject),
@@ -246,6 +259,10 @@ pub(crate) async fn update(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("ticket not found".into()))?;
+
+    if closing && !was_closed {
+        crate::mailer::spawn_ticket_closed_notification(state.clone(), ticket.id);
+    }
 
     Ok(Json(ticket))
 }

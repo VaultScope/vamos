@@ -113,6 +113,14 @@ impl BillingNotifier for ApiJobNotifier {
     async fn on_invoice_payment_warning(&self, invoice_id: Uuid, is_overdue: bool) {
         mailer::spawn_payment_warning_notification(self.state.clone(), invoice_id, is_overdue);
     }
+
+    async fn on_service_suspended_for_nonpayment(&self, service_id: Uuid, invoice_id: Uuid) {
+        mailer::spawn_service_suspended_notification(self.state.clone(), service_id, Some(invoice_id));
+    }
+
+    async fn on_service_terminated(&self, service_id: Uuid) {
+        mailer::spawn_service_terminated_notification(self.state.clone(), service_id);
+    }
 }
 
 use uuid::Uuid;

@@ -40,6 +40,14 @@ pub trait ProvisioningProvider: Send + Sync {
 
     async fn power_action(&self, resource_id: &str, action: PowerAction) -> ConnectorResult<()>;
 
+    /// Marks a resource as suspended or unsuspended at the provider (e.g. Pelican) so customers
+    /// cannot start suspended servers directly from the panel. Providers without a separate
+    /// suspension state use this no-op default.
+    async fn set_suspended(&self, resource_id: &str, suspended: bool) -> ConnectorResult<()> {
+        let _ = (resource_id, suspended);
+        Ok(())
+    }
+
     async fn status(&self, resource_id: &str) -> ConnectorResult<ResourceStatus>;
 
     async fn delete(&self, resource_id: &str) -> ConnectorResult<()>;

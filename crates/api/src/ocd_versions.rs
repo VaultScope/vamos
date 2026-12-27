@@ -36,7 +36,7 @@ pub fn source_of(t: &OcdAppTemplate) -> VersionSource {
     let kind = src.and_then(|s| s.get("kind")).and_then(Value::as_str).unwrap_or("");
     let host = src.and_then(|s| s.get("host")).and_then(Value::as_str).unwrap_or("");
     let repo = src.and_then(|s| s.get("repo")).and_then(Value::as_str).unwrap_or("");
-    if kind == "release" && !repo.is_empty() && matches!(host, "github" | "codeberg") {
+    if kind == "release" && !repo.is_empty() && matches!(host, "github" | "codeberg" | "wordpress") {
         VersionSource::Release { host: host.to_string(), repo: repo.to_string() }
     } else if kind == "fixed" {
         VersionSource::Fixed
@@ -233,6 +233,21 @@ fn is_safe_repo_slug(repo: &str) -> bool {
     valid_segment(owner) && valid_segment(name)
 }
 
+/// The release version in a release host's reply: GitHub/Codeberg `tag_name`, or the first
+/// offer of the WordPress version API.
+fn release_tag<'a>(host: &str, body: &'a Value) -> &'a str {
+    let raw = if host == "wordpress" {
+        body.get("offers")
+            .and_then(Value::as_array)
+            .and_then(|offers| offers.first())
+            .and_then(|o| o.get("current"))
+            .and_then(Value::as_str)
+    } else {
+        body.get("tag_name").and_then(Value::as_str)
+    };
+    raw.unwrap_or("").trim().trim_start_matches('v')
+}
+
 pub async fn fetch_latest_release(client: &reqwest::Client, host: &str, repo: &str) -> Result<String, String> {
     let repo = repo.trim();
     if !is_safe_repo_slug(repo) {
@@ -241,6 +256,8 @@ pub async fn fetch_latest_release(client: &reqwest::Client, host: &str, repo: &s
     let url = match host {
         "github" => format!("https://api.github.com/repos/{repo}/releases/latest"),
         "codeberg" => format!("https://codeberg.org/api/v1/repos/{repo}/releases/latest"),
+        // WordPress publishes no GitHub releases; its own version API names the current release.
+        "wordpress" => "https://api.wordpress.org/core/version-check/1.7/".to_string(),
         _ => return Err("unknown release host".into()),
     };
     let resp = client
@@ -255,7 +272,7 @@ pub async fn fetch_latest_release(client: &reqwest::Client, host: &str, repo: &s
         return Err(format!("{} returned {}", host, resp.status()));
     }
     let body: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let tag = body.get("tag_name").and_then(Value::as_str).unwrap_or("").trim().trim_start_matches('v');
+    let tag = release_tag(host, &body);
     if vaultscope_connectors::egg_env::is_valid_app_version(tag) {
         Ok(tag.to_string())
     } else {
@@ -437,6 +454,19 @@ pub fn instance_version(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_tag_reads_github_tags_and_the_wordpress_version_api() {
+        let gh = serde_json::json!({ "tag_name": "v1.24.2" });
+        assert_eq!(release_tag("github", &gh), "1.24.2");
+        let wp = serde_json::json!({ "offers": [
+            { "response": "upgrade", "current": "7.2", "version": "7.2" },
+            { "response": "autoupdate", "current": "7.1.1" }
+        ] });
+        assert_eq!(release_tag("wordpress", &wp), "7.2");
+        assert_eq!(release_tag("wordpress", &serde_json::json!({})), "");
+        assert_eq!(release_tag("wordpress", &gh), "");
+    }
 
     #[test]
     fn latest_plus_canary_egg_is_a_rolling_runtime() {

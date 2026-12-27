@@ -569,17 +569,8 @@ pub(crate) async fn create_staff(
 
     let (ext_id, password_hash, email_verified, mfa_enabled, totp_secret) =
         if let Some((cid, cust_pw, cust_verified, cust_2fa, cust_totp)) = linked_customer {
-            if let Some(ref new_hash) = explicit_password_hash {
-                sqlx::query(
-                    "UPDATE customers
-                     SET password_hash = COALESCE(password_hash, $1), updated_at = now()
-                     WHERE id = $2",
-                )
-                .bind(new_hash)
-                .bind(cid)
-                .execute(&mut *tx)
-                .await?;
-            }
+            // Never overwrite or populate a pre-existing customer's password when linking a staff
+            // account; only the staff row receives an explicit password.
             (
                 custom_ext_id.unwrap_or_else(|| format!("customer_{cid}")),
                 explicit_password_hash.or(cust_pw),
@@ -761,13 +752,20 @@ pub(crate) async fn update_staff(
     .ok_or(ApiError::NotFound("staff not found".into()))?;
 
     if let Some(ref new_hash) = password_hash {
-        let _ = sqlx::query(
-            "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE ('customer_' || id::text) = $2",
+        // Only sync a staff password change to the linked customer if the caller is updating
+        // their own account or the customer row was auto-created as a staff-paired account.
+        let is_self_change = id == auth.0.sub;
+        sqlx::query(
+            r#"UPDATE customers
+               SET password_hash = $1, auth_version = auth_version + 1, updated_at = now()
+               WHERE ('customer_' || id::text) = $2
+                 AND ($3 OR external_id LIKE 'staff\_%' ESCAPE '\')"#,
         )
         .bind(new_hash)
         .bind(&staff.external_id)
+        .bind(is_self_change)
         .execute(&state.db)
-        .await;
+        .await?;
     }
     if role_changed {
         crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![staff.external_id.clone()]);

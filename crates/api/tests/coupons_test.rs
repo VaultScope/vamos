@@ -407,6 +407,59 @@ async fn free_order_with_coupon_is_recorded_once_and_limits_hold_under_concurren
 }
 
 #[tokio::test]
+async fn unpaid_reservation_can_not_make_a_cheaper_order_free() {
+    let state = common::test_app_state().await;
+    let pool = state.db.clone();
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let prod = product(&pool, "vps", "4.00").await;
+    let (cust, email) = customer(&pool, "unpaid").await;
+    let tok = token(&state, cust, &email, false);
+    let c = code("UNPAID");
+    let coupon_id = insert_coupon(&pool, &c, "fixed", "5", None, None, "once", None).await;
+
+    // A payment was started with the code for a more expensive configuration (EUR 5 off)
+    // and never paid.
+    let pi = format!("pi_test{}", Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO coupon_redemptions (coupon_id, customer_id, product_id, payment_intent_id, code, kind, status, discount_net, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'order', 'reserved', 5, now() + interval '30 minutes')",
+    )
+    .bind(coupon_id)
+    .bind(cust)
+    .bind(prod)
+    .bind(&pi)
+    .bind(&c)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Ordering the EUR 4 configuration with that payment must not turn into a free order,
+    // and must not be repeatable.
+    for _ in 0..2 {
+        let (status, body) = send(
+            &app,
+            &tok,
+            "POST",
+            "/api/storefront/orders",
+            Some(json!({ "product_id": prod, "payment_intent_id": pi, "hostname": "cpn-test" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let services: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM services WHERE customer_id = $1")
+        .bind(cust)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(services, 0, "no service may be created from an unpaid reservation");
+
+    sqlx::query("DELETE FROM coupon_redemptions WHERE coupon_id = $1").bind(coupon_id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM coupons WHERE id = $1").bind(coupon_id).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM customers WHERE id = $1").bind(cust).execute(&pool).await.unwrap();
+    sqlx::query("DELETE FROM products WHERE id = $1").bind(prod).execute(&pool).await.unwrap();
+}
+
+#[tokio::test]
 async fn reservations_count_against_limits_and_turn_into_uses() {
     let state = common::test_app_state().await;
     let pool = state.db.clone();

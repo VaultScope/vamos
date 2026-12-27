@@ -208,6 +208,11 @@ pub async fn handle_stripe_webhook(
         return Ok(StatusCode::OK);
     }
 
+    // Customer emails are queued only after the transaction commits, so a rolled-back event
+    // never sends one.
+    let mut paid_invoice: Option<Uuid> = None;
+    let mut failed_invoice: Option<Uuid> = None;
+
     let processing_status = match event_type {
         "payment_intent.succeeded" => {
             if let Some(obj) = data_object {
@@ -256,6 +261,7 @@ pub async fn handle_stripe_webhook(
                                 .await
                                 .map_err(|e| db_err("Failed to mark invoice paid on payment_intent.succeeded", e))?;
                                 crate::payments::after_invoice_paid(&mut tx, inv_id, "Stripe").await;
+                                paid_invoice = Some(inv_id);
                                 info!(event_id = %event_id, pi_id = %pi_id, invoice_id = %inv_id, "Marked invoice paid via payment_intent.succeeded");
                                 "processed"
                             } else {
@@ -316,6 +322,7 @@ pub async fn handle_stripe_webhook(
                                 .await
                                 .map_err(|e| db_err("Failed to mark invoice paid on invoice.payment_succeeded", e))?;
                                 crate::payments::after_invoice_paid(&mut tx, inv_id, "Stripe").await;
+                                paid_invoice = Some(inv_id);
                                 "processed"
                             } else {
                                 "ignored"
@@ -337,20 +344,37 @@ pub async fn handle_stripe_webhook(
                 warn!("Invoice payment failed for customer {:?}", customer);
 
                 if let Some(pi_id) = extract_payment_intent_id(event_type, Some(obj)) {
-                    sqlx::query(
+                    failed_invoice = sqlx::query_scalar(
                         r#"UPDATE invoices
                            SET status = 'overdue'::invoice_status, updated_at = now()
                            WHERE stripe_payment_intent_id = $1
-                             AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)"#,
+                             AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)
+                           RETURNING id"#,
                     )
                     .bind(pi_id)
-                    .execute(&mut *tx)
+                    .fetch_optional(&mut *tx)
                     .await
                     .map_err(|e| db_err("Failed to update invoice on invoice.payment_failed", e))?;
                     "processed"
                 } else {
                     "ignored"
                 }
+            } else {
+                "ignored"
+            }
+        }
+        // A declined card at checkout: the invoice keeps its status (the customer can simply retry),
+        // but they are told the payment did not go through.
+        "payment_intent.payment_failed" => {
+            if let Some(pi_id) = extract_payment_intent_id(event_type, data_object) {
+                failed_invoice = sqlx::query_scalar(
+                    "SELECT id FROM invoices WHERE stripe_payment_intent_id = $1 AND status IN ('pending'::invoice_status, 'overdue'::invoice_status)",
+                )
+                .bind(pi_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| db_err("Failed to query invoice on payment_intent.payment_failed", e))?;
+                "processed"
             } else {
                 "ignored"
             }
@@ -377,6 +401,13 @@ pub async fn handle_stripe_webhook(
     tx.commit()
         .await
         .map_err(|e| db_err("Failed to commit Stripe webhook transaction", e))?;
+
+    if let Some(invoice_id) = paid_invoice {
+        crate::mailer::spawn_invoice_paid_notification(state.clone(), invoice_id);
+    }
+    if let Some(invoice_id) = failed_invoice {
+        crate::mailer::spawn_invoice_payment_failed_notification(state.clone(), invoice_id);
+    }
 
     Ok(StatusCode::OK)
 }

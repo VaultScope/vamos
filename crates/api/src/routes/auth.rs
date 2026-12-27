@@ -1345,8 +1345,7 @@ pub(crate) async fn register(
     );
 
     send_verification_email(
-        &state.config,
-        Some(state.db.clone()),
+        &state,
         payload.email.trim(),
         payload.name.trim(),
         &verification_token,
@@ -1465,40 +1464,17 @@ pub(crate) fn dispatch_plain_email(
     });
 }
 
-pub fn send_verification_email(
-    config: &crate::config::Config,
-    db: Option<sqlx::PgPool>,
-    to_email: &str,
-    to_name: &str,
-    token: &str,
-) {
-    let base = config.storefront_url.trim_end_matches('/');
+pub fn send_verification_email(state: &AppState, to_email: &str, to_name: &str, token: &str) {
+    let base = state.config.storefront_url.trim_end_matches('/');
     let verify_link = format!("{}/verify-email?token={}", base, token);
     tracing::info!("Dispatching verification email to {}", to_email);
 
-    let body = format!(
-"Hello {},
-
-Welcome to VaultScope!
-
-Please confirm and verify your email address by clicking the link below:
-{}
-
-Important: If you don't see our emails in your inbox, please make sure to check your Spam or Junk folder.
-
-If you did not sign up for a VaultScope account, please safely ignore this email.
-
-Best regards,
-The VaultScope Team",
-        to_name, verify_link
-    );
-
-    dispatch_plain_email(
-        config,
-        db,
+    // Uses the CAMOS "Email Verification" template, with the built-in text as fallback.
+    crate::mailer::spawn_email_verification(
+        state.clone(),
         to_email.to_string(),
-        "Verify your VaultScope email address".to_string(),
-        body,
+        to_name.to_string(),
+        verify_link,
     );
 }
 
@@ -1585,6 +1561,7 @@ pub(crate) async fn verify_email(
         .await;
 
         tracing::info!("Customer primary email verified successfully: {}", email);
+        crate::mailer::spawn_signup_confirmation(state.clone(), customer_id);
 
         return Ok(Json(json!({
             "ok": true,
@@ -1736,13 +1713,7 @@ pub(crate) async fn resend_verification(
             .execute(&state.db)
             .await?;
 
-            send_verification_email(
-                &state.config,
-                Some(state.db.clone()),
-                &email,
-                &name,
-                &verification_token,
-            );
+            send_verification_email(&state, &email, &name, &verification_token);
         }
     }
 

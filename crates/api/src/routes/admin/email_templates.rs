@@ -139,7 +139,7 @@ pub(crate) struct TestSendResponse {
     params(("id" = Uuid, Path, description = "Email template ID")),
     request_body = TestSendPayload,
     responses(
-        (status = 200, description = "Rendered test email preview", body = TestSendResponse),
+        (status = 200, description = "Test email sent; returns the rendered subject and body", body = TestSendResponse),
         (status = 404, description = "Template not found", body = ErrorResponse)
     )
 )]
@@ -150,49 +150,51 @@ pub(crate) async fn test_send(
     Json(payload): Json<TestSendPayload>,
 ) -> Result<Json<TestSendResponse>, ApiError> {
     crate::require_permission!(auth, state, "templates.manage");
+    let recipient = payload.recipient.trim().to_string();
+    crate::validation::validate_email(&recipient)?;
+
     let template: EmailTemplate = sqlx::query_as("SELECT * FROM email_templates WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound("template not found".into()))?;
 
-    let mut rendered_subject = template.subject.clone();
-    let mut rendered_body = template.body.clone();
-
-    let replacements = [
-        ("{{company_name}}", "VaultScope"),
-        ("{{company_address}}", "Technologiepark 1, 10115 Berlin"),
-        ("{{company_email}}", "support@vaultscope.de"),
-        ("{{company_phone}}", "+49 30 12345678"),
-        ("{{tos_url}}", "https://vaultscope.de/terms"),
-        ("{{privacy_url}}", "https://vaultscope.de/privacy"),
-        ("{{current_year}}", "2026"),
-        ("{{customer_name}}", "Test Customer"),
-        ("{{customer_email}}", &payload.recipient),
-        ("{{invoice_number}}", "INV-2026-TEST"),
-        ("{{total}}", "49.99"),
-        ("{{due_date}}", "2026-11-01"),
-        ("{{ticket_number}}", "TKT-TEST-1234"),
-        ("{{ticket_subject}}", "Test ticket issue"),
-        ("{{service_name}}", "Hetzner Dedicated CX41"),
-        ("{{verification_url}}", "http://localhost:5173/verify?token=demo_token"),
-    ];
-
-    for (var, val) in replacements {
-        rendered_subject = rendered_subject.replace(var, val);
-        rendered_body = rendered_body.replace(var, val);
-    }
-
-    tracing::info!(
-        "[EMAIL TEMPLATE TEST] Dispatch to: {}, Subject: {}\nBody:\n{}",
-        payload.recipient,
-        rendered_subject,
-        rendered_body
+    // Same variables a real email gets, filled with sample values. The template is sent even
+    // when it is switched off, so it can be checked before enabling it.
+    let mut vars = crate::mailer::sample_vars(&state, &recipient).await;
+    vars.extend(crate::mailer::global_vars(&state).await);
+    let rendered_subject = format!(
+        "[TEST] {}",
+        crate::mailer::render_template(&template.subject, &vars, false)
     );
+    let rendered_body = crate::mailer::render_template(&template.body, &vars, true);
+
+    let delivered = crate::mailer::send_html_email(
+        &state,
+        &recipient,
+        &rendered_subject,
+        &rendered_body,
+        Some(template.id),
+    )
+    .await;
+    if !delivered {
+        let reason: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT error FROM email_log WHERE recipient = $1 AND template_id = $2 ORDER BY sent_at DESC LIMIT 1",
+        )
+        .bind(&recipient)
+        .bind(template.id)
+        .fetch_optional(&state.db)
+        .await?
+        .flatten();
+        return Err(ApiError::BadRequest(format!(
+            "The test email could not be sent: {}",
+            reason.unwrap_or_else(|| "see Email Logs".to_string())
+        )));
+    }
 
     Ok(Json(TestSendResponse {
         ok: true,
-        recipient: payload.recipient,
+        recipient,
         rendered_subject,
         rendered_body,
     }))

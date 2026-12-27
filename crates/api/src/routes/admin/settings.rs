@@ -310,9 +310,17 @@ where
     Ok(())
 }
 
+fn is_plaintext_secret(value: &Value) -> bool {
+    !is_empty_or_masked_secret(value)
+        && value
+            .as_str()
+            .map(|s| !s.trim().starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX))
+            .unwrap_or(false)
+}
+
 fn check_pelican_url_change_requirements(entries: &[SettingEntry]) -> Result<bool, ApiError> {
     let supplies_new_pelican_key = entries.iter().any(|e| {
-        e.key.trim() == "pelican_app_api_key" && !is_empty_or_masked_secret(&e.value)
+        e.key.trim() == "pelican_app_api_key" && is_plaintext_secret(&e.value)
     });
     if !supplies_new_pelican_key {
         return Err(ApiError::BadRequest(
@@ -320,7 +328,7 @@ fn check_pelican_url_change_requirements(entries: &[SettingEntry]) -> Result<boo
         ));
     }
     let supplies_new_client_key = entries.iter().any(|e| {
-        e.key.trim() == "pelican_client_api_key" && !is_empty_or_masked_secret(&e.value)
+        e.key.trim() == "pelican_client_api_key" && is_plaintext_secret(&e.value)
     });
     Ok(!supplies_new_client_key)
 }
@@ -387,6 +395,11 @@ pub(crate) async fn update_batch(
             if let Some(raw_secret) = entry.value.as_str() {
                 let trimmed = raw_secret.trim();
                 if trimmed.starts_with(vaultscope_common::crypto::ENCRYPTED_SECRET_PREFIX) {
+                    if decrypt_setting_secret(&enc_key, trimmed).is_empty() {
+                        return Err(ApiError::BadRequest(format!(
+                            "Setting '{key}' has an invalid encrypted value"
+                        )));
+                    }
                     Value::String(trimmed.to_string())
                 } else {
                     let encrypted =
@@ -643,5 +656,55 @@ mod tests {
             .unwrap(),
             false
         );
+    }
+
+    #[test]
+    fn test_pelican_url_change_rejects_encrypted_prefixed_keys() {
+        // Encrypted-prefixed app key is rejected
+        assert!(check_pelican_url_change_requirements(&[
+            SettingEntry {
+                key: "pelican_url".to_string(),
+                value: json!("https://attacker.example.com"),
+            },
+            SettingEntry {
+                key: "pelican_app_api_key".to_string(),
+                value: json!("enc:v1:garbage"),
+            },
+        ])
+        .is_err());
+
+        // Plaintext app key with encrypted-prefixed client key is accepted and clears retained client key
+        assert!(check_pelican_url_change_requirements(&[
+            SettingEntry {
+                key: "pelican_url".to_string(),
+                value: json!("https://new.example.com"),
+            },
+            SettingEntry {
+                key: "pelican_app_api_key".to_string(),
+                value: json!("plcn_new_app_key"),
+            },
+            SettingEntry {
+                key: "pelican_client_api_key".to_string(),
+                value: json!("enc:v1:garbage"),
+            },
+        ])
+        .unwrap());
+
+        // Plaintext app key and plaintext client key are accepted without clearing client key
+        assert!(!check_pelican_url_change_requirements(&[
+            SettingEntry {
+                key: "pelican_url".to_string(),
+                value: json!("https://new.example.com"),
+            },
+            SettingEntry {
+                key: "pelican_app_api_key".to_string(),
+                value: json!("plcn_new_app_key"),
+            },
+            SettingEntry {
+                key: "pelican_client_api_key".to_string(),
+                value: json!("plcn_new_client_key"),
+            },
+        ])
+        .unwrap());
     }
 }
