@@ -438,7 +438,7 @@ async fn execute_and_persist_job(
                                        routing_mode, srv_service
                                    )
                                    VALUES ($1, $2, $3, 'vaultscope_subdomain', $4, $5, $6, $3, $7, $8, $9,
-                                           $12, CASE WHEN $12 THEN 'active' ELSE 'pending_dns' END,
+                                           $12, CASE WHEN NOT $12 THEN 'pending_dns' WHEN $10 = 'https' THEN 'issuing' ELSE 'active' END,
                                            CASE WHEN $12 THEN now() END, now(), $10, $11)
                                    ON CONFLICT DO NOTHING"#,
                             )

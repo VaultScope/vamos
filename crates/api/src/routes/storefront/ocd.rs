@@ -17,6 +17,7 @@ use crate::error::ApiError;
 use crate::openapi::{ErrorResponse, OkResponse};
 use crate::state::AppState;
 use vaultscope_connectors::ocd_engine::{
+    self,
     generate_portable_stack_bundle, is_valid_srv_service, parse_custom_compose_yaml, sanitize_compose_identifier,
     OcdComposeAppSpec, PortableStackBundle,
 };
@@ -2984,6 +2985,28 @@ where
     Ok(row)
 }
 
+/// A verified address works only once the ingress has its certificate, some seconds later. Until
+/// then browsers show a TLS error, so each `issuing` address is asked for before it counts as active.
+async fn note_certificates(db: &sqlx::PgPool, engine: &ocd_engine::OcdEngine, domains: &mut [OcdDomain]) -> Result<(), ApiError> {
+    // Without a panel (development, tests) there is no ingress either.
+    let live = engine.is_live_pelican();
+    let mut asked = tokio::task::JoinSet::new();
+    for (at, domain) in domains.iter().enumerate().filter(|(_, d)| d.dns_verified && d.tls_status == "issuing").take(10) {
+        let (engine, name) = (engine.clone(), domain.domain.clone());
+        asked.spawn(async move { (at, !live || engine.https_ready(&name).await) });
+    }
+    while let Some(answer) = asked.join_next().await {
+        if let Ok((at, true)) = answer {
+            sqlx::query("UPDATE ocd_domains SET tls_status = 'active', updated_at = now() WHERE id = $1 AND tls_status = 'issuing'")
+                .bind(domains[at].id)
+                .execute(db)
+                .await?;
+            domains[at].tls_status = "active".into();
+        }
+    }
+    Ok(())
+}
+
 #[utoipa::path(
     get,
     path = "/domains",
@@ -2997,7 +3020,7 @@ pub(crate) async fn list_ocd_domains(
     State(state): State<AppState>,
     Query(params): Query<DomainListParams>,
 ) -> Result<Json<Value>, ApiError> {
-    let all_domains: Vec<OcdDomain> = sqlx::query_as(
+    let mut all_domains: Vec<OcdDomain> = sqlx::query_as(
         r#"SELECT d.*
            FROM ocd_domains d
            JOIN services s ON s.id = d.service_id
@@ -3042,12 +3065,13 @@ pub(crate) async fn list_ocd_domains(
         .filter(|d| d.domain_type == "custom_domain")
         .count() as i64;
 
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    note_certificates(&state.db, &engine, &mut all_domains).await?;
+
     let filtered_domains: Vec<OcdDomain> = match params.service_id {
         Some(sid) => all_domains.into_iter().filter(|d| d.service_id == sid).collect(),
         None => all_domains,
     };
-
-    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
 
     Ok(Json(json!({
         "domains": filtered_domains,
@@ -3759,7 +3783,7 @@ pub(crate) async fn create_ocd_domain(
             normalized_domain.clone(),
             record_value,
             true,
-            "active".to_string(),
+            if game.is_some() { "active" } else { "issuing" }.to_string(),
         )
     } else {
         (
@@ -4086,7 +4110,7 @@ pub(crate) async fn verify_ocd_domain(
     let updated: OcdDomain = sqlx::query_as(
         r#"UPDATE ocd_domains
            SET dns_verified = true,
-               tls_status = 'active',
+               tls_status = CASE WHEN routing_mode = 'game' OR (dns_verified AND tls_status = 'active') THEN 'active' ELSE 'issuing' END,
                target_port = COALESCE($3, target_port),
                routing_target = COALESCE($4, routing_target),
                srv_service = CASE WHEN routing_mode = 'game' THEN $5 ELSE srv_service END,

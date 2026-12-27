@@ -546,6 +546,20 @@ pub fn generate_portable_stack_bundle(
     }
 }
 
+async fn https_ready_at(domain: &str, ingress: std::net::SocketAddr) -> bool {
+    let client = reqwest::Client::builder()
+        .resolve(domain, ingress)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(4))
+        .build();
+    match client {
+        Ok(client) => client.head(format!("https://{domain}:{}/", ingress.port())).send().await.is_ok(),
+        Err(_) => false,
+    }
+}
+
+#[derive(Clone)]
 pub struct OcdEngine {
     pub cluster_region: String,
     pub base_domain: String,
@@ -1103,6 +1117,15 @@ impl OcdEngine {
     }
 
     /// A Pelican panel is configured: both its URL and an application API key are set.
+    /// Whether the ingress already serves a valid certificate for this address. Asks the ingress
+    /// itself, whatever the name points at. An app that is stopped still counts: only TLS matters.
+    pub async fn https_ready(&self, domain: &str) -> bool {
+        let Ok(ip) = self.cloudflare_target_ip.parse::<std::net::IpAddr>() else {
+            return false;
+        };
+        https_ready_at(domain, std::net::SocketAddr::new(ip, 443)).await
+    }
+
     pub fn is_live_pelican(&self) -> bool {
         !self.pelican_url.is_empty() && self.pelican_app_api_key.is_some()
     }
@@ -4081,5 +4104,14 @@ services:
         assert!(validate_compose_mount_target("/data/../etc").is_err());
         assert!(validate_compose_mount_target("relative/path").is_err());
         assert!(validate_compose_mount_target("/data:ro").is_err());
+    }
+
+    /// Without a certificate for the name, Caddy ends the handshake. That is not ready.
+    #[tokio::test]
+    async fn an_address_without_a_certificate_is_not_ready() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        tokio::spawn(async move { while let Ok((stream, _)) = listener.accept().await { drop(stream) } });
+        assert!(!https_ready_at("app.example.com", at).await);
     }
 }
