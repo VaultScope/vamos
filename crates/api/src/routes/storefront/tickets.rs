@@ -33,25 +33,38 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .merge(attachment_router)
 }
 
+#[derive(Serialize, sqlx::FromRow, ToSchema)]
+pub struct TicketInList {
+    #[serde(flatten)]
+    #[sqlx(flatten)]
+    pub ticket: Ticket,
+    /// Whether support wrote last. The state alone doesn't say so.
+    pub answered: bool,
+}
+
 #[utoipa::path(
     get,
     path = "/",
     tag = "Storefront Support",
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "List customer tickets", body = Vec<Ticket>),
+        (status = 200, description = "List customer tickets", body = Vec<TicketInList>),
         (status = 401, description = "Unauthorized", body = ErrorResponse)
     )
 )]
 pub(crate) async fn list_mine(
     auth: AuthCustomer,
     State(state): State<AppState>,
-) -> Result<Json<Vec<Ticket>>, ApiError> {
-    let tickets: Vec<Ticket> =
-        sqlx::query_as("SELECT * FROM tickets WHERE customer_id = $1 ORDER BY updated_at DESC")
-            .bind(auth.0.sub)
-            .fetch_all(&state.db)
-            .await?;
+) -> Result<Json<Vec<TicketInList>>, ApiError> {
+    let tickets: Vec<TicketInList> = sqlx::query_as(
+        "SELECT t.*, COALESCE((SELECT m.author_type = 'staff' FROM ticket_messages m
+                                WHERE m.ticket_id = t.id AND NOT m.internal
+                                ORDER BY m.created_at DESC LIMIT 1), false) AS answered
+           FROM tickets t WHERE t.customer_id = $1 ORDER BY t.updated_at DESC",
+    )
+    .bind(auth.0.sub)
+    .fetch_all(&state.db)
+    .await?;
     Ok(Json(tickets))
 }
 
@@ -226,6 +239,7 @@ pub(crate) async fn create_ticket(
 
     tx.commit().await?;
 
+    crate::activity::by_customer(&state, &auth.0, "support", "ticket_created", &ticket.subject, format!("Opened the ticket \"{}\"", ticket.subject));
     crate::outbound_webhooks::emit(
         &state,
         "ticket.created",
@@ -361,6 +375,7 @@ pub(crate) async fn upload_attachment(
     request_body = AddMessagePayload,
     responses(
         (status = 200, description = "Posted reply message to ticket", body = TicketMessage),
+        (status = 400, description = "Neither text nor pictures, or too much of it", body = ErrorResponse),
         (status = 404, description = "Ticket not found", body = ErrorResponse)
     )
 )]
@@ -370,9 +385,13 @@ pub(crate) async fn add_message(
     Path(id): Path<Uuid>,
     Json(payload): Json<AddMessagePayload>,
 ) -> Result<Json<TicketMessage>, ApiError> {
-    validate_required_string(&payload.content, "Content")?;
-    validate_string_length(&payload.content, "Content", MAX_STRING_LENGTH)?;
     let attachments = crate::media::validate_ticket_attachments(payload.attachments.as_ref())?;
+    let pictures = attachments.as_array().map_or(0, Vec::len);
+    // A picture needs no words.
+    if pictures == 0 {
+        validate_required_string(&payload.content, "Content")?;
+    }
+    validate_string_length(&payload.content, "Content", MAX_STRING_LENGTH)?;
 
     // verify ownership
     let ticket_exists: Option<Uuid> =
@@ -442,19 +461,26 @@ pub(crate) async fn add_message(
     });
 
     // Notify support staff via email and webhooks
-    crate::mailer::spawn_customer_reply_notification(state.clone(), id, payload.content);
+    let said = match (payload.content.trim().is_empty(), pictures) {
+        (false, _) => payload.content,
+        (true, 1) => "(1 picture)".to_string(),
+        (true, n) => format!("({n} pictures)"),
+    };
+    crate::mailer::spawn_customer_reply_notification(state.clone(), id, said);
     {
-        let pool = state.db.clone();
-        let email = auth.0.email.clone();
+        let (state, who) = (state.clone(), auth.0.clone());
         tokio::spawn(async move {
+            let (pool, email) = (state.db.clone(), who.email.clone());
             let subject: Option<String> = sqlx::query_scalar("SELECT subject FROM tickets WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&pool)
                 .await
                 .ok()
                 .flatten();
+            let subject = subject.unwrap_or_else(|| "ticket".into());
+            crate::activity::by_customer(&state, &who, "support", "ticket_replied", &subject, format!("Replied to the ticket \"{subject}\""));
             let msg = vaultscope_db::webhooks::WebhookMessage::new(
-                format!("Reply on: {}", subject.unwrap_or_else(|| "ticket".into())),
+                format!("Reply on: {subject}"),
                 format!("{email} replied."),
             )
             .link(format!("/tickets/{id}"));

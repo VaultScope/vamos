@@ -101,6 +101,7 @@ pub(crate) async fn complete_link(
     Json(payload): Json<CompleteLinkPayload>,
 ) -> Result<Json<DiscordStatus>, ApiError> {
     discord_roles::complete_link(&state, auth.0.sub, &payload.code, &payload.state).await?;
+    crate::activity::by_customer(&state, &auth.0, "account", "discord_linked", "Discord", "Connected a Discord account");
     get_status(auth, State(state)).await
 }
 
@@ -113,5 +114,6 @@ pub(crate) async fn complete_link(
 )]
 pub(crate) async fn unlink(auth: AuthCustomer, State(state): State<AppState>) -> Result<Json<DiscordStatus>, ApiError> {
     discord_roles::unlink(&state, auth.0.sub).await?;
+    crate::activity::by_customer(&state, &auth.0, "account", "discord_unlinked", "Discord", "Disconnected the Discord account");
     get_status(auth, State(state)).await
 }

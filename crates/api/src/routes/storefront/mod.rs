@@ -6,14 +6,19 @@ pub mod catalog;
 pub mod discord;
 pub mod config;
 pub mod dedicated;
+pub mod forum;
 pub mod invoices;
 pub mod meta;
 pub mod ocd;
+pub mod ocd_backups;
+pub mod ocd_usage;
 pub mod options;
 pub mod orders;
 pub mod partners;
 pub mod profile;
+pub mod servers;
 pub mod services;
+pub mod storage;
 pub mod tickets;
 
 use axum::body::Body;
@@ -25,7 +30,7 @@ use utoipa_axum::router::OpenApiRouter;
 
 use crate::auth::{
     is_api_key_authorized, permissions, is_impersonated_route_allowed, is_impersonated_session, jwt,
-    verify_customer_api_key_db, Audience, AuthenticatedApiKey, CUSTOMER_API_KEY_PREFIX,
+    starts_like_a_key, verify_customer_api_key_db, Audience, AuthenticatedApiKey,
 };
 use crate::error::ApiError;
 use crate::state::AppState;
@@ -45,7 +50,7 @@ async fn api_key_scope_middleware(
             .and_then(|h| h.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .filter(|t| t.starts_with(CUSTOMER_API_KEY_PREFIX))
+            .filter(|t| starts_like_a_key(t))
             .map(str::to_string);
 
         if let Some(tok) = token {
@@ -63,6 +68,11 @@ async fn api_key_scope_middleware(
                 .get(permissions::MCP_GATEWAY_HEADER)
                 .and_then(|h| h.to_str().ok()),
         );
+        if via_mcp {
+            if let Some(client) = req.headers().get(permissions::MCP_CLIENT_HEADER).and_then(|h| h.to_str().ok()) {
+                crate::apps::seen_with(state.db.clone(), v.key_id, client);
+            }
+        }
         if !permissions::channel_allowed(&v.channels, via_mcp) {
             return Err(ApiError::ForbiddenMsg(if via_mcp {
                 "This API key is not enabled for MCP. Enable the MCP channel on the key under Dashboard > API keys.".into()
@@ -82,7 +92,7 @@ async fn api_key_scope_middleware(
             .and_then(|h| h.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim)
-            .filter(|t| !t.starts_with(CUSTOMER_API_KEY_PREFIX))
+            .filter(|t| !starts_like_a_key(t))
             .map(str::to_string)
             .or_else(|| {
                 crate::auth::extract_cookie(req.headers(), crate::auth::SESSION_COOKIE_STOREFRONT)
@@ -112,15 +122,16 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/config", config::routes())
         .nest("/dedicated", dedicated::routes())
         .nest("/discord", discord::routes())
+        .nest("/forum", forum::routes())
         .nest("/invoices", invoices::routes())
         .nest("/meta", meta::routes())
-        .nest("/ocd", ocd::routes())
+        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()))
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())
         .nest("/partners", partners::routes())
         .nest("/ps", partners::routes())
         .nest("/profile", profile::routes())
-        .nest("/services", services::routes())
+        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()))
         .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
         .nest("/tickets", tickets::routes())
         .layer(axum::middleware::from_fn_with_state(

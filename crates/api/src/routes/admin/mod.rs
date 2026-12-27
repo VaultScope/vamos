@@ -7,6 +7,7 @@ pub mod dashboard;
 pub mod departments;
 pub mod email_logs;
 pub mod email_templates;
+pub mod forum;
 pub mod internal_tools;
 pub mod invoices;
 pub mod jobs;
@@ -22,6 +23,7 @@ pub mod discord;
 pub mod products;
 pub mod providers;
 pub mod reliablesite;
+pub mod service_access;
 pub mod service_forms;
 pub mod services;
 pub mod settings;
@@ -44,6 +46,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/departments", departments::routes())
         .nest("/email-logs", email_logs::routes())
         .nest("/email-templates", email_templates::routes())
+        .nest("/forum", forum::routes())
         .nest("/internal-tools", internal_tools::routes())
         .nest("/invoices", invoices::routes())
         .nest("/jobs", jobs::routes())
@@ -58,7 +61,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/products", products::routes())
         .nest("/providers", providers::routes())
         .nest("/reliablesite", reliablesite::routes())
-        .nest("/services", services::routes())
+        .nest("/services", services::routes().merge(service_access::routes()))
         .nest("/service-forms", service_forms::routes())
         .nest("/settings", settings::routes())
         .nest("/staff", staff::routes())

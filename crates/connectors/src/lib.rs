@@ -1,7 +1,10 @@
 pub mod catalog;
 pub mod egg_env;
 pub mod hetzner_cloud;
+pub mod hetzner_live;
+pub mod hetzner_robot;
 pub mod ocd_engine;
+pub mod ocd_live;
 pub mod reliablesite;
 pub mod sftpgo;
 

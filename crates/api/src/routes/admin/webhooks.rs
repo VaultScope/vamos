@@ -261,6 +261,24 @@ pub fn sample_message(event: &str) -> WebhookMessage {
             .link("/blog")
             .public_link("https://vaultscope.de/blog")
             .image("https://vaultscope.de/seo/home.png"),
+        "forum.thread_created" => WebhookMessage::new("How do I mount my storage on Debian 12?", "The connection works with FileZilla, but the drive should also be there after a restart.")
+            .field("Author", "nightowl")
+            .field("Category", "storage")
+            .public_link("https://vaultscope.de/resources/forum"),
+        "forum.reply_created" => WebhookMessage::new("Reply in: How do I mount my storage on Debian 12?", "Use sshfs with an entry in /etc/fstab and the option _netdev.")
+            .field("Author", "rackrat")
+            .field("Category", "storage")
+            .public_link("https://vaultscope.de/resources/forum"),
+        "forum.thread_solved" => WebhookMessage::new("Solved: How do I mount my storage on Debian 12?", "Use sshfs with an entry in /etc/fstab and the option _netdev.")
+            .field("Author", "rackrat")
+            .field("Category", "storage")
+            .severity(Severity::Success)
+            .public_link("https://vaultscope.de/resources/forum"),
+        "forum.post_removed" => WebhookMessage::new("Forum post removed: Cheap game keys", "Buy cheap game keys at my shop.")
+            .field("Author", "keyshop99")
+            .field("Reason", "Advertising is not allowed in the forum.")
+            .link("/forum")
+            .severity(Severity::Warning),
         other => WebhookMessage::new(format!("Test event: {other}"), "This is a test from CAMOS."),
     }
 }

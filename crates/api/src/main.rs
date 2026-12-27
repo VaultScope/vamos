@@ -1,10 +1,14 @@
 mod activity;
 mod analytics;
+mod apps;
+mod app_forms;
 mod auth;
 mod config;
 mod coupons;
 mod data_export;
+mod device;
 mod error;
+mod forum;
 mod mailer;
 mod media;
 mod middleware;
@@ -20,6 +24,7 @@ mod routes;
 // Made-up container logs for local work; never part of a release build.
 #[cfg(debug_assertions)]
 mod sample_logs;
+mod servers;
 mod state;
 mod validation;
 
@@ -37,8 +42,6 @@ use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::EnvFilter;
 
-use vaultscope_connectors::hetzner_cloud::HetznerCloud;
-use vaultscope_connectors::sftpgo::SftpGo;
 use vaultscope_connectors::ProvisioningProvider;
 use vaultscope_jobs::billing::BillingNotifier;
 use vaultscope_jobs::runner::{ConnectorRegistry, JobNotifier, JobRunner};
@@ -55,16 +58,9 @@ struct EnvConnectorRegistry {
 impl ConnectorRegistry for EnvConnectorRegistry {
     async fn get(&self, provider: &str) -> Option<Arc<dyn ProvisioningProvider>> {
         match provider {
-            "hetzner_cloud" => {
-                let token = self.config.hetzner_api_token.as_ref()?.trim().to_string();
-                Some(Arc::new(HetznerCloud::new(token)))
-            }
-            "sftpgo" => {
-                let base_url = self.config.sftpgo_url.as_ref()?.trim().to_string();
-                let admin_user = self.config.sftpgo_user.as_ref()?.trim().to_string();
-                let admin_pass = self.config.sftpgo_pass.as_ref()?.trim().to_string();
-                Some(Arc::new(SftpGo::new(base_url, admin_user, admin_pass)))
-            }
+            "hetzner_cloud" => Some(Arc::new(servers::hetzner_cloud(&self.config)?)),
+            "hetzner_robot" => Some(Arc::new(servers::hetzner_robot())),
+            "sftpgo" => Some(Arc::new(servers::sftpgo(&self.config)?)),
             "reliablesite" => Some(Arc::new(self.config.reliablesite_connector())),
             "ocd_engine" | "odp" | "ocd" | "pelican" => {
                 let engine = self.config.ocd_engine_connector(Some(&self.db)).await;
@@ -317,6 +313,8 @@ async fn async_main() {
     tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
     tokio::spawn(outbound_webhooks::run_worker(state.clone(), shutdown_rx.clone()));
     ocd_versions::spawn_release_refresher(state.db.clone());
+    tokio::spawn(routes::storefront::ocd_usage::run_sampler(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(forum::run_purge(state.clone(), shutdown_rx.clone()));
     tokio::spawn(discord_roles::run_sync_loop(state.clone(), shutdown_rx.clone()));
 
     axum::serve(

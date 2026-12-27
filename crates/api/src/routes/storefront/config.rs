@@ -18,6 +18,8 @@ pub struct StorefrontConfig {
     pub tax_rate_percent: rust_decimal::Decimal,
     pub small_business_exempt: bool,
     pub tax_notice: Option<String>,
+    /// Whether MCP clients can sign in with the customer's account. If not, they need an API key.
+    pub mcp_sign_in: bool,
 }
 
 pub fn routes() -> OpenApiRouter<AppState> {
@@ -88,5 +90,6 @@ pub(crate) async fn get_config(State(state): State<AppState>) -> Result<Json<Sto
         tax_rate_percent: tax_policy.rate_percent,
         small_business_exempt: tax_policy.small_business_exempt,
         tax_notice: tax_policy.tax_notice,
+        mcp_sign_in: crate::auth::permissions::mcp_gateway_ready(),
     }))
 }

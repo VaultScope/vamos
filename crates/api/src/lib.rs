@@ -1,10 +1,14 @@
 pub mod activity;
 pub mod analytics;
+pub mod apps;
+pub mod app_forms;
 pub mod auth;
 pub mod config;
 pub mod coupons;
 pub mod data_export;
+pub mod device;
 pub mod error;
+pub mod forum;
 pub mod mailer;
 pub mod media;
 pub mod middleware;
@@ -20,5 +24,6 @@ pub mod routes;
 // Made-up container logs for local work; never part of a release build.
 #[cfg(debug_assertions)]
 pub mod sample_logs;
+pub mod servers;
 pub mod state;
 pub mod validation;

@@ -464,11 +464,12 @@ pub async fn admin_ipmi(
     auth: AuthAdmin,
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<uuid::Uuid>,
-    payload: Option<Json<AdminIpmiPayload>>,
+    body: axum::body::Bytes,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     crate::require_permission!(auth, state, "services.power");
-    let validated_ip = validate_optional_client_ip(
-        payload.as_ref().and_then(|p| p.0.client_ip.as_deref()),
+    let payload: Option<AdminIpmiPayload> = crate::routes::storefront::services::optional_json(&body)?;
+    validate_optional_client_ip(
+        payload.as_ref().and_then(|p| p.client_ip.as_deref()),
     )?;
 
     let service: Service = sqlx::query_as(
@@ -479,36 +480,21 @@ pub async fn admin_ipmi(
     .await?
     .ok_or_else(|| ApiError::NotFound("Service not found".into()))?;
 
-    let prod_provider: Option<String> =
-        sqlx::query_scalar("SELECT provider FROM products WHERE id = $1")
-            .bind(service.product_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let effective_provider = prod_provider
-        .as_deref()
-        .or_else(|| service.config.get("provider").and_then(|v| v.as_str()))
-        .unwrap_or("");
-    if effective_provider != "reliablesite" {
-        return Err(ApiError::BadRequest(
-            "IPMI access is only supported for dedicated bare-metal services".into(),
-        ));
-    }
+    let access = crate::servers::remote_access(&state, id)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("Remote access isn't set up for this server yet.".into()))?;
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(auth.0.sub),
+        vaultscope_db::models::ActorType::Staff,
+        auth.0.email.clone(),
+        "services".into(),
+        "remote_access_viewed".into(),
+        id.to_string(),
+        format!("Looked at the remote access login of \"{}\"", service.name),
+    );
 
-    let resource_id = if service.provider_resource_id.is_empty() {
-        format!("rs-ds-{}", &service.id.to_string()[..8])
-    } else {
-        service.provider_resource_id.clone()
-    };
-
-    let rs = state.config.reliablesite_connector();
-    let effective_ip = validated_ip
-        .as_deref()
-        .unwrap_or("Admin Staff Session");
-
-    let session = rs.request_ipmi_session(&resource_id, Some(effective_ip)).await
-        .map_err(|e| ApiError::Internal(format!("Failed to generate IPMI session: {e}")))?;
-
-    Ok(axum::Json(session))
+    Ok(axum::Json(crate::servers::ipmi_answer(&service, access)))
 }
 
 #[derive(Deserialize, ToSchema)]

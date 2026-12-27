@@ -215,7 +215,9 @@ pub async fn validate_and_save_ticket_attachment(
         ));
     }
 
-    save_optimized_image(data, "tickets", 2048).await
+    let saved = save_optimized_image(data, "tickets", 2048).await?;
+    // These pictures aren't public: only `/api/uploads/tickets/…` serves them, after checking who asks.
+    Ok(ProcessedImage { url: format!("/api{}", saved.url), ..saved })
 }
 
 /// Extracts the safe stored filename if `raw_url` points to `/uploads/tickets/<filename>`

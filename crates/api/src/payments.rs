@@ -48,6 +48,20 @@ pub async fn reactivate_paid_services(tx: &mut Transaction<'_, Postgres>, invoic
     };
 
     for svc in &rows {
+        let noted = sqlx::query(
+            r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail)
+               SELECT $1, customer_id, 'customer'::actor_type, 'Billing System', 'billing', 'service_resumed', id::text,
+                      'Started "' || name || '" again after its invoice was paid'
+               FROM services WHERE id = $2"#,
+        )
+        .bind(Uuid::now_v7())
+        .bind(svc.id)
+        .execute(&mut *sp)
+        .await;
+        if let Err(e) = noted {
+            tracing::warn!(%invoice_id, service_id = %svc.id, error = %e, "could not record the reactivation");
+            return Vec::new();
+        }
         let provider = svc.provider.as_deref().unwrap_or_default();
         if svc.provider_resource_id.is_empty() || provider.is_empty() || provider == "manual" {
             continue;

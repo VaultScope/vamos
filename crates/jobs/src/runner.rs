@@ -307,7 +307,7 @@ async fn execute_and_persist_job(
                         .unwrap_or("");
 
                     let (target_status, target_order_state) =
-                        if job.target_api == "reliablesite" && ip.is_empty() {
+                        if matches!(job.target_api.as_str(), "reliablesite" | "hetzner_robot") && ip.is_empty() {
                             ("pending", "provisioning")
                         } else {
                             ("running", "active")

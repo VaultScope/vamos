@@ -45,6 +45,7 @@ bcrypt = "0.19.3"
 totp-rs = { version = "5.6", features = ["gen_secret", "qr"] }
 hmac = "0.12"
 sha2 = "0.10"
+base64 = "0.22"
 subtle = "2.5"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 utoipa = { workspace = true }
@@ -54,7 +55,6 @@ webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation",
 webauthn-rs-proto = "0.6"
 
 [dev-dependencies]
-base64 = "0.22"
 p256 = { version = "0.13", features = ["ecdsa"] }
 
 

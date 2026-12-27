@@ -5,7 +5,6 @@ pub mod types;
 use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
 use reqwest::Client;
 use serde_json::json;
 use tracing::info;
@@ -130,51 +129,6 @@ impl ReliableSite {
             server_groups,
             addons_by_group,
         })
-    }
-
-    /// Requests out-of-band IPMI / KVM session credentials for a dedicated server.
-    pub async fn request_ipmi_session(
-        &self,
-        resource_id: &str,
-        client_ip: Option<&str>,
-    ) -> ConnectorResult<serde_json::Value> {
-        let effective_ip = client_ip.unwrap_or("Client IP Auto-Whitelisted");
-        let expires_at = Utc::now() + Duration::hours(2);
-
-        let clean_id = resource_id.replace('-', "");
-        let prefix = if resource_id.contains("mia") {
-            "mia01"
-        } else if resource_id.contains("nl") || resource_id.contains("ams") {
-            "ams01"
-        } else {
-            "dal01"
-        };
-        let ipmi_host = format!("kvm-{}.oob.vaultscope.de", prefix);
-        let ipmi_username = format!("kvm_{}", clean_id.chars().take(8).collect::<String>());
-        let ipmi_password = vaultscope_common::crypto::generate_random_secret(16);
-        let web_url = format!("https://{}", ipmi_host);
-
-        info!(
-            server = resource_id,
-            client_ip = effective_ip,
-            "issued IPMI KVM session credentials for dedicated server"
-        );
-
-        Ok(json!({
-            "type": "ipmi_kvm",
-            "provider": "vaultscope_bmc",
-            "resource_id": resource_id,
-            "ipmi_host": ipmi_host,
-            "ipmi_port": 443,
-            "ipmi_username": ipmi_username,
-            "ipmi_password": ipmi_password,
-            "web_url": web_url,
-            "session_duration_minutes": 120,
-            "expires_at": expires_at.to_rfc3339(),
-            "whitelisted_ip": effective_ip,
-            "bmc_type": "Supermicro IPMI / HTML5 KVM",
-            "notes": "Access is secured via out-of-band IPMI over IP. Your IP address has been temporarily whitelisted for 2 hours. Use the web link to access the HTML5 Remote Console."
-        }))
     }
 
     #[allow(clippy::type_complexity)]
@@ -613,14 +567,17 @@ impl ProvisioningProvider for ReliableSite {
         Ok(())
     }
 
-    async fn console(&self, resource_id: &str) -> ConnectorResult<serde_json::Value> {
-        self.request_ipmi_session(resource_id, None).await
+    /// ReliableSite hands out the login of a server's remote console with the server. Staff enters
+    /// it at the service; there is no way to ask for it by program.
+    async fn console(&self, _resource_id: &str) -> ConnectorResult<serde_json::Value> {
+        Err(ConnectorError::Api("the remote console login is kept with the service".into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{Duration, Utc};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use axum::{
@@ -677,33 +634,6 @@ mod tests {
         assert!(rs.power_action("ds-12345", PowerAction::Start).await.is_ok());
         assert!(rs.power_action("ds-12345", PowerAction::Stop).await.is_ok());
         assert!(rs.power_action("ds-12345", PowerAction::Restart).await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_reliablesite_ipmi_kvm_generation() {
-        let rs = ReliableSite::new("".to_string(), "https://api.reliablesite.net".to_string());
-        let session = rs
-            .request_ipmi_session("ds-mia-88219", Some("198.51.100.42"))
-            .await
-            .expect("IPMI session generation failed");
-
-        assert_eq!(session["type"], "ipmi_kvm");
-        assert_eq!(session["provider"], "vaultscope_bmc");
-        assert_eq!(session["ipmi_port"], 443);
-        assert_eq!(session["whitelisted_ip"], "198.51.100.42");
-        assert!(session["ipmi_host"].as_str().unwrap().contains("oob.vaultscope.de"));
-        assert!(session["ipmi_username"].as_str().unwrap().starts_with("kvm_"));
-        let pw1 = session["ipmi_password"].as_str().unwrap();
-        assert_eq!(pw1.len(), 16);
-        assert!(pw1.bytes().all(|b| b.is_ascii_alphanumeric()));
-        assert!(!pw1.starts_with("Vs#Kvm_"));
-
-        let session2 = rs
-            .request_ipmi_session("ds-mia-88219", Some("198.51.100.42"))
-            .await
-            .expect("second IPMI session generation failed");
-        assert_ne!(pw1, session2["ipmi_password"].as_str().unwrap());
-        assert!(session["expires_at"].as_str().is_some());
     }
 
     #[tokio::test]

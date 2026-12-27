@@ -8,6 +8,34 @@ use vaultscope_common::types::{
 
 use crate::{ConnectorError, ConnectorResult, ProvisioningProvider};
 
+/// A storage as the file server counts it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StorageUse {
+    pub used_bytes: i64,
+    /// 0 = no limit.
+    pub quota_bytes: i64,
+    pub files: i64,
+    pub last_login: Option<chrono::DateTime<chrono::Utc>>,
+    /// The SSH keys that open it, in the OpenSSH format.
+    pub keys: Vec<String>,
+}
+
+fn read_storage(user: &serde_json::Value) -> StorageUse {
+    let number = |name: &str| user[name].as_i64().unwrap_or(0).max(0);
+    StorageUse {
+        used_bytes: number("used_quota_size"),
+        quota_bytes: number("quota_size"),
+        files: number("used_quota_files"),
+        last_login: Some(number("last_login")).filter(|ms| *ms > 0).and_then(chrono::DateTime::from_timestamp_millis),
+        keys: user["public_keys"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| k.as_str().map(str::to_string))
+            .collect(),
+    }
+}
+
 pub struct SftpGo {
     client: Client,
     base_url: String,
@@ -83,6 +111,32 @@ impl SftpGo {
 
         let json = resp.json::<T>().await?;
         Ok(json)
+    }
+
+    async fn user(&self, resource_id: &str) -> ConnectorResult<serde_json::Value> {
+        let resource_id = validate_resource_id(resource_id)?;
+        self.request(reqwest::Method::GET, &format!("/api/v2/users/{resource_id}"), None::<&()>).await
+    }
+
+    pub async fn storage(&self, resource_id: &str) -> ConnectorResult<StorageUse> {
+        Ok(read_storage(&self.user(resource_id).await?))
+    }
+
+    /// Whoever is connected with the old password is disconnected.
+    pub async fn set_password(&self, resource_id: &str, password: &str) -> ConnectorResult<()> {
+        let mut user = self.user(resource_id).await?;
+        user["password"] = json!(password);
+        let path = format!("/api/v2/users/{}?disconnect=1", validate_resource_id(resource_id)?);
+        self.request::<serde_json::Value>(reqwest::Method::PUT, &path, Some(&user)).await.map(|_| ())
+    }
+
+    /// Replaces all SSH keys. The password stays as it is.
+    pub async fn set_keys(&self, resource_id: &str, keys: &[String]) -> ConnectorResult<StorageUse> {
+        let mut user = self.user(resource_id).await?;
+        user["public_keys"] = json!(keys);
+        let path = format!("/api/v2/users/{}", validate_resource_id(resource_id)?);
+        self.request::<serde_json::Value>(reqwest::Method::PUT, &path, Some(&user)).await?;
+        Ok(read_storage(&user))
     }
 }
 
@@ -285,6 +339,50 @@ mod tests {
         assert!(u1.starts_with("vs_123456_"));
         assert!(u2.starts_with("vs_123456_"));
         assert_ne!(u1, u2);
+    }
+
+    #[tokio::test]
+    async fn usage_password_and_keys_go_through_the_user() {
+        use axum::extract::{Request, State};
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+        type Seen = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+        async fn answer(State(seen): State<Seen>, req: Request) -> axum::response::Response {
+            let line = format!("{} {}", req.method(), req.uri());
+            let body = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            if line.ends_with("/token") {
+                return axum::Json(json!({ "access_token": "t" })).into_response();
+            }
+            let put = line.starts_with("PUT");
+            seen.lock().unwrap().push((line, body));
+            if put {
+                return axum::Json(json!({ "message": "User updated" })).into_response();
+            }
+            axum::Json(json!({
+                "username": "vs_1_a", "status": 1, "quota_size": 1000, "used_quota_size": 250, "used_quota_files": 3,
+                "last_login": 1766800000000i64, "public_keys": ["ssh-ed25519 AAAA one"], "permissions": { "/": ["*"] }
+            }))
+            .into_response()
+        }
+        let seen = Seen::default();
+        let app = axum::Router::new().fallback(answer).with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api = SftpGo::new(address, "admin".into(), "pass".into());
+
+        let usage = api.storage("vs_1_a").await.unwrap();
+        assert_eq!((usage.used_bytes, usage.quota_bytes, usage.files, usage.keys.len()), (250, 1000, 3, 1));
+        assert_eq!(usage.last_login.unwrap().timestamp(), 1766800000);
+        let usage = api.set_keys("vs_1_a", &["ssh-ed25519 BBBB two".into()]).await.unwrap();
+        assert_eq!(usage.keys, ["ssh-ed25519 BBBB two"]);
+        api.set_password("vs_1_a", "new-one").await.unwrap();
+        let seen = seen.lock().unwrap();
+        let (keys, password) = (&seen[2], &seen[4]);
+        assert_eq!((keys.0.as_str(), keys.1["password"].is_null()), ("PUT /api/v2/users/vs_1_a", true));
+        assert_eq!(password.0, "PUT /api/v2/users/vs_1_a?disconnect=1");
+        assert_eq!((&password.1["password"], &password.1["quota_size"]), (&json!("new-one"), &json!(1000)));
     }
 
     #[test]

@@ -271,6 +271,141 @@ pub struct OrderPaymentIntentResponse {
     pub payment_intent_id: String,
 }
 
+/// What an order for an app or a game is refused for. Asked before the payment, so nobody pays
+/// for something that can't be set up, and again when the order is placed.
+async fn check_app_order(
+    state: &AppState,
+    customer: Uuid,
+    product: &vaultscope_db::models::Product,
+    t: &vaultscope_db::models::OcdAppTemplate,
+    config: Option<&Value>,
+    is_managed_cloud: bool,
+) -> Result<(), ApiError> {
+    use crate::routes::storefront::ocd;
+    // Nodvard usage agreement §2(2): one Nodvard Deck instance per customer.
+    if t.slug == NODVARD_DECK_SLUG {
+        let existing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND ocd_template_slug = $2 AND status != 'terminated'",
+        )
+        .bind(customer)
+        .bind(NODVARD_DECK_SLUG)
+        .fetch_one(&state.db)
+        .await?;
+        if existing > 0 {
+            return Err(ApiError::BadRequest(
+                "Nodvard Deck is limited to one instance per customer, and you already have one.".into(),
+            ));
+        }
+    }
+    if is_managed_cloud {
+        if !t.allow_managed_commercial {
+            return Err(ApiError::BadRequest(format!(
+                "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
+                t.name, t.spdx_license, t.license_tier
+            )));
+        }
+        if let Some(reason) = ocd::managed_unavailable_reason(t) {
+            return Err(ApiError::BadRequest(format!(
+                "{} isn't available on managed hosting right now: {}",
+                t.name, reason
+            )));
+        }
+        // Without its own egg the app would land on a generic placeholder container.
+        if !ocd::is_managed_deployable(t) {
+            return Err(ApiError::BadRequest(format!(
+                "{} can't be deployed on managed hosting yet.",
+                t.name
+            )));
+        }
+    }
+    ocd::check_product_specs_meet_ocd_template(product, t)?;
+    // Game templates run on the game tiers only, and apps never on a game tier.
+    let game_tpl = ocd::is_game_template(t);
+    if game_tpl != ocd::is_game_product(product) {
+        return Err(ApiError::BadRequest(if game_tpl {
+            format!("{} needs a Game Server plan.", t.name)
+        } else {
+            format!("Game Server plans run games only; choose an OCD plan for {}.", t.name)
+        }));
+    }
+    if game_tpl {
+        let eula = t.compose_template.pointer("/game/eula").and_then(|v| v.as_str());
+        let accepted = config
+            .and_then(|c| c.get("accept_minecraft_eula"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if eula == Some("minecraft") && !accepted {
+            return Err(ApiError::BadRequest(
+                "Please accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to order a Minecraft server.".into(),
+            ));
+        }
+        ocd::check_required_game_env(t, config.and_then(|c| c.get("env")))?;
+    }
+    Ok(())
+}
+
+/// Refuses what the order would refuse, before any money moves: a purchase limit, an app the plan
+/// can't run, settings the app doesn't take. A client that sends no `config` with the payment
+/// still gets these answers from the order.
+async fn check_before_payment(
+    state: &AppState,
+    customer: Uuid,
+    product: &vaultscope_db::models::Product,
+    config: Option<&Value>,
+) -> Result<(), ApiError> {
+    use crate::routes::storefront::ocd;
+    if product.user_limit > 0 {
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND product_id = $2 AND status != 'terminated'",
+        )
+        .bind(customer)
+        .bind(product.id)
+        .fetch_one(&state.db)
+        .await?;
+        if active >= product.user_limit as i64 {
+            return Err(ApiError::BadRequest(
+                "Product purchase limit reached for this account".into(),
+            ));
+        }
+    }
+    let text = |keys: [&str; 2]| {
+        let config = config?;
+        let value = config.get(keys[0]).or_else(|| config.get(keys[1]))?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_lowercase())
+    };
+    let Some(slug) = text(["app_slug", "ocd_template_slug"]) else {
+        return Ok(());
+    };
+    if product.provider != "ocd_engine" && text(["ocd_target_node_id", "target_node_id"]).is_some() {
+        return Ok(());
+    }
+    let t: vaultscope_db::models::OcdAppTemplate =
+        sqlx::query_as("SELECT * FROM ocd_app_templates WHERE slug = $1")
+            .bind(&slug)
+            .fetch_optional(&state.db)
+            .await?
+            .ok_or_else(|| ApiError::BadRequest("Selected OCD application template was not found.".into()))?;
+    check_app_order(state, customer, product, &t, config, true).await?;
+    let env = ocd::sanitize_ocd_order_env(config.and_then(|c| c.get("env")), Some(&t), false)?;
+    let eggs = ocd::prefetch_eggs_for_order(state).await;
+    let image = t
+        .compose_template
+        .pointer("/game/docker_image")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::ocd_versions::newest_image_for_template(&t, eggs.as_deref().unwrap_or(&[])))
+        .unwrap_or_else(|| format!("{}:{}", t.image_repo, t.default_tag));
+    ocd::check_order_env_against_eggs(
+        eggs.as_deref(),
+        t.compose_template.get("pelican_egg_uuid").and_then(|v| v.as_str()),
+        t.compose_template.get("pelican_egg_id").and_then(|v| v.as_i64()),
+        &slug,
+        &env,
+        Some(&image),
+    )
+}
+
 #[utoipa::path(
     post,
     path = "/create-payment-intent",
@@ -314,6 +449,8 @@ pub(crate) async fn create_payment_intent(
     if product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0 {
         return Ok(Json(json!({ "client_secret": null, "payment_intent_id": null, "free": true })));
     }
+
+    check_before_payment(&state, auth.0.sub, &product, payload.config.as_ref()).await?;
 
     let pricing_policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
     let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
@@ -1219,20 +1356,13 @@ pub(crate) async fn place_order(
         .and_then(|c| c.get("image").or_else(|| c.get("os_image")))
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if let Some(img) = custom_image {
-        const ALLOWED_OS_IMAGES: &[&str] = &[
-            "ubuntu-22.04",
-            "ubuntu-24.04",
-            "debian-11",
-            "debian-12",
-            "centos-stream-9",
-            "almalinux-9",
-            "rockylinux-9",
-            "fedora-39",
-            "fedora-40",
-        ];
-        if !ALLOWED_OS_IMAGES.contains(&img) {
+        .filter(|s| !s.is_empty())
+        // Names from before are still understood: `almalinux-9` is `alma-9` now.
+        .map(vaultscope_connectors::hetzner_cloud::image_name);
+    if let Some(img) = &custom_image {
+        let server_type = product.specs.get("server_type").and_then(|v| v.as_str()).unwrap_or("");
+        let architecture = crate::servers::architecture_of(server_type);
+        if !crate::servers::order_systems(&state, architecture).await.iter().any(|s| s.id == *img) {
             return Err(ApiError::BadRequest(format!(
                 "Unsupported OS image '{}'",
                 img
@@ -1240,8 +1370,9 @@ pub(crate) async fn place_order(
         }
     }
     let custom_image = custom_image
+        .as_deref()
         .or_else(|| product.specs.get("image").and_then(|v| v.as_str()))
-        .unwrap_or("ubuntu-22.04");
+        .unwrap_or("ubuntu-24.04");
 
     let mut provision_payload = if is_storage {
         serde_json::json!({
@@ -1589,76 +1720,9 @@ pub(crate) async fn place_order(
             };
 
         if let Some(t) = fetched_template {
-            // Nodvard usage agreement §2(2): one Nodvard Deck instance per customer.
-            if t.slug == NODVARD_DECK_SLUG {
-                let existing: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND ocd_template_slug = $2 AND status != 'terminated'",
-                )
-                .bind(auth.0.sub)
-                .bind(NODVARD_DECK_SLUG)
-                .fetch_one(&state.db)
-                .await?;
-                if existing > 0 {
-                    return Err(ApiError::BadRequest(
-                        "Nodvard Deck is limited to one instance per customer, and you already have one.".into(),
-                    ));
-                }
-            }
-            if is_managed_cloud && !t.allow_managed_commercial {
-                return Err(ApiError::BadRequest(format!(
-                    "Application '{}' uses license '{}' ({}) which restricts commercial managed hosting. Please select one of your own BYO VPS targets or export the portable Docker Compose bundle.",
-                    t.name, t.spdx_license, t.license_tier
-                )));
-            }
-            if is_managed_cloud {
-                if let Some(reason) = crate::routes::storefront::ocd::managed_unavailable_reason(&t) {
-                    return Err(ApiError::BadRequest(format!(
-                        "{} isn't available on managed hosting right now: {}",
-                        t.name, reason
-                    )));
-                }
-                // Without its own egg the app would land on a generic placeholder container.
-                if !crate::routes::storefront::ocd::is_managed_deployable(&t) {
-                    return Err(ApiError::BadRequest(format!(
-                        "{} can't be deployed on managed hosting yet.",
-                        t.name
-                    )));
-                }
-            }
-            crate::routes::storefront::ocd::check_product_specs_meet_ocd_template(
-                &product,
-                &t,
-            )?;
-            // Game templates run on the game tiers only, and apps never on a game tier.
-            let game_tpl = crate::routes::storefront::ocd::is_game_template(&t);
-            let game_prod = crate::routes::storefront::ocd::is_game_product(&product);
-            if game_tpl != game_prod {
-                return Err(ApiError::BadRequest(if game_tpl {
-                    format!("{} needs a Game Server plan.", t.name)
-                } else {
-                    format!("Game Server plans run games only; choose an OCD plan for {}.", t.name)
-                }));
-            }
-            if game_tpl {
-                let meta = t.compose_template.get("game").cloned().unwrap_or_else(|| json!({}));
-                if meta.get("eula").and_then(|v| v.as_str()) == Some("minecraft") {
-                    let accepted = payload
-                        .config
-                        .as_ref()
-                        .and_then(|c| c.get("accept_minecraft_eula"))
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    if !accepted {
-                        return Err(ApiError::BadRequest(
-                            "Please accept the Minecraft EULA (https://aka.ms/MinecraftEULA) to order a Minecraft server.".into(),
-                        ));
-                    }
-                }
-                crate::routes::storefront::ocd::check_required_game_env(
-                    &t,
-                    payload.config.as_ref().and_then(|c| c.get("env")),
-                )?;
-                resolved_game_meta = Some(meta);
+            check_app_order(&state, auth.0.sub, &product, &t, payload.config.as_ref(), is_managed_cloud).await?;
+            if crate::routes::storefront::ocd::is_game_template(&t) {
+                resolved_game_meta = Some(t.compose_template.get("game").cloned().unwrap_or_else(|| json!({})));
             }
             // New servers get the latest version: the newest runtime image, or the latest release
             // for apps on the VaultScope Apps egg.
@@ -2048,6 +2112,8 @@ pub(crate) async fn place_order(
             .is_some()
             .then_some(invoice_total),
     );
+
+    crate::activity::by_customer(&state, &auth.0, "services", "order_placed", service_id, format!("Ordered {}", product.name));
 
     crate::outbound_webhooks::emit(
         &state,

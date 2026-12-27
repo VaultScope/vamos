@@ -11,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
 use crate::openapi::{ErrorResponse, OkResponse};
@@ -47,6 +48,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(update_instance_version))
         .routes(routes!(list_instance_databases, create_instance_database))
         .routes(routes!(reset_instance_database_password, delete_instance_database))
+        .routes(routes!(get_instance_database_password))
         .routes(routes!(list_ocd_domains, create_ocd_domain))
         .routes(routes!(verify_ocd_domain, delete_ocd_domain))
         .routes(routes!(set_primary_ocd_domain))
@@ -494,7 +496,7 @@ pub(crate) async fn game_route_for_service(db: &sqlx::PgPool, srv: &Service) -> 
     Ok(Some(GameRoute { ip, port, srv_service }))
 }
 
-async fn require_running_ocd_service(
+pub(crate) async fn require_running_ocd_service(
     db: &sqlx::PgPool,
     service_id: Uuid,
     customer_id: Uuid,
@@ -1039,7 +1041,7 @@ pub(crate) async fn group_power_action(
     Path(id): Path<Uuid>,
     Json(payload): Json<GroupActionPayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let _group: OcdGroup = sqlx::query_as(
+    let group: OcdGroup = sqlx::query_as(
         "SELECT * FROM ocd_groups WHERE id = $1 AND customer_id = $2",
     )
     .bind(id)
@@ -1087,6 +1089,11 @@ pub(crate) async fn group_power_action(
             }
         };
         results.push(json!({ "service_id": svc.id, "name": svc.name, "result": outcome }));
+    }
+
+    if applied > 0 {
+        let detail = format!("Sent \"{action}\" to {applied} apps of the group \"{}\"", group.name);
+        by_customer(&state, &auth.0, "services", &format!("group_{action}"), &group.name, detail);
     }
 
     Ok(Json(json!({
@@ -1647,19 +1654,8 @@ pub(crate) async fn start_migration(
     .fetch_one(&state.db)
     .await?;
 
-    crate::activity::spawn_record(
-        state.db.clone(),
-        Some(auth.0.sub),
-        vaultscope_db::models::ActorType::Customer,
-        auth.0.email.clone(),
-        "infrastructure".to_string(),
-        "ocd_bundle_exported".to_string(),
-        bundle.stack_name.clone(),
-        format!(
-            "Exported OCD {} '{}' ({} app(s)) as a portable bundle",
-            scope, bundle.stack_name, bundle.apps_count
-        ),
-    );
+    let detail = format!("Exported OCD {scope} '{}' ({} app(s)) as a portable bundle", bundle.stack_name, bundle.apps_count);
+    by_customer(&state, &auth.0, "infrastructure", "ocd_bundle_exported", &bundle.stack_name, detail);
 
     Ok(Json(StartMigrationResponse {
         migration,
@@ -2147,6 +2143,16 @@ pub(crate) async fn update_instance_env(
             })?;
     }
 
+    // A stored setting that can't be sent any more, because the app's form lost it, stays: the
+    // container keeps it as well. One that can be sent and is missing was taken out on purpose.
+    if !switching_app && effective_slug.as_deref() != Some("custom-compose") && !allowed_schema_keys.is_empty() {
+        for (key, value) in existing.config.get("env").and_then(Value::as_object).into_iter().flatten() {
+            if let (Some(value), false) = (value.as_str(), allowed_schema_keys.contains(key)) {
+                sanitized_env.entry(key.clone()).or_insert_with(|| value.to_string());
+            }
+        }
+    }
+
     let mut cfg = existing.config.clone();
     if !cfg.is_object() {
         cfg = json!({});
@@ -2178,6 +2184,7 @@ pub(crate) async fn update_instance_env(
     .bind(auth.0.sub)
     .fetch_one(&state.db)
     .await?;
+    by_customer(&state, &auth.0, "services", "settings_changed", id, format!("Changed the settings of \"{}\"", updated.name));
 
     Ok(Json(crate::reliablesite_catalog::sanitize_service_for_storefront(updated)))
 }
@@ -2375,8 +2382,9 @@ pub(crate) async fn reinstall_pelican_instance(
         ApiError::Internal("Failed to queue container reinstall".into())
     })?;
     if was_running {
-        spawn_start_after_reinstall(state.clone(), pid, id);
+        spawn_start_when_done(state.clone(), pid, id);
     }
+    by_customer(&state, &auth.0, "services", "service_reinstalled", id, format!("Reinstalled \"{}\"", srv.name));
 
     Ok(Json(json!({
         "ok": true,
@@ -2388,9 +2396,9 @@ pub(crate) async fn reinstall_pelican_instance(
     })))
 }
 
-/// Pelican leaves a server stopped after a reinstall: wait for the install to finish (up to
-/// 20 minutes), then start it.
-fn spawn_start_after_reinstall(st: AppState, pid: i64, id: Uuid) {
+/// Pelican leaves a server stopped after a reinstall or a restored backup: wait until that is
+/// done (up to 20 minutes), then start it.
+pub(crate) fn spawn_start_when_done(st: AppState, pid: i64, id: Uuid) {
     tokio::spawn(async move {
         let engine = st.config.ocd_engine_connector(Some(&st.db)).await;
         let started = std::time::Instant::now();
@@ -2402,16 +2410,16 @@ fn spawn_start_after_reinstall(st: AppState, pid: i64, id: Uuid) {
                 Err(_) => return,
             };
             match status.as_deref() {
-                Some("installing") | Some("reinstalling") => seen_installing = true,
+                Some("installing") | Some("reinstalling") | Some("restoring_backup") => seen_installing = true,
                 None if seen_installing || started.elapsed() > std::time::Duration::from_secs(60) => {
                     if let Err(e) = engine.wings_power_action(pid, "start").await {
-                        tracing::warn!("Start after reinstall failed for {}: {}", id, e);
+                        tracing::warn!("Start after reinstall or restore failed for {}: {}", id, e);
                     }
                     return;
                 }
                 None => {}
                 Some(other) => {
-                    tracing::warn!("Reinstall of {} ended in state {}", id, other);
+                    tracing::warn!("Reinstall or restore of {} ended in state {}", id, other);
                     return;
                 }
             }
@@ -2568,7 +2576,7 @@ pub(crate) async fn update_instance_version(
                 ApiError::Internal("Failed to start the update".into())
             })?;
             if was_running {
-                spawn_start_after_reinstall(state.clone(), ctx.pid, id);
+                spawn_start_when_done(state.clone(), ctx.pid, id);
             }
             format!("Updating from {from} to {to}. The app is offline until the update finishes, usually a few minutes.")
         }
@@ -2594,16 +2602,8 @@ pub(crate) async fn update_instance_version(
         _ => return Err(ApiError::BadRequest("This app can't be updated in place.".into())),
     };
 
-    crate::activity::spawn_record(
-        state.db.clone(),
-        Some(auth.0.sub),
-        vaultscope_db::models::ActorType::Customer,
-        auth.0.email.clone(),
-        "ocd".into(),
-        "app_version_update".into(),
-        srv.id.to_string(),
-        format!("Update of {} from {} to {} started (risks accepted)", srv.hostname, from, to),
-    );
+    let detail = format!("Update of {} from {} to {} started (risks accepted)", srv.hostname, from, to);
+    by_customer(&state, &auth.0, "ocd", "app_version_update", srv.id, detail);
 
     Ok(Json(json!({ "ok": true, "from": from, "to": to, "message": message })))
 }
@@ -2735,6 +2735,8 @@ pub(crate) async fn create_instance_database(
                     tracing::error!("Pelican database creation failed for {}: {}", id, e);
                     ApiError::Internal("Failed to create container database".into())
                 })?;
+            let detail = format!("Created the database {} for \"{}\"", created.database, srv.name);
+            by_customer(&state, &auth.0, "services", "database_created", srv.id, detail);
             return Ok(Json(serde_json::to_value(created).unwrap_or_else(|_| json!({}))));
         }
     }
@@ -2770,6 +2772,53 @@ pub(crate) async fn create_instance_database(
         .await?;
 
     Ok(Json(entry))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct DatabasePasswordResponse {
+    password: String,
+}
+
+/// Creating or resetting a database never tells its password, so the customer asks for it here.
+#[utoipa::path(
+    get,
+    path = "/instances/{id}/databases/{db_id}/password",
+    tag = "Storefront OCD",
+    security(("bearer_auth" = [])),
+    params(
+        ("id" = Uuid, Path, description = "Service ID"),
+        ("db_id" = i64, Path, description = "Pelican Database ID")
+    ),
+    responses((status = 200, description = "Password of a managed database. Only for the customer in the browser: neither API keys nor support sessions get it.", body = DatabasePasswordResponse))
+)]
+pub(crate) async fn get_instance_database_password(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path((id, db_id)): Path<(Uuid, i64)>,
+) -> Result<impl IntoResponse, ApiError> {
+    if crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
+    let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
+    let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
+    let gone = || ApiError::NotFound("Container database not found".into());
+    let pid = engine
+        .is_live_pelican()
+        .then(|| engine.parse_pelican_server_id(&srv.provider_resource_id))
+        .flatten()
+        .ok_or_else(gone)?;
+    let failed = |e| {
+        tracing::error!("Pelican database password lookup failed for {}/{}: {}", id, db_id, e);
+        ApiError::Internal("Failed to load container database password".into())
+    };
+    let owned = engine.list_server_databases(pid).await.map_err(failed)?;
+    if !owned.iter().any(|d| d.id == db_id) {
+        return Err(gone());
+    }
+    let password = engine.server_database_password(pid, db_id).await.map_err(failed)?.ok_or_else(gone)?;
+    let detail = format!("Viewed the password of a database of \"{}\"", srv.name);
+    by_customer(&state, &auth.0, "security", "credentials_viewed", srv.id, detail);
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(DatabasePasswordResponse { password })))
 }
 
 #[utoipa::path(
@@ -2810,6 +2859,8 @@ pub(crate) async fn reset_instance_database_password(
                     tracing::error!("Pelican database password reset failed for {}/{}: {}", id, db_id, e);
                     ApiError::Internal("Failed to reset container database password".into())
                 })?;
+            let detail = format!("Set a new password for a database of \"{}\"", srv.name);
+            by_customer(&state, &auth.0, "services", "database_password_reset", srv.id, detail);
         }
     }
     Ok(Json(json!({ "ok": true })))
@@ -2850,6 +2901,8 @@ pub(crate) async fn delete_instance_database(
                     tracing::error!("Pelican database delete failed for {}/{}: {}", id, db_id, e);
                     ApiError::Internal("Failed to delete container database".into())
                 })?;
+            let detail = format!("Deleted a database of \"{}\"", srv.name);
+            by_customer(&state, &auth.0, "services", "database_deleted", srv.id, detail);
         }
     } else {
         let mut cfg = srv.config.clone();
@@ -3398,6 +3451,7 @@ pub(crate) async fn activate_ocd_domain_addon(
     }
 
     tx.commit().await?;
+    by_customer(&state, &auth.0, "billing", "domain_addon_booked", "Domain Add-On", "Booked or kept the Domain Add-On");
 
     Ok(Json(json!({
         "ok": true,
@@ -3434,6 +3488,8 @@ pub(crate) async fn cancel_ocd_domain_addon(
             "No active OCD Domain Add-On found on this account".into(),
         ));
     };
+
+    by_customer(&state, &auth.0, "billing", "domain_addon_cancelled", "Domain Add-On", "Cancelled the Domain Add-On at period end");
 
     Ok(Json(json!({
         "ok": true,
@@ -3826,6 +3882,7 @@ pub(crate) async fn create_ocd_domain(
         .execute(&state.db)
         .await;
     }
+    by_customer(&state, &auth.0, "services", "domain_added", srv.id, format!("Added {} to \"{}\"", created.domain, srv.name));
 
     Ok(Json(created))
 }
@@ -4130,6 +4187,7 @@ pub(crate) async fn delete_ocd_domain(
     .bind(&dom.domain)
     .execute(&state.db)
     .await?;
+    by_customer(&state, &auth.0, "services", "domain_removed", dom.service_id, format!("Removed {}", dom.domain));
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -4168,6 +4226,7 @@ pub(crate) async fn set_primary_ocd_domain(
         .bind(auth.0.sub)
         .execute(&state.db)
         .await?;
+    by_customer(&state, &auth.0, "services", "domain_primary", dom.service_id, format!("Made {} the main address", dom.domain));
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -4467,6 +4526,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             kind: "game".to_string(),
+            service_form_id: None,
         }
     }
 
@@ -4567,6 +4627,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             kind: "app".to_string(),
+            service_form_id: None,
         };
         assert!(check_product_specs_meet_ocd_template(&starter_prod, &heavy_app).is_err());
 

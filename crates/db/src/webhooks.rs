@@ -35,6 +35,10 @@ pub const EVENTS: &[EventDef] = &[
     ev("provider.price_changed", "Providers", "Provider prices changed", "A provider sync found new prices for offers, with old and new prices and the products that use them."),
     ev("product.price_changed", "Products", "Product prices changed", "Customer prices or costs changed (staff edit, markup setting, ReliableSite sync, applied costs), with old and new values."),
     ev("blog.published", "Blog", "Blog post published", "A blog post went live for the first time (sent once per post)."),
+    ev("forum.thread_created", "Forum", "New discussion", "A customer opened a discussion in the forum. Names the username, never the customer."),
+    ev("forum.reply_created", "Forum", "New reply", "Someone replied in a forum discussion."),
+    ev("forum.thread_solved", "Forum", "Discussion solved", "Whoever opened a discussion chose the reply that solved it."),
+    ev("forum.post_removed", "Forum", "Post removed by staff", "Staff removed a post or a discussion, with the reason."),
 ];
 
 pub fn is_known_event(id: &str) -> bool {

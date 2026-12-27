@@ -1,4 +1,5 @@
 use axum::extract::{Path, State};
+use axum::http::HeaderMap;
 use axum::Json;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,18 @@ pub(crate) async fn get_profile(
         .await?
         .ok_or(ApiError::NotFound("customer not found".into()))?;
 
+    profile(&state, customer).await
+}
+
+async fn profile(state: &AppState, customer: Customer) -> Result<Json<ProfileResponse>, ApiError> {
+    let recovery_codes_left = if customer.two_factor_enabled {
+        sqlx::query_scalar("SELECT COUNT(*) FROM customer_mfa_recovery_codes WHERE customer_id = $1 AND used_at IS NULL")
+            .bind(customer.id)
+            .fetch_one(&state.db)
+            .await?
+    } else {
+        0
+    };
     Ok(Json(ProfileResponse {
         id: customer.id,
         username: customer.username,
@@ -72,6 +85,7 @@ pub(crate) async fn get_profile(
         vat_id: customer.vat_id,
         vat_verified: customer.vat_verified,
         two_factor_enabled: customer.two_factor_enabled,
+        recovery_codes_left,
         email_verified: customer.email_verified,
         created_at: customer.created_at,
         updated_at: customer.updated_at,
@@ -99,8 +113,9 @@ pub(crate) struct ChangePasswordPayload {
 pub(crate) async fn change_password(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<ChangePasswordPayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), ApiError> {
     if payload.new_password.len() < 8 {
         return Err(ApiError::BadRequest(
             "New password must be at least 8 characters".into(),
@@ -138,12 +153,12 @@ pub(crate) async fn change_password(
         .map_err(|e| ApiError::Internal(format!("Password hashing task failed: {e}")))?
         .map_err(|_| ApiError::Internal("Failed to hash password".into()))?;
 
-    sqlx::query(
-        "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE id = $2",
+    let auth_version: i64 = sqlx::query_scalar(
+        "UPDATE customers SET password_hash = $1, auth_version = auth_version + 1, updated_at = now() WHERE id = $2 RETURNING auth_version",
     )
     .bind(&new_hash)
     .bind(auth.0.sub)
-    .execute(&state.db)
+    .fetch_one(&state.db)
     .await?;
 
     // Sync password to explicitly linked CAMOS staff account only (never via email collision fallback)
@@ -156,11 +171,15 @@ pub(crate) async fn change_password(
     .await;
 
     let _ = (email, username);
+    crate::activity::by_customer(&state, &auth.0, "security", "password_changed", "Password", "Changed the account password");
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "message": "Password updated."
-    })))
+    Ok((
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        Json(serde_json::json!({
+            "ok": true,
+            "message": "Password updated."
+        })),
+    ))
 }
 
 /// A filtered response that does NOT expose internal admin fields
@@ -180,6 +199,8 @@ pub(crate) struct ProfileResponse {
     vat_id: String,
     vat_verified: bool,
     two_factor_enabled: bool,
+    /// Unused recovery codes. 0 while two-factor sign-in is off.
+    recovery_codes_left: i64,
     email_verified: bool,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: chrono::DateTime<chrono::Utc>,
@@ -344,7 +365,13 @@ pub(crate) async fn update_profile(
     .bind(trimmed_username)
     .bind(auth.0.sub)
     .fetch_optional(&state.db)
-    .await?
+    .await
+    .map_err(|e| match e.as_database_error() {
+        Some(db) if db.constraint() == Some("idx_customers_username_unique") => {
+            ApiError::BadRequest("This username is already taken.".into())
+        }
+        _ => e.into(),
+    })?
     .ok_or(ApiError::NotFound("customer not found".into()))?;
 
     crate::activity::spawn_record(
@@ -378,25 +405,7 @@ pub(crate) async fn update_profile(
         });
     }
 
-    Ok(Json(ProfileResponse {
-        id: customer.id,
-        username: customer.username,
-        name: customer.name,
-        email: customer.email,
-        phone: customer.phone,
-        company: customer.company,
-        address: customer.address,
-        postal_code: customer.postal_code,
-        city: customer.city,
-        country: customer.country,
-        vat_id: customer.vat_id,
-        vat_verified: customer.vat_verified,
-        two_factor_enabled: customer.two_factor_enabled,
-        email_verified: customer.email_verified,
-        created_at: customer.created_at,
-        updated_at: customer.updated_at,
-        last_login: customer.last_login,
-    }))
+    profile(&state, customer).await
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -518,6 +527,7 @@ pub(crate) async fn add_billing_email(
         &customer.company,
         &token,
     );
+    crate::activity::by_customer(&state, &auth.0, "account", "billing_email_added", &email, format!("Added {email} for invoices"));
 
     Ok(Json(billing_email))
 }
@@ -538,16 +548,16 @@ pub(crate) async fn delete_billing_email(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rows = sqlx::query("DELETE FROM customer_billing_emails WHERE id = $1 AND customer_id = $2")
-        .bind(id)
-        .bind(auth.0.sub)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
-
-    if rows == 0 {
+    let removed: Option<String> =
+        sqlx::query_scalar("DELETE FROM customer_billing_emails WHERE id = $1 AND customer_id = $2 RETURNING email")
+            .bind(id)
+            .bind(auth.0.sub)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(email) = removed else {
         return Err(ApiError::NotFound("Billing email not found".into()));
-    }
+    };
+    crate::activity::by_customer(&state, &auth.0, "account", "billing_email_removed", &email, format!("Removed {email} for invoices"));
 
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -658,6 +668,9 @@ pub struct VerifyVatResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
     pub message: String,
+    /// The EU's register gave no answer: `valid` says nothing then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<bool>,
 }
 
 #[utoipa::path(
@@ -820,8 +833,9 @@ pub fn parse_and_validate_vat_id(input: &str) -> Result<(String, String, String)
 pub(crate) async fn enable_mfa(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<MfaEnablePayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), ApiError> {
     let customer = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id = $1")
         .bind(auth.0.sub)
         .fetch_optional(&state.db)
@@ -860,12 +874,12 @@ pub(crate) async fn enable_mfa(
 
     let mut tx = state.db.begin().await?;
 
-    sqlx::query(
-        "UPDATE customers SET two_factor_enabled = true, totp_secret = $2, auth_version = auth_version + 1, updated_at = now() WHERE id = $1",
+    let auth_version: i64 = sqlx::query_scalar(
+        "UPDATE customers SET two_factor_enabled = true, totp_secret = $2, auth_version = auth_version + 1, updated_at = now() WHERE id = $1 RETURNING auth_version",
     )
     .bind(auth.0.sub)
     .bind(&encrypted_secret)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
     // Sync 2FA only to explicitly linked staff rows that do not already have MFA configured
@@ -912,11 +926,14 @@ pub(crate) async fn enable_mfa(
         "Two-factor authentication (TOTP) successfully enabled".to_string(),
     );
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "message": "Two-factor authentication successfully activated.",
-        "recovery_codes": recovery_codes,
-    })))
+    Ok((
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        Json(serde_json::json!({
+            "ok": true,
+            "message": "Two-factor authentication successfully activated.",
+            "recovery_codes": recovery_codes,
+        })),
+    ))
 }
 
 #[utoipa::path(
@@ -933,8 +950,9 @@ pub(crate) async fn enable_mfa(
 pub(crate) async fn disable_mfa(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(payload): Json<MfaDisablePayload>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<(HeaderMap, Json<serde_json::Value>), ApiError> {
     let customer = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id = $1")
         .bind(auth.0.sub)
         .fetch_optional(&state.db)
@@ -1038,11 +1056,11 @@ pub(crate) async fn disable_mfa(
         }
     }
 
-    sqlx::query(
-        "UPDATE customers SET two_factor_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE id = $1",
+    let auth_version: i64 = sqlx::query_scalar(
+        "UPDATE customers SET two_factor_enabled = false, totp_secret = NULL, auth_version = auth_version + 1, updated_at = now() WHERE id = $1 RETURNING auth_version",
     )
     .bind(auth.0.sub)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
 
     sqlx::query(
@@ -1072,10 +1090,13 @@ pub(crate) async fn disable_mfa(
     // Panel staff rights need 2FA: take them away now.
     crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![format!("customer_{}", auth.0.sub)]);
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "message": "Two-factor authentication has been disabled."
-    })))
+    Ok((
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        Json(serde_json::json!({
+            "ok": true,
+            "message": "Two-factor authentication has been disabled."
+        })),
+    ))
 }
 
 #[utoipa::path(
@@ -1156,7 +1177,8 @@ pub(crate) async fn verify_vat(
             Ok(Json(serde_json::json!({
                 "valid": false,
                 "vat_id": raw_vat,
-                "message": "EU VIES service is temporarily unavailable. Please try again shortly."
+                "message": "EU VIES service is temporarily unavailable. Please try again shortly.",
+                "unavailable": true
             })))
         }
         Err(e) => {
@@ -1164,7 +1186,8 @@ pub(crate) async fn verify_vat(
             Ok(Json(serde_json::json!({
                 "valid": false,
                 "vat_id": raw_vat,
-                "message": "EU VIES service is currently unreachable. Please try again shortly."
+                "message": "EU VIES service is currently unreachable. Please try again shortly.",
+                "unavailable": true
             })))
         }
     }

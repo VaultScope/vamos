@@ -663,6 +663,10 @@ pub struct OcdAppTemplate {
     #[sqlx(default)]
     #[serde(default = "default_template_kind")]
     pub kind: String,
+    /// The custom form its settings are edited with; `env_schema` is written from it.
+    #[sqlx(default)]
+    #[serde(default)]
+    pub service_form_id: Option<Uuid>,
 }
 
 fn default_template_kind() -> String {

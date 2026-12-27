@@ -35,6 +35,8 @@ pub struct ProvisionResult {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReinstallParams {
     pub image: String,
+    /// Left out by the dashboard: the server keeps the keys it was made with.
+    #[serde(default)]
     pub ssh_keys: Vec<String>,
 }
 

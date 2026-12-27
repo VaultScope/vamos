@@ -21,6 +21,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_templates, create_template))
         .routes(routes!(update_template, delete_template))
+        .routes(routes!(choose_settings_form))
         .routes(routes!(verify_license))
         .routes(routes!(pelican_status))
         .routes(routes!(pelican_import_egg))
@@ -318,7 +319,8 @@ pub(crate) async fn update_template(
                min_cpu_cores = COALESCE($14, min_cpu_cores),
                min_ram_mb = COALESCE($15, min_ram_mb),
                min_disk_gb = COALESCE($16, min_disk_gb),
-               env_schema = COALESCE($17, env_schema),
+               -- With a form, the settings come from the form only.
+               env_schema = CASE WHEN service_form_id IS NULL THEN COALESCE($17, env_schema) ELSE env_schema END,
                volumes_schema = COALESCE($18, volumes_schema),
                featured = COALESCE($19, featured),
                updated_at = now()
@@ -349,6 +351,47 @@ pub(crate) async fn update_template(
     .await?
     .ok_or_else(|| ApiError::NotFound("OCD template not found".into()))?;
 
+    Ok(Json(tpl))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct ChooseSettingsForm {
+    /// A service form, or `null`: the app then asks for no settings.
+    service_form_id: Option<Uuid>,
+}
+
+/// Chooses the custom form with the settings of an app or game server.
+#[utoipa::path(
+    put,
+    path = "/templates/{id}/form",
+    tag = "Admin OCD",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Template ID")),
+    request_body = ChooseSettingsForm,
+    responses((status = 200, description = "The app now uses the fields of this form", body = OcdAppTemplate))
+)]
+pub(crate) async fn choose_settings_form(
+    auth: AuthAdmin,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<ChooseSettingsForm>,
+) -> Result<Json<OcdAppTemplate>, ApiError> {
+    crate::require_permission!(auth, state, "products.edit");
+    let mut tx = state.db.begin().await?;
+    let settings = match payload.service_form_id {
+        Some(form) => crate::app_forms::env_schema_of_form(&mut tx, form).await?,
+        None => json!([]),
+    };
+    let tpl: OcdAppTemplate = sqlx::query_as(
+        "UPDATE ocd_app_templates SET service_form_id = $1, env_schema = $2, updated_at = now() WHERE id = $3 RETURNING *",
+    )
+    .bind(payload.service_form_id)
+    .bind(settings)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| ApiError::NotFound("OCD template not found".into()))?;
+    tx.commit().await?;
     Ok(Json(tpl))
 }
 

@@ -146,13 +146,23 @@ const QUERIES: &[(&str, &str)] = &[
           ORDER BY t.created_at), '[]')
          FROM tickets t WHERE customer_id = $1",
     ),
+    (
+        "forum_posts.json",
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object('discussion', t.title, 'category', t.category, 'text', p.body,
+             'created_at', p.created_at, 'edited_at', p.edited_at,
+             'removed_at', COALESCE(p.deleted_at, t.deleted_at), 'removed_reason', COALESCE(p.deleted_reason, t.deleted_reason))
+          ORDER BY p.created_at), '[]')
+         FROM forum_posts p JOIN forum_threads t ON t.id = p.thread_id WHERE p.customer_id = $1",
+    ),
     ("billing_emails.json", "SELECT COALESCE(jsonb_agg(to_jsonb(b)), '[]') FROM customer_billing_emails b WHERE customer_id = $1"),
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
     ("marketing_attribution.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM analytics_conversions a WHERE customer_id = $1"),
     ("passkeys.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'created_at', created_at, 'last_used_at', last_used_at) ORDER BY created_at), '[]') FROM customer_passkeys WHERE customer_id = $1"),
     ("coupon_uses.json", "SELECT COALESCE(jsonb_agg(to_jsonb(r) - 'payment_intent_id' ORDER BY r.created_at), '[]') FROM coupon_redemptions r WHERE customer_id = $1"),
     ("cancellations.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.created_at), '[]') FROM cancellation_requests c WHERE customer_id = $1"),
-    ("api_keys.json", "SELECT COALESCE(jsonb_agg(to_jsonb(k) ORDER BY k.created_at), '[]') FROM customer_api_keys k WHERE customer_id = $1"),
+    ("api_keys.json", "SELECT COALESCE(jsonb_agg(to_jsonb(k) - 'key_hash' || jsonb_build_object('used_by',
+             (SELECT COALESCE(jsonb_agg(to_jsonb(c) - 'key_id' ORDER BY c.last_seen_at), '[]') FROM api_key_clients c WHERE c.key_id = k.id)) ORDER BY k.created_at), '[]')
+         FROM customer_api_keys k WHERE customer_id = $1"),
     ("ocd_domains.json", "SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY d.domain), '[]') FROM ocd_domains d WHERE customer_id = $1"),
     ("ocd_groups.json", "SELECT COALESCE(jsonb_agg(to_jsonb(g) ORDER BY g.created_at), '[]') FROM ocd_groups g WHERE customer_id = $1"),
     ("ocd_domain_addons.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM ocd_domain_addons a WHERE customer_id = $1"),
@@ -176,7 +186,7 @@ const README: &str = "VaultScope data export\n\
 \n\
 This archive contains the data stored for your VaultScope account, one JSON file per area:\n\
 account, services, orders, invoices (with line items), support tickets (with messages),\n\
-billing emails, consents, cancellations, API keys (name and permissions only), OCD domains,\n\
+forum posts, billing emails, consents, cancellations, API keys (name and permissions only), OCD domains,\n\
 groups, add-ons, own servers, your Discord link and your account activity.\n\
 \n\
 For your safety, fields that hold secrets are left out: passwords, password hashes, tokens,\n\

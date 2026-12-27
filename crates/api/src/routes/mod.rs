@@ -3,6 +3,7 @@ pub mod analytics;
 pub mod passkeys;
 pub mod auth;
 pub mod health;
+pub mod oauth;
 pub mod ocd_sso;
 pub mod password_reset;
 pub mod storefront;
@@ -275,7 +276,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(axum::middleware::from_fn(rate_limit_middleware))
         .layer(axum::extract::Extension(ticket_download_limiter));
-    let mut app = router.merge(ticket_download_router);
+    let mut app = router.merge(ticket_download_router).nest("/api/oauth", oauth::routes()).merge(oauth::metadata_routes());
 
     for public_dir in ["blog", "media", "avatars", "products"] {
         let dir_path = uploads_path.join(public_dir);

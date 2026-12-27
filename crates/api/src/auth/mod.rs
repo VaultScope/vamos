@@ -14,6 +14,9 @@ use crate::error::ApiError;
 use crate::state::{AppState, SseTicketEntry};
 
 pub const CUSTOMER_API_KEY_PREFIX: &str = "vs_live_";
+/// What an MCP client signs in with after the customer let it in (see `crate::apps`). Behind it
+/// stands an API key like any other.
+pub const APP_TOKEN_PREFIX: &str = "vs_app_";
 const API_KEY_JTI_PREFIX: &str = "api_key:";
 const IMPERSONATE_JTI_PREFIX: &str = "impersonate:";
 
@@ -70,9 +73,11 @@ pub fn is_impersonated_route_allowed(
     if (sub == "/discord" || sub.starts_with("/discord/")) && !is_read {
         return false;
     }
-    if sub.starts_with("/services/")
-        && (sub.ends_with("/credentials") || sub.ends_with("/ipmi") || sub.ends_with("/console"))
-    {
+    // Nobody writes in public in a customer's name.
+    if sub.starts_with("/forum/") && !is_read {
+        return false;
+    }
+    if permissions::reveals_a_login(sub) {
         return false;
     }
     if sub == "/ocd/export"
@@ -85,7 +90,7 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/ocd/instances/") && sub.ends_with("/env") && !is_read {
         return false;
     }
-    if sub.starts_with("/ocd/instances/") && sub.ends_with("/reset-password") {
+    if sub.starts_with("/ocd/instances/") && (sub.ends_with("/password") || sub.ends_with("/reset-password") || sub.ends_with("/download-link")) {
         return false;
     }
     true
@@ -202,9 +207,14 @@ pub async fn verify_customer_live(state: &AppState, claims: &Claims) -> Result<(
     Ok(())
 }
 
+/// Whether a Bearer string is meant to be an API key or an app's token, rather than a session.
+pub fn starts_like_a_key(token: &str) -> bool {
+    token.starts_with(CUSTOMER_API_KEY_PREFIX) || token.starts_with(APP_TOKEN_PREFIX)
+}
+
 /// Returns true when a Bearer string matches the VaultScope customer API key format.
 pub fn is_customer_api_key(token: &str) -> bool {
-    let Some(suffix) = token.strip_prefix(CUSTOMER_API_KEY_PREFIX) else {
+    let Some(suffix) = token.strip_prefix(CUSTOMER_API_KEY_PREFIX).or_else(|| token.strip_prefix(APP_TOKEN_PREFIX)) else {
         return false;
     };
     suffix.len() >= 16
@@ -218,6 +228,11 @@ pub fn hash_api_key(token: &str) -> String {
 }
 
 /// Returns true when `Claims` were minted from a customer API key rather than an interactive JWT.
+/// The API key a request came with, if it came with one.
+pub fn api_key_id(claims: &Claims) -> Option<Uuid> {
+    claims.jti.as_deref()?.strip_prefix(API_KEY_JTI_PREFIX)?.parse().ok()
+}
+
 pub fn is_api_key_session(claims: &Claims) -> bool {
     claims
         .jti
@@ -251,7 +266,7 @@ pub async fn verify_customer_api_key_db(
     }
 
     let key_hash = hash_api_key(raw_token);
-    let row = sqlx::query_as::<_, CustomerApiKeyAuthRow>(
+    let row = sqlx::query_as::<_, CustomerApiKeyAuthRow>(&format!(
         r#"SELECT k.id AS key_id,
                   k.customer_id,
                   c.email,
@@ -266,8 +281,13 @@ pub async fn verify_customer_api_key_db(
                   k.last_used_at
            FROM customer_api_keys k
            JOIN customers c ON c.id = k.customer_id
-           WHERE k.key_hash = $1"#,
-    )
+           {}"#,
+        if raw_token.starts_with(APP_TOKEN_PREFIX) {
+            "JOIN app_tokens t ON t.key_id = k.id WHERE t.token_hash = $1 AND t.kind = 'access' AND t.expires_at > now()"
+        } else {
+            "WHERE k.key_hash = $1"
+        }
+    ))
     .bind(&key_hash)
     .fetch_optional(pool)
     .await?;
@@ -380,6 +400,30 @@ pub fn session_cookie_header(
         .unwrap_or_else(|_| axum::http::HeaderValue::from_static(""))
 }
 
+/// A change of the password or of two-factor sign-in ends every session of the account. The one
+/// that made it goes on: its cookie moves to the new version and ends when it would have anyway.
+/// `auth_version` is what the change itself wrote, so a sign-out that came later still counts.
+/// Only for browsers: whoever sends a token along holds it themselves.
+pub fn renewed_session(state: &AppState, headers: &HeaderMap, claims: &Claims, auth_version: i64) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    let by_cookie = !headers.contains_key(AUTHORIZATION) && extract_cookie(headers, SESSION_COOKIE_STOREFRONT).is_some();
+    if !by_cookie || claims.audience != Audience::Storefront || is_impersonated_session(claims) || is_api_key_session(claims) {
+        return out;
+    }
+    let now = Utc::now().timestamp();
+    let renewed = Claims {
+        iat: now,
+        auth_version: Some(auth_version),
+        jti: Some(Uuid::now_v7().to_string()),
+        ..claims.clone()
+    };
+    if let Ok(token) = jwt::sign(&renewed, &state.config.jwt_secret) {
+        let cookie = session_cookie_header(&Audience::Storefront, &token, renewed.exp - now, state.config.dev_mode);
+        out.insert(axum::http::header::SET_COOKIE, cookie);
+    }
+    out
+}
+
 /// Builds a `Set-Cookie` header value that clears the session cookie immediately.
 pub fn clear_session_cookie_header(audience: &Audience, dev_mode: bool) -> axum::http::HeaderValue {
     let name = session_cookie_name(audience);
@@ -400,7 +444,7 @@ pub async fn authenticate_any_bearer(
             .map(str::trim)
             .ok_or(ApiError::Unauthorized)?;
 
-        if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
+        if starts_like_a_key(token) {
             return authenticate_customer_api_key(state, token).await;
         }
 
@@ -451,7 +495,7 @@ async fn extract_claims(
             .strip_prefix("Bearer ")
             .map(str::trim)
             .ok_or(ApiError::Unauthorized)?;
-        if token.starts_with(CUSTOMER_API_KEY_PREFIX) {
+        if starts_like_a_key(token) {
             if expected_audience != Audience::Storefront {
                 return Err(ApiError::Forbidden);
             }
@@ -658,6 +702,10 @@ mod tests {
         assert!(is_impersonated_route_allowed(&Method::GET, "/services"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/credentials"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/ipmi"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/server/access"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/server/rescue"));
+        assert!(!is_impersonated_route_allowed(&Method::PUT, "/services/1/storage/keys/"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/services/1/server"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/console"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/export"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/migrate"));
@@ -665,6 +713,14 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/migrations/123"));
         assert!(!is_impersonated_route_allowed(&Method::PUT, "/ocd/instances/1/env"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/databases/2/reset-password"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/databases/2/password"));
+        // A backup holds all data of the customer's app.
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/backups/2/download-link"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/backups"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/stats"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/forum/threads"));
+        assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/forum/posts/1"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/forum/threads/a-question-1a2b3c"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/discord/link"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/discord"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/discord"));

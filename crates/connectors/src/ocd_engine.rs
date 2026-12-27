@@ -557,7 +557,7 @@ pub struct OcdEngine {
     pub cloudflare_api_token: Option<String>,
     pub cloudflare_zone_id: Option<String>,
     pub cloudflare_target_ip: String,
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2656,6 +2656,26 @@ impl OcdEngine {
             )
             .await?;
         Ok(res.attributes)
+    }
+
+    /// The password of a managed database. The panel leaves it out unless it is asked for.
+    pub async fn server_database_password(
+        &self,
+        server_id: i64,
+        database_id: i64,
+    ) -> ConnectorResult<Option<String>> {
+        let res: serde_json::Value = self
+            .app_request_json(
+                reqwest::Method::GET,
+                &format!("/servers/{}/databases/{}?include=password", server_id, database_id),
+                None,
+            )
+            .await?;
+        Ok(res
+            .pointer("/attributes/relationships/password/attributes/password")
+            .and_then(serde_json::Value::as_str)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string))
     }
 
     pub async fn reset_server_database_password(

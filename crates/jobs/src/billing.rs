@@ -358,6 +358,16 @@ impl BillingRunner {
                 .bind(row.id)
                 .execute(&mut *tx)
                 .await?;
+                sqlx::query(
+                    r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, created_at)
+                       SELECT $1, customer_id, 'customer'::actor_type, 'Billing System', 'billing', 'service_paused', id::text,
+                              'Paused "' || name || '" because its invoice is overdue', now()
+                       FROM services WHERE id = $2"#,
+                )
+                .bind(Uuid::now_v7())
+                .bind(row.id)
+                .execute(&mut *tx)
+                .await?;
 
                 if !row.provider_resource_id.is_empty() {
                     let stop_already_queued: bool = sqlx::query_scalar(

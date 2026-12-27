@@ -8,6 +8,7 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
 use crate::openapi::{ErrorResponse, OkMessageResponse, OkResponse};
@@ -69,31 +70,50 @@ pub(crate) async fn list_mine(
     // Category/provider of each service's product, including hidden or retired products that
     // the public catalog no longer lists, so clients can tell VPS, dedicated, OCD and storage apart.
     let product_ids: Vec<Uuid> = services.iter().map(|s| s.product_id).collect();
-    let kinds: std::collections::HashMap<Uuid, (String, String)> =
-        sqlx::query_as::<_, (Uuid, String, String)>("SELECT id, category, provider FROM products WHERE id = ANY($1)")
-            .bind(&product_ids)
+    let products: std::collections::HashMap<Uuid, (String, String, String)> =
+        sqlx::query_as::<_, (Uuid, String, String, String)>(
+            "SELECT id, name, category, provider FROM products WHERE id = ANY($1)",
+        )
+        .bind(&product_ids)
+        .fetch_all(&state.db)
+        .await?
+        .into_iter()
+        .map(|(id, n, c, p)| (id, (n, c, p)))
+        .collect();
+    let unpaid: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM services
+         WHERE customer_id = $1 AND status = 'suspended'::service_status AND suspended_for_nonpayment",
+    )
+    .bind(auth.0.sub)
+    .fetch_all(&state.db)
+    .await?;
+    let slugs: Vec<String> = services.iter().filter_map(|s| s.ocd_template_slug.clone()).collect();
+    let apps: std::collections::HashMap<String, String> =
+        sqlx::query_as::<_, (String, String)>("SELECT slug, name FROM ocd_app_templates WHERE slug = ANY($1)")
+            .bind(&slugs)
             .fetch_all(&state.db)
             .await?
             .into_iter()
-            .map(|(id, c, p)| (id, (c, p)))
             .collect();
     Ok(Json(
         services
             .into_iter()
             .map(|s| {
-                let (product_category, product_provider) = kinds.get(&s.product_id).cloned().unzip();
+                let product = products.get(&s.product_id).cloned();
+                let app_name = s.ocd_template_slug.as_ref().and_then(|slug| apps.get(slug).cloned());
                 let service = redact_for_session(
                     crate::reliablesite_catalog::sanitize_service_for_storefront(s),
                     &auth.0,
                     api_key.as_deref(),
                 );
-                StorefrontService { service, product_category, product_provider }
+                let waits_for_payment = unpaid.contains(&service.id);
+                StorefrontService { waits_for_payment, ..StorefrontService::new(service, product, app_name) }
             })
             .collect(),
     ))
 }
 
-/// A service as listed to its owner: the service plus its product's category and provider.
+/// A service as listed to its owner: the service plus its product's name, category and provider.
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct StorefrontService {
     #[serde(flatten)]
@@ -102,10 +122,50 @@ pub(crate) struct StorefrontService {
     product_category: Option<String>,
     /// e.g. `hetzner_cloud`, `reliablesite`, `pelican`, `sftpgo`.
     product_provider: Option<String>,
+    /// The plan, e.g. `Game Server 6 GB`.
+    product_name: Option<String>,
+    /// The app or game type that runs on it, e.g. `Uptime Kuma`. Only for apps and game servers.
+    app_name: Option<String>,
+    /// Suspended because an invoice is overdue: it starts again once that is paid.
+    waits_for_payment: bool,
+    /// What the plan offers, as the catalogue states it: processor, memory, drives and so on. Only
+    /// with a single service. Products that were sold once and are hidden now have it too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    product_specs: Option<Value>,
+}
+
+/// What describes a product. A hidden one may hold more in its specs, which is for staff.
+const PUBLIC_SPECS: [&str; 24] = [
+    "bandwidth", "cores", "cpu", "cpu_cores", "datacenter", "disk", "disk_gb", "gpu", "ipmi", "location", "memory",
+    "network", "nvme", "port", "protocols", "ram", "ram_mb", "region", "storage", "storage_gb", "threads", "traffic",
+    "uplink", "vcpu",
+];
+
+fn public_specs(specs: Value) -> Option<Value> {
+    let Value::Object(mut specs) = specs else { return None };
+    specs.retain(|key, value| PUBLIC_SPECS.contains(&key.as_str()) && !value.is_null());
+    (!specs.is_empty()).then_some(Value::Object(specs))
 }
 
 impl StorefrontService {
-    /// One service as its owner sees it: sanitized, with its product's category and provider,
+    /// `product` is its name, category and provider.
+    fn new(service: Service, product: Option<(String, String, String)>, app_name: Option<String>) -> Self {
+        let (product_name, product_category, product_provider) = match product {
+            Some((name, category, provider)) => (Some(name), Some(category), Some(provider)),
+            None => (None, None, None),
+        };
+        Self {
+            service,
+            product_category,
+            product_provider,
+            product_name,
+            app_name,
+            waits_for_payment: false,
+            product_specs: None,
+        }
+    }
+
+    /// One service as its owner sees it: sanitized, with its product's name, category, provider and specs,
     /// and with OCD settings left out for API keys without `ocd:manage` or impersonating staff.
     /// Every endpoint that returns a single customer service should build it here.
     pub(crate) async fn for_owner(
@@ -114,17 +174,34 @@ impl StorefrontService {
         claims: &crate::auth::Claims,
         api_key: Option<&crate::auth::AuthenticatedApiKey>,
     ) -> Result<Self, ApiError> {
-        let kind: Option<(String, String)> = sqlx::query_as("SELECT category, provider FROM products WHERE id = $1")
-            .bind(service.product_id)
-            .fetch_optional(db)
-            .await?;
-        let (product_category, product_provider) = kind.unzip();
+        let (product, specs) =
+            sqlx::query_as::<_, (String, String, String, Value)>("SELECT name, category, provider, specs FROM products WHERE id = $1")
+                .bind(service.product_id)
+                .fetch_optional(db)
+                .await?
+                .map(|(name, category, provider, specs)| ((name, category, provider), specs))
+                .unzip();
+        let app_name: Option<String> = match &service.ocd_template_slug {
+            Some(slug) => {
+                sqlx::query_scalar("SELECT name FROM ocd_app_templates WHERE slug = $1")
+                    .bind(slug)
+                    .fetch_optional(db)
+                    .await?
+            }
+            None => None,
+        };
         let service = redact_for_session(
             crate::reliablesite_catalog::sanitize_service_for_storefront(service),
             claims,
             api_key,
         );
-        Ok(Self { service, product_category, product_provider })
+        let waits_for_payment = service.status == vaultscope_db::models::ServiceStatus::Suspended
+            && sqlx::query_scalar("SELECT suspended_for_nonpayment FROM services WHERE id = $1")
+                .bind(service.id)
+                .fetch_one(db)
+                .await?;
+        let product_specs = specs.and_then(public_specs);
+        Ok(Self { waits_for_payment, product_specs, ..Self::new(service, product, app_name) })
     }
 }
 
@@ -264,6 +341,7 @@ pub(crate) async fn get_credentials(
             .filter(|s| !s.is_empty())
             .map(str::to_string),
     };
+    by_customer(&state, &auth.0, "security", "credentials_viewed", id, "Viewed the sign-in details of a service");
 
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -354,7 +432,7 @@ fn is_ocd_provider(provider: &str) -> bool {
     matches!(provider, "ocd_engine" | "odp" | "ocd" | "pelican")
 }
 
-async fn get_service_provider(db: &sqlx::PgPool, service: &Service) -> String {
+pub(crate) async fn get_service_provider(db: &sqlx::PgPool, service: &Service) -> String {
     let prod_provider: Option<(String,)> =
         sqlx::query_as("SELECT provider FROM products WHERE id = $1")
             .bind(service.product_id)
@@ -392,6 +470,12 @@ async fn power_action_helper(
         return Err(ApiError::BadRequest("service not yet provisioned".into()));
     }
 
+    let signal = match action {
+        PowerAction::Start => "start",
+        PowerAction::Stop => "stop",
+        PowerAction::Restart => "restart",
+        PowerAction::Reset => "kill",
+    };
     let provider = get_service_provider(&state.db, &service).await;
     if is_ocd_provider(&provider) {
         if matches!(
@@ -404,12 +488,6 @@ async fn power_action_helper(
             ));
         }
 
-        let signal = match action {
-            PowerAction::Start => "start",
-            PowerAction::Stop => "stop",
-            PowerAction::Restart => "restart",
-            PowerAction::Reset => "kill",
-        };
         let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
         let mut wings_state: Option<String> = None;
 
@@ -427,6 +505,7 @@ async fn power_action_helper(
                 .power_action(&service.provider_resource_id, action)
                 .await?;
         }
+        log_power(&state, &auth, &service, signal);
 
         return Ok(Json(json!({
             "ok": true,
@@ -440,6 +519,15 @@ async fn power_action_helper(
         return Err(ApiError::BadRequest(
             "Power actions are only available on active running services".into(),
         ));
+    }
+    // ReliableSite documents no way to restart a server that is already delivered.
+    if provider == "reliablesite" {
+        return Err(ApiError::BadRequest(
+            "This can't be done from here for this server. Write to support and we'll do it for you.".into(),
+        ));
+    }
+    if let Some(waiting) = waiting_job(&state.db, service_id).await? {
+        return Err(ApiError::BadRequest(waiting.into()));
     }
 
     let job_id = Uuid::now_v7();
@@ -458,8 +546,33 @@ async fn power_action_helper(
     .bind(&payload)
     .execute(&state.db)
     .await?;
+    log_power(&state, &auth, &service, signal);
+    crate::servers::touched(&service);
+    super::servers::rescue_is_over(service_id);
 
     Ok(Json(json!({ "job_id": job_id, "status": "queued" })))
+}
+
+/// Why nothing new can be asked of a server right now: an installation can't be interrupted, and
+/// two restarts one after the other help nobody.
+async fn waiting_job(db: &sqlx::PgPool, service: Uuid) -> Result<Option<&'static str>, ApiError> {
+    let task: Option<String> = sqlx::query_scalar(
+        "SELECT task FROM jobs
+         WHERE service_id = $1 AND task IN ('power_action', 'reinstall') AND status IN ('queued', 'in_progress')
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(service)
+    .fetch_optional(db)
+    .await?;
+    Ok(task.map(|task| match task.as_str() {
+        "reinstall" => "The operating system is being installed. Wait until that is done.",
+        _ => "Something is still being done to this server. Try again in a minute.",
+    }))
+}
+
+fn log_power(state: &AppState, auth: &AuthCustomer, service: &Service, signal: &str) {
+    let detail = format!("Sent \"{signal}\" to \"{}\"", service.name);
+    by_customer(state, &auth.0, "services", &format!("power_{signal}"), service.id, detail);
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -486,25 +599,7 @@ pub(crate) async fn reinstall(
     Path(id): Path<Uuid>,
     Json(payload): Json<ReinstallPayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let os_trimmed = payload.os.trim();
-    const ALLOWED_OS_IMAGES: &[&str] = &[
-        "ubuntu-22.04",
-        "ubuntu-24.04",
-        "debian-11",
-        "debian-12",
-        "centos-stream-9",
-        "almalinux-9",
-        "rockylinux-9",
-        "fedora-39",
-        "fedora-40",
-    ];
-    if !ALLOWED_OS_IMAGES.contains(&os_trimmed) {
-        return Err(ApiError::BadRequest(format!(
-            "Unsupported OS image '{}'",
-            os_trimmed
-        )));
-    }
-
+    let os = payload.os.trim();
     let service: Service =
         sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
             .bind(id)
@@ -513,29 +608,33 @@ pub(crate) async fn reinstall(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
-    let provider = get_service_provider(&state.db, &service).await;
-    if provider != "reliablesite" {
-        return Err(ApiError::BadRequest(
-            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
-        ));
-    }
-
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest(
             "Service must be running to reinstall the operating system".into(),
         ));
     }
-
     if service.provider_resource_id.is_empty() {
         return Err(ApiError::BadRequest("service not yet provisioned".into()));
     }
 
     let provider = get_service_provider(&state.db, &service).await;
+    let machine = crate::servers::machine(&state, &provider, &service);
+    // Names from before are still understood: `almalinux-9` is `alma-9` now.
+    let os = vaultscope_connectors::hetzner_cloud::image_name(os);
+    let systems = super::servers::installable(&machine, &service).await?;
+    let system = systems
+        .iter()
+        .find(|s| s.id == os)
+        .ok_or_else(|| ApiError::BadRequest("This operating system isn't available for this server.".into()))?;
+    if let Some(waiting) = waiting_job(&state.db, id).await? {
+        return Err(ApiError::BadRequest(waiting.into()));
+    }
+
     let job_id = Uuid::now_v7();
     let reinstall_payload = json!({
         "resource_id": service.provider_resource_id,
         "params": {
-            "image": os_trimmed
+            "image": system.id
         }
     });
 
@@ -549,6 +648,9 @@ pub(crate) async fn reinstall(
     .bind(&reinstall_payload)
     .execute(&state.db)
     .await?;
+    crate::servers::touched(&service);
+    super::servers::rescue_is_over(id);
+    by_customer(&state, &auth.0, "services", "service_reinstalled", id, format!("Reinstalled \"{}\" with {}", service.name, system.name));
 
     Ok(Json(json!({ "job_id": job_id, "status": "queued" })))
 }
@@ -618,16 +720,7 @@ pub(crate) async fn rename_service(
         .execute(&state.db)
         .await?;
 
-    crate::activity::spawn_record(
-        state.db.clone(),
-        Some(auth.0.sub),
-        vaultscope_db::models::ActorType::Customer,
-        auth.0.email.clone(),
-        "services".to_string(),
-        "service_renamed".to_string(),
-        id.to_string(),
-        format!("Renamed \"{}\" to \"{}\"", service.name, name),
-    );
+    by_customer(&state, &auth.0, "services", "service_renamed", id, format!("Renamed \"{}\" to \"{}\"", service.name, name));
 
     Ok(Json(json!({ "id": id, "name": name })))
 }
@@ -749,6 +842,8 @@ pub(crate) async fn delete_service(
             }
         });
     }
+
+    by_customer(&state, &auth.0, "services", "service_cancelled", id, format!("Cancelled \"{}\" at once", service.name));
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -872,6 +967,7 @@ pub(crate) async fn cancel_service(
             .link(format!("/services/{id}"))
             .severity(vaultscope_db::webhooks::Severity::Warning),
         );
+        by_customer(&state, &auth.0, "services", "service_cancelled", id, format!("Cancelled \"{}\" at once", service.name));
 
         Ok(Json(json!({ "ok": true, "message": "Service cancelled and terminated immediately" })))
     } else {
@@ -910,6 +1006,7 @@ pub(crate) async fn cancel_service(
             .link(format!("/services/{id}"))
             .severity(vaultscope_db::webhooks::Severity::Warning),
         );
+        by_customer(&state, &auth.0, "services", "cancellation_scheduled", id, format!("Cancelled \"{}\" at period end", service.name));
 
         Ok(Json(json!({ "ok": true, "message": "Service scheduled for cancellation at end of billing cycle" })))
     }
@@ -948,6 +1045,8 @@ pub(crate) async fn uncancel_service(
         .bind(id)
         .execute(&state.db)
         .await?;
+
+    by_customer(&state, &auth.0, "services", "cancellation_withdrawn", id, format!("Withdrew the cancellation of \"{}\"", service.name));
 
     Ok(Json(json!({ "ok": true, "message": "Cancellation has been revoked" })))
 }
@@ -999,6 +1098,10 @@ async fn send_cancellation_email(state: &AppState, email_to: &str, service_name:
     }
 }
 
+fn log_console(state: &AppState, auth: &AuthCustomer, service: &Service) {
+    by_customer(state, &auth.0, "services", "console_opened", service.id, format!("Opened the console of \"{}\"", service.name));
+}
+
 #[derive(Deserialize, Default, ToSchema)]
 pub(crate) struct IpmiPayload {
     client_ip: Option<String>,
@@ -1020,8 +1123,9 @@ pub(crate) async fn ipmi_access(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    payload: Option<Json<IpmiPayload>>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    let payload: Option<IpmiPayload> = optional_json(&body)?;
     let service: Service =
         sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
             .bind(id)
@@ -1030,49 +1134,33 @@ pub(crate) async fn ipmi_access(
             .await?
             .ok_or(ApiError::NotFound("service not found".into()))?;
 
-    let provider = get_service_provider(&state.db, &service).await;
-    if provider != "reliablesite" {
-        return Err(ApiError::BadRequest(
-            "IPMI out-of-band console is only available for dedicated bare-metal servers".into(),
-        ));
-    }
-
     if service.status != vaultscope_db::models::ServiceStatus::Running {
         return Err(ApiError::BadRequest(
             "Service must be running to request IPMI access".into(),
         ));
     }
 
-    let client_ip = crate::routes::admin::services::validate_optional_client_ip(
-        payload.as_ref().and_then(|p| p.0.client_ip.as_deref()),
+    crate::routes::admin::services::validate_optional_client_ip(
+        payload.as_ref().and_then(|p| p.client_ip.as_deref()),
     )?;
-    ipmi_access_inner(&state, &service, client_ip.as_deref()).await
+    stored_access(&state, &auth, &service).await
 }
 
-async fn ipmi_access_inner(
-    state: &AppState,
-    service: &Service,
-    client_ip: Option<&str>,
-) -> Result<Json<Value>, ApiError> {
-    let resource_id = if service.provider_resource_id.is_empty() {
-        format!("ds-{}", &service.id.to_string()[..8])
-    } else {
-        service.provider_resource_id.clone()
-    };
-
-    let rs = state.config.reliablesite_connector();
-
-    let mut session = rs.request_ipmi_session(&resource_id, client_ip).await
-        .map_err(|e| ApiError::Internal(format!("Failed to generate IPMI session: {e}")))?;
-
-    if let Some(obj) = session.as_object_mut() {
-        obj.insert(
-            "provider".to_string(),
-            Value::String("vaultscope_bmc".to_string()),
-        );
+/// A body that may be left out. Browsers say that they send JSON even when they send nothing.
+pub(crate) fn optional_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<Option<T>, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
     }
+    serde_json::from_slice(body).map(Some).map_err(|_| ApiError::BadRequest("The request isn't valid JSON.".into()))
+}
 
-    Ok(Json(session))
+/// The login of the remote console that staff has stored with the server.
+async fn stored_access(state: &AppState, auth: &AuthCustomer, service: &Service) -> Result<Json<Value>, ApiError> {
+    let access = crate::servers::remote_access(state, service.id)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest(crate::servers::NO_REMOTE_ACCESS.into()))?;
+    log_console(state, auth, service);
+    Ok(Json(crate::servers::ipmi_answer(service, access)))
 }
 
 #[utoipa::path(
@@ -1109,8 +1197,8 @@ pub(crate) async fn vnc_console(
     }
 
     let provider = get_service_provider(&state.db, &service).await;
-    if provider == "reliablesite" {
-        return ipmi_access_inner(&state, &service, None).await;
+    if matches!(provider.as_str(), "reliablesite" | "hetzner_robot") {
+        return stored_access(&state, &auth, &service).await;
     }
 
     if matches!(provider.as_str(), "ocd_engine" | "odp" | "ocd" | "pelican") {
@@ -1123,6 +1211,7 @@ pub(crate) async fn vnc_console(
                 tracing::error!("Failed to resolve Pelican console URL for {}: {}", service.id, e);
                 ApiError::Internal("Failed to resolve container console session".into())
             })?;
+        log_console(&state, &auth, &service);
         return Ok(Json(info));
     }
 
@@ -1130,16 +1219,16 @@ pub(crate) async fn vnc_console(
         return Err(ApiError::BadRequest("Service is not yet provisioned".into()));
     }
 
-    let token = state.config.hetzner_api_token.as_ref().ok_or_else(|| {
+    let hetzner = crate::servers::hetzner_cloud(&state.config).ok_or_else(|| {
         ApiError::Internal("Hetzner provider not configured in system".into())
     })?;
 
-    let hetzner = vaultscope_connectors::hetzner_cloud::HetznerCloud::new(token.trim().to_string());
-    use vaultscope_connectors::ProvisioningProvider;
-
     let res = hetzner.console(&service.provider_resource_id).await;
     match res {
-        Ok(info) => Ok(Json(info)),
+        Ok(info) => {
+            log_console(&state, &auth, &service);
+            Ok(Json(info))
+        }
         Err(e) => {
             if state.config.dev_mode && service.provider_resource_id.starts_with("srv-") {
                 tracing::warn!("Hetzner console request failed for mock ID {}: {}. Returning simulated session.", service.provider_resource_id, e);

@@ -430,19 +430,8 @@ pub(crate) async fn pay_invoice(
     tx.commit().await?;
     crate::payments::spawn_after_invoice_paid(&state, updated.id, "Stripe");
 
-    crate::activity::spawn_record(
-        state.db.clone(),
-        Some(auth.0.sub),
-        vaultscope_db::models::ActorType::Customer,
-        auth.0.email.clone(),
-        "billing".to_string(),
-        "invoice_paid".to_string(),
-        updated.invoice_number.clone(),
-        format!(
-            "Invoice {} (€{:.2}) paid via Stripe",
-            updated.invoice_number, updated.total
-        ),
-    );
+    let detail = format!("Invoice {} (€{:.2}) paid via Stripe", updated.invoice_number, updated.total);
+    crate::activity::by_customer(&state, &auth.0, "billing", "invoice_paid", &updated.invoice_number, detail);
 
     crate::mailer::spawn_invoice_paid_notification(state.clone(), updated.id);
 

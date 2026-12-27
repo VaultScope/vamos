@@ -215,7 +215,7 @@ async fn unit_sftpgo_provision_uses_csprng_and_unique_username() {
 }
 
 #[tokio::test]
-async fn unit_reliablesite_hardening_scrubs_apikey_uses_https_and_csprng_ipmi() {
+async fn unit_reliablesite_hardening_scrubs_apikey_and_uses_https() {
     assert!(
         DEFAULT_INVENTORY_URL.starts_with("https://"),
         "DEFAULT_INVENTORY_URL must use HTTPS"
@@ -241,14 +241,9 @@ async fn unit_reliablesite_hardening_scrubs_apikey_uses_https_and_csprng_ipmi() 
     );
     assert!(err_msg.contains("ReliableSite Order API request failed"));
 
+    // A console login that nobody has set up is never made up.
     let rs = ReliableSite::new("".to_string(), "https://api.reliablesite.net".to_string());
-    let s1 = rs.request_ipmi_session("ds-nl-123456", Some("198.51.100.1")).await.unwrap();
-    let s2 = rs.request_ipmi_session("ds-nl-123456", Some("198.51.100.1")).await.unwrap();
-    let p1 = s1["ipmi_password"].as_str().unwrap();
-    let p2 = s2["ipmi_password"].as_str().unwrap();
-    assert_eq!(p1.len(), 16);
-    assert_ne!(p1, p2);
-    assert!(!p1.starts_with("Vs#Kvm_"));
+    assert!(rs.console("ds-nl-123456").await.is_err());
 }
 
 #[test]

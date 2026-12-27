@@ -62,7 +62,7 @@ fn cloud_token(state: &AppState) -> Option<String> {
         .map(str::to_string)
 }
 
-fn robot_credentials() -> Option<(String, String)> {
+pub(crate) fn robot_credentials() -> Option<(String, String)> {
     Some((env_nonempty("HETZNER_ROBOT_USER")?, std::env::var("HETZNER_ROBOT_PASSWORD").ok().filter(|p| !p.is_empty())?))
 }
 

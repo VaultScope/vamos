@@ -16,7 +16,9 @@ use std::sync::OnceLock;
 
 use crate::error::ApiError;
 
-/// Granular permissions a customer can grant to an API key.
+/// Granular permissions a customer can grant to an API key. The place in this list is the
+/// permission's bit in the `permissions` number of links such as
+/// `/dashboard/api?action=new_key&permissions=262`, so only ever add at the end.
 pub const GRANULAR_PERMISSIONS: &[&str] = &[
     "account:read",
     "services:read",
@@ -32,6 +34,11 @@ pub const GRANULAR_PERMISSIONS: &[&str] = &[
     "tickets:write",
 ];
 
+/// These permissions as the number that stands in a link.
+pub fn as_number(permissions: &[String]) -> u32 {
+    GRANULAR_PERMISSIONS.iter().enumerate().filter(|(_, p)| permissions.iter().any(|q| q == *p)).fold(0, |sum, (bit, _)| sum | (1 << bit))
+}
+
 /// Legacy bundle scopes, still accepted on create and on existing keys.
 pub const LEGACY_SCOPES: &[&str] = &["read", "services", "support", "full"];
 
@@ -40,6 +47,9 @@ pub const API_KEY_CHANNELS: &[&str] = &["api", "mcp"];
 
 /// Header the hosted MCP server sends to prove a request was relayed by it.
 pub const MCP_GATEWAY_HEADER: &str = "x-vaultscope-mcp-gateway";
+
+/// Header in which the hosted MCP server names the program it relays for ("claude-code/2.1").
+pub const MCP_CLIENT_HEADER: &str = "x-vaultscope-mcp-client";
 
 /// Expands stored grants (granular permissions and legacy bundles) into the
 /// set of granular permissions they confer.
@@ -151,6 +161,15 @@ fn starts(sub: &str, prefix: &str) -> bool {
     sub == prefix || sub.starts_with(&format!("{prefix}/"))
 }
 
+/// Routes of a service that hand out a login, or let somebody in by adding one.
+pub fn reveals_a_login(sub: &str) -> bool {
+    let Some((_, part)) = sub.strip_prefix("/services/").and_then(|rest| rest.split_once('/')) else { return false };
+    matches!(
+        part.trim_end_matches('/'),
+        "credentials" | "ipmi" | "console" | "server/access" | "server/rescue" | "server/root-password" | "storage/password" | "storage/keys"
+    )
+}
+
 /// Maps a storefront request (method + path below `/api/storefront`) to the
 /// permission it needs. Unknown routes are denied.
 pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
@@ -165,6 +184,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
     if sub == "/api-keys/self" && is_read {
         return RouteRule::AnyKey;
     }
+    // Whether an app may use the account is asked of a person.
+    if starts(sub, "/api-keys/request") {
+        return RouteRule::Deny;
+    }
     // Keys never mint/revoke keys or change account and security settings.
     if starts(sub, "/api-keys") && !is_read {
         return RouteRule::Deny;
@@ -173,14 +196,12 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::Deny;
     }
     // Secret-revealing or out-of-band access stays interactive-only.
-    if sub.starts_with("/services/")
-        && (sub.ends_with("/credentials") || sub.ends_with("/ipmi") || sub.ends_with("/console"))
-    {
+    if reveals_a_login(sub) {
         return RouteRule::Deny;
     }
     if sub.starts_with("/ocd/instances/")
         && sub.contains("/databases/")
-        && sub.ends_with("/reset-password")
+        && (sub.ends_with("/password") || sub.ends_with("/reset-password"))
     {
         return RouteRule::Deny;
     }
@@ -195,6 +216,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
             || starts(sub, "/config")
             || starts(sub, "/options")
             || starts(sub, "/blog")
+            || starts(sub, "/forum")
             || starts(sub, "/partners")
             || starts(sub, "/ps")
             || starts(sub, "/meta")
@@ -235,6 +257,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
             return RouteRule::AnyOf(&["services:power"]);
         }
         if has_action && matches!(action, "reinstall" | "cancel" | "uncancel") {
+            return RouteRule::AnyOf(&["services:manage"]);
+        }
+        let part = rest.split_once('/').map_or("", |(_, part)| part);
+        if matches!(part, "server/reverse-dns" | "server/iso") || starts(part, "server/snapshots") {
             return RouteRule::AnyOf(&["services:manage"]);
         }
         if !has_action && (*method == Method::DELETE || *method == Method::PATCH) {
@@ -349,6 +375,12 @@ fn gateway_secret() -> Option<&'static str> {
         .as_deref()
 }
 
+/// Whether the hosted MCP server can prove itself. Tokens for MCP clients work nowhere else, so
+/// without it nobody can get one.
+pub fn mcp_gateway_ready() -> bool {
+    gateway_secret().is_some()
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -413,6 +445,19 @@ mod tests {
         assert!(is_authorized(&Method::POST, "/ocd/domains/addon", &full));
         assert!(!is_authorized(&Method::GET, "/services/1/credentials", &full));
         assert!(!is_authorized(&Method::POST, "/services/1/ipmi", &full));
+        for (method, part) in [
+            (Method::GET, "server/access"),
+            (Method::POST, "server/rescue"),
+            (Method::DELETE, "server/rescue"),
+            (Method::POST, "server/root-password"),
+            (Method::POST, "storage/password"),
+            (Method::PUT, "storage/keys"),
+        ] {
+            assert!(!is_authorized(&method, &format!("/services/1/{part}"), &full), "{part}");
+        }
+        assert!(is_authorized(&Method::PUT, "/services/1/server/reverse-dns", &full));
+        assert!(is_authorized(&Method::DELETE, "/services/1/server/snapshots/7", &full));
+        assert!(is_authorized(&Method::GET, "/services/1/server", &full));
         assert!(!is_authorized(&Method::POST, "/api-keys", &full));
         assert!(!is_authorized(&Method::PUT, "/profile", &full));
         assert!(!is_authorized(&Method::GET, "/orders/checkouts/1", &full));
@@ -421,6 +466,30 @@ mod tests {
             "/ocd/instances/1/databases/2/reset-password",
             &full
         ));
+        assert!(!is_authorized(&Method::GET, "/ocd/instances/1/databases/2/password", &full));
+        assert!(is_authorized(&Method::GET, "/ocd/instances/1/databases", &full));
+    }
+
+    #[test]
+    fn numbers_in_links_never_change() {
+        let bits = [
+            ("account:read", 1), ("services:read", 2), ("services:power", 4), ("services:manage", 8),
+            ("ocd:read", 16), ("ocd:manage", 32), ("orders:ocd", 64), ("orders:create", 128),
+            ("billing:read", 256), ("billing:pay", 512), ("tickets:read", 1024), ("tickets:write", 2048),
+        ];
+        for (name, bit) in bits {
+            assert_eq!(as_number(&g(&[name])), bit, "{name}");
+        }
+        assert_eq!(as_number(&g(&["billing:read", "services:read", "services:power"])), 262);
+        assert_eq!(as_number(&g(&["nonsense"])), 0);
+    }
+
+    #[test]
+    fn only_a_person_lets_an_app_in() {
+        let full = g(&["full"]);
+        for (method, path) in [(Method::GET, "/api-keys/request"), (Method::POST, "/api-keys/request/allow"), (Method::POST, "/api-keys/request/refuse")] {
+            assert!(!is_authorized(&method, path, &full), "{path}");
+        }
     }
 
     #[test]

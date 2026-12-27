@@ -48,17 +48,19 @@ pub(crate) async fn get_options(
     _auth: AuthCustomer,
     State(state): State<AppState>,
 ) -> Result<Json<StorefrontOptions>, ApiError> {
-    let os_images = vec![
-        OsImage { id: "ubuntu-22.04".into(), name: "Ubuntu 22.04".into() },
-        OsImage { id: "ubuntu-24.04".into(), name: "Ubuntu 24.04".into() },
-        OsImage { id: "debian-11".into(), name: "Debian 11".into() },
-        OsImage { id: "debian-12".into(), name: "Debian 12".into() },
-        OsImage { id: "centos-stream-9".into(), name: "CentOS Stream 9".into() },
-        OsImage { id: "almalinux-9".into(), name: "AlmaLinux 9".into() },
-        OsImage { id: "rockylinux-9".into(), name: "Rocky Linux 9".into() },
-    ];
+    let os_images = crate::servers::order_systems(&state, "x86")
+        .await
+        .into_iter()
+        .map(|c| OsImage { id: c.id, name: c.name })
+        .collect();
 
-    let service_forms: Vec<ServiceForm> = sqlx::query_as("SELECT * FROM service_forms ORDER BY created_at DESC")
+    // Forms that only hold the settings of an app or game arrive with the app (`env_schema`).
+    let service_forms: Vec<ServiceForm> = sqlx::query_as(
+        "SELECT f.* FROM service_forms f
+         WHERE EXISTS (SELECT 1 FROM products p WHERE p.service_form_id = f.id)
+            OR NOT EXISTS (SELECT 1 FROM ocd_app_templates t WHERE t.service_form_id = f.id)
+         ORDER BY f.created_at DESC",
+    )
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
