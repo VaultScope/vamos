@@ -1,4 +1,4 @@
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
@@ -16,6 +16,7 @@ use vaultscope_db::models::ServiceForm;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list, create))
+        .routes(routes!(offered))
         .routes(routes!(get_one, update, delete))
 }
 
@@ -109,6 +110,58 @@ pub(crate) struct CreateServiceForm {
     name: String,
     description: String,
     fields: serde_json::Value,
+    /// The products that ask with this form.
+    #[serde(default)]
+    products: Option<Vec<Uuid>>,
+}
+
+/// Makes exactly these products ask with the form. One that had another form changes over.
+async fn assign(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, form: Uuid, products: &[Uuid]) -> Result<(), ApiError> {
+    let known: i64 = sqlx::query_scalar("SELECT count(*) FROM products WHERE id = ANY($1)").bind(products).fetch_one(&mut **tx).await?;
+    if known != products.iter().collect::<std::collections::HashSet<_>>().len() as i64 {
+        return Err(ApiError::BadRequest("One of the products does not exist any more.".into()));
+    }
+    sqlx::query(
+        "UPDATE products SET service_form_id = CASE WHEN id = ANY($2) THEN $1 END, updated_at = now()
+         WHERE (id = ANY($2) AND service_form_id IS DISTINCT FROM $1) OR (service_form_id = $1 AND NOT id = ANY($2))",
+    )
+    .bind(form)
+    .bind(products)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub(crate) struct OfferedQuery {
+    /// Every product of this provider.
+    provider: Option<String>,
+    /// These products, separated by commas.
+    products: Option<String>,
+}
+
+/// What a provider lets customers choose for some products, ready to become fields of a form.
+#[utoipa::path(
+    get,
+    path = "/options",
+    tag = "Admin Service Forms",
+    security(("bearer_auth" = [])),
+    params(OfferedQuery),
+    responses((status = 200, description = "Options with purchase and usual selling prices in EUR, net and per month", body = Vec<crate::order_forms::Offered>))
+)]
+pub(crate) async fn offered(
+    auth: AuthAdmin,
+    State(state): State<AppState>,
+    Query(q): Query<OfferedQuery>,
+) -> Result<Json<Vec<crate::order_forms::Offered>>, ApiError> {
+    crate::require_permission!(auth, state, "forms.manage");
+    let ids: Vec<Uuid> = q.products.unwrap_or_default().split(',').filter_map(|id| Uuid::parse_str(id.trim()).ok()).collect();
+    let products = sqlx::query_as("SELECT * FROM products WHERE provider = $1 OR id = ANY($2) ORDER BY name")
+        .bind(q.provider)
+        .bind(ids)
+        .fetch_all(&state.db)
+        .await?;
+    Ok(Json(crate::order_forms::offered(&state, &products).await?))
 }
 
 #[utoipa::path(
@@ -129,7 +182,9 @@ pub(crate) async fn create(
 ) -> Result<Json<ServiceForm>, ApiError> {
     crate::require_permission!(auth, state, "forms.manage");
     validate_required_string(&payload.name, "Name")?;
+    crate::order_forms::check_fields(&payload.fields).map_err(ApiError::BadRequest)?;
 
+    let mut tx = state.db.begin().await?;
     let form: ServiceForm = sqlx::query_as(
         r#"INSERT INTO service_forms (name, description, fields)
            VALUES ($1, $2, $3)
@@ -138,8 +193,12 @@ pub(crate) async fn create(
     .bind(payload.name)
     .bind(payload.description)
     .bind(payload.fields)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+    if let Some(products) = payload.products {
+        assign(&mut tx, form.id, &products).await?;
+    }
+    tx.commit().await?;
 
     Ok(Json(form))
 }
@@ -149,6 +208,9 @@ pub(crate) struct UpdateServiceForm {
     name: Option<String>,
     description: Option<String>,
     fields: Option<serde_json::Value>,
+    /// The products that ask with this form. Left out, they stay as they are.
+    #[serde(default)]
+    products: Option<Vec<Uuid>>,
 }
 
 #[utoipa::path(
@@ -171,6 +233,9 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateServiceForm>,
 ) -> Result<Json<ServiceForm>, ApiError> {
     crate::require_permission!(auth, state, "forms.manage");
+    if let Some(fields) = &payload.fields {
+        crate::order_forms::check_fields(fields).map_err(ApiError::BadRequest)?;
+    }
     // The form and the apps that use it change together, or not at all.
     let mut tx = state.db.begin().await?;
     let form: ServiceForm = sqlx::query_as(
@@ -190,6 +255,9 @@ pub(crate) async fn update(
     .await?
     .ok_or(ApiError::NotFound("service form not found".into()))?;
     crate::app_forms::apply_form(&mut tx, form.id, &form.fields).await?;
+    if let Some(products) = payload.products {
+        assign(&mut tx, form.id, &products).await?;
+    }
     tx.commit().await?;
 
     Ok(Json(form))

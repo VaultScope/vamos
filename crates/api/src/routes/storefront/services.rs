@@ -32,6 +32,40 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(ipmi_access))
         .routes(routes!(cancel_service))
         .routes(routes!(uncancel_service))
+        .routes(routes!(submit_details))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub(crate) struct OrderDetails {
+    /// The answers by the `key` of their field.
+    #[schema(value_type = Object)]
+    answers: serde_json::Map<String, Value>,
+}
+
+/// Answers what an order still asks for after its payment (`config.order_form.open`). If the
+/// answers cost something, an invoice is made, and the setup starts once it is paid.
+#[utoipa::path(
+    post,
+    path = "/{id}/details",
+    tag = "Storefront Services",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    request_body = OrderDetails,
+    responses(
+        (status = 200, description = "Setup started, or an invoice to pay first", body = crate::order_forms::Submitted),
+        (status = 400, description = "An answer is missing or wrong, or nothing is asked any more", body = ErrorResponse),
+        (status = 404, description = "Service not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn submit_details(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<OrderDetails>,
+) -> Result<Json<crate::order_forms::Submitted>, ApiError> {
+    let done = crate::order_forms::submit(&state, auth.0.sub, id, &Value::Object(payload.answers)).await?;
+    crate::activity::by_customer(&state, &auth.0, "services", "details_added", id, "Added the missing details of an order".to_string());
+    Ok(Json(done))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -816,6 +850,7 @@ pub(crate) async fn delete_service(
         }
     }
 
+    crate::order_forms::void_open_invoice(&state.db, id).await?;
     sqlx::query("UPDATE services SET status = 'terminated' WHERE id = $1")
         .bind(id)
         .execute(&state.db)
@@ -921,6 +956,7 @@ pub(crate) async fn cancel_service(
             .await?;
         }
 
+        crate::order_forms::void_open_invoice(&state.db, id).await?;
         sqlx::query("UPDATE services SET status = 'terminated', cancellation_reason = $1, cancellation_feedback = $2, cancel_at_period_end = false WHERE id = $3")
             .bind(payload.reason.as_deref())
             .bind(payload.feedback.as_deref())

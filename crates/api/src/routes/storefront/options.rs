@@ -64,6 +64,11 @@ pub(crate) async fn get_options(
         .fetch_all(&state.db)
         .await
         .unwrap_or_default();
+    // What costs something depends on the product: `/orders/form/{product}` has it.
+    let service_forms = service_forms
+        .into_iter()
+        .map(|f| ServiceForm { fields: crate::order_forms::without_priced(&f.fields), ..f })
+        .collect();
 
     Ok(Json(StorefrontOptions {
         os_images,

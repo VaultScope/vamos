@@ -85,6 +85,10 @@ pub fn is_impersonated_route_allowed(
     if (sub.starts_with("/notices/") || sub.starts_with("/first-steps/")) && !is_read {
         return false;
     }
+    // These answers may cost something.
+    if sub.starts_with("/services/") && sub.ends_with("/details") && !is_read {
+        return false;
+    }
     if permissions::reveals_a_login(sub) {
         return false;
     }

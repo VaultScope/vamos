@@ -615,6 +615,13 @@ impl BillingRunner {
 
             let mut price = row.price;
             let mut sftp_upgrade = false;
+            // What was chosen in the order form is free during a trial, and paid from now on.
+            let form_extra: rust_decimal::Decimal = row
+                .config
+                .pointer("/order_form/recurring")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default();
 
             if row.is_trial {
                 if row.product_category == "sftp" {
@@ -622,11 +629,11 @@ impl BillingRunner {
                         row.product_price
                     } else {
                         rust_decimal::Decimal::new(1200, 2)
-                    };
+                    } + form_extra;
                     sftp_upgrade = true;
                     info!("service {} (sftp trial) upgrading to paid plan", row.id);
                 } else if price <= rust_decimal::Decimal::ZERO && row.product_price > rust_decimal::Decimal::ZERO {
-                    price = row.product_price;
+                    price = row.product_price + form_extra;
                     info!("service {} trial ended, upgrading to regular price €{}", row.id, price);
                 } else {
                     info!("service {} trial period completed", row.id);

@@ -31,6 +31,50 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(create_payment_intent))
         .routes(routes!(get_checkout))
         .routes(routes!(preview_coupon))
+        .routes(routes!(order_form))
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+pub(crate) struct OrderFormQuery {
+    /// For dedicated servers: the billing cycle that the prices are for. Monthly if left out.
+    billing_cycle: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(crate) struct OrderFormResponse {
+    /// Empty if the product asks for nothing. An answer goes into the order's `config` under its `key`.
+    /// Fields with `after` are asked once the order is paid, on `POST /services/{id}/details`.
+    fields: Vec<crate::order_forms::Asked>,
+}
+
+/// What a product asks for besides its plan, with the price of every choice (net).
+#[utoipa::path(
+    get,
+    path = "/form/{product_id}",
+    tag = "Storefront Orders",
+    security(("bearer_auth" = [])),
+    params(("product_id" = Uuid, Path, description = "Product ID"), OrderFormQuery),
+    responses(
+        (status = 200, description = "Fields to fill in when ordering this product", body = OrderFormResponse),
+        (status = 404, description = "Product not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn order_form(
+    _auth: AuthCustomer,
+    State(state): State<AppState>,
+    axum::extract::Path(product_id): axum::extract::Path<Uuid>,
+    axum::extract::Query(query): axum::extract::Query<OrderFormQuery>,
+) -> Result<Json<OrderFormResponse>, ApiError> {
+    let product = sqlx::query_as::<_, vaultscope_db::models::Product>("SELECT * FROM products WHERE id = $1 AND hidden = false")
+        .bind(product_id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or(ApiError::NotFound("product not found".into()))?;
+    let trial = product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0;
+    let form = crate::order_forms::load(&state, &product, query.billing_cycle.as_deref(), trial).await?;
+    // The options of a dedicated server that are asked now come with the server itself.
+    let fields = form.map(|f| f.fields.into_iter().filter(|f| f.after || f.group.is_none()).collect()).unwrap_or_default();
+    Ok(Json(OrderFormResponse { fields }))
 }
 
 /// Validates a Stripe PaymentIntent ID strictly against `^pi_[A-Za-z0-9]+$`.
@@ -446,7 +490,15 @@ pub(crate) async fn create_payment_intent(
         ));
     }
 
-    if product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0 {
+    let trial = product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0;
+    let cycle = extract_optional_string(
+        payload.billing_cycle.as_deref(),
+        payload.config.as_ref(),
+        &["billing_cycle", "billingCycle"],
+    );
+    let form = crate::order_forms::load(&state, &product, cycle.as_deref(), trial).await?;
+    let extras = crate::order_forms::Priced::of(form, payload.config.as_ref())?;
+    if trial {
         return Ok(Json(json!({ "client_secret": null, "payment_intent_id": null, "free": true })));
     }
 
@@ -456,11 +508,6 @@ pub(crate) async fn create_payment_intent(
     let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
 
     let subtotal_net = if product.provider == "reliablesite" {
-        let cycle = extract_optional_string(
-            payload.billing_cycle.as_deref(),
-            payload.config.as_ref(),
-            &["billing_cycle", "billingCycle"],
-        );
         let opts = extract_config_options(payload.config_options.as_ref(), payload.config.as_ref());
         let quote = reliablesite_catalog::compute_quote_with_policy(
             &state.db,
@@ -482,7 +529,7 @@ pub(crate) async fn create_payment_intent(
         quote.subtotal_net
     } else {
         product.price + product.setup_fee
-    };
+    } + extras.recurring + extras.once;
 
     let stripe_secret = state
         .config
@@ -737,13 +784,15 @@ pub(crate) async fn preview_coupon(
     .await?
     .ok_or(ApiError::NotFound("product not found".into()))?;
     let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
+    let cycle = extract_optional_string(
+        payload.billing_cycle.as_deref(),
+        payload.config.as_ref(),
+        &["billing_cycle", "billingCycle"],
+    );
+    let form = crate::order_forms::load(&state, &product, cycle.as_deref(), false).await?;
+    let extras = crate::order_forms::Priced::so_far(form, payload.config.as_ref())?;
     let subtotal_net = if product.provider == "reliablesite" {
         let pricing_policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
-        let cycle = extract_optional_string(
-            payload.billing_cycle.as_deref(),
-            payload.config.as_ref(),
-            &["billing_cycle", "billingCycle"],
-        );
         let opts = extract_config_options(payload.config_options.as_ref(), payload.config.as_ref());
         reliablesite_catalog::compute_quote_with_policy(
             &state.db,
@@ -760,7 +809,7 @@ pub(crate) async fn preview_coupon(
             return Err(ApiError::BadRequest("Codes can't be used on free trials.".into()));
         }
         product.price + product.setup_fee
-    };
+    } + extras.recurring + extras.once;
     let target = crate::coupons::OrderTarget { product_id: product.id, category: &product.category, subtotal_net };
     let mut conn = state.db.acquire().await?;
     let ev = crate::coupons::evaluate(&mut conn, &code, auth.0.sub, &target, false).await?;
@@ -990,12 +1039,15 @@ pub(crate) async fn place_order(
     let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
 
     let is_reliablesite = product.provider == "reliablesite";
+    let has_trial = !is_reliablesite && effective_trial_days.unwrap_or(0) > 0;
+    let cycle = extract_optional_string(
+        payload.billing_cycle.as_deref(),
+        payload.config.as_ref(),
+        &["billing_cycle", "billingCycle"],
+    );
+    let form = crate::order_forms::load(&state, &product, cycle.as_deref(), has_trial).await?;
+    let extras = crate::order_forms::Priced::of(form, payload.config.as_ref())?;
     let rs_quote = if is_reliablesite {
-        let cycle = extract_optional_string(
-            payload.billing_cycle.as_deref(),
-            payload.config.as_ref(),
-            &["billing_cycle", "billingCycle"],
-        );
         let opts = extract_config_options(payload.config_options.as_ref(), payload.config.as_ref());
         let q = reliablesite_catalog::compute_quote_with_policy(
             &state.db,
@@ -1018,18 +1070,13 @@ pub(crate) async fn place_order(
         None
     };
 
-    let (recurring_net, setup_fee_net, subtotal_net, period_days) = if let Some(ref q) = rs_quote {
-        (q.recurring_net, q.setup_fee_net, q.subtotal_net, q.period_days)
+    let (plan_recurring, plan_setup, period_days) = if let Some(ref q) = rs_quote {
+        (q.recurring_net, q.setup_fee_net, q.period_days)
     } else {
-        (
-            product.price,
-            product.setup_fee,
-            product.price + product.setup_fee,
-            30i64,
-        )
+        (product.price, product.setup_fee, crate::order_forms::period_days(&product))
     };
-
-    let has_trial = !is_reliablesite && effective_trial_days.unwrap_or(0) > 0;
+    let (recurring_net, setup_fee_net) = (plan_recurring + extras.recurring, plan_setup + extras.once);
+    let subtotal_net = recurring_net + setup_fee_net;
 
     // Coupon. A payment started with a code carries a reservation (its discount is what the
     // customer paid). Without a payment the code is checked now, and again with the coupon
@@ -1328,12 +1375,19 @@ pub(crate) async fn place_order(
         0_u64
     };
 
-    let sanitized_rs_config = sanitize_reliablesite_config(payload.config.as_ref());
+    let mut sanitized_rs_config = sanitize_reliablesite_config(payload.config.as_ref());
+    if let Some(obj) = sanitized_rs_config.as_mut().and_then(|v| v.as_object_mut()) {
+        obj.remove("order_form");
+        extras.write_to(obj);
+    }
 
     let mut sanitized_config_value = payload.config.clone().unwrap_or_else(|| json!({}));
     if let Some(obj) = sanitized_config_value.as_object_mut() {
         obj.remove("provider");
         obj.remove("raw_response");
+        // Only the server says what was asked and what it costs.
+        obj.remove("order_form");
+        extras.write_to(obj);
     }
 
     let mut initial_service_config = if let Some(ref q) = rs_quote {
@@ -1350,9 +1404,7 @@ pub(crate) async fn place_order(
     };
 
     let job_id = Uuid::now_v7();
-    let custom_image = payload
-        .config
-        .as_ref()
+    let custom_image = Some(&sanitized_config_value)
         .and_then(|c| c.get("image").or_else(|| c.get("os_image")))
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -1373,6 +1425,9 @@ pub(crate) async fn place_order(
         .as_deref()
         .or_else(|| product.specs.get("image").and_then(|v| v.as_str()))
         .unwrap_or("ubuntu-24.04");
+
+    // The place is up to the customer only if the form of the product asks for it.
+    let chosen_location = extras.answers.iter().find(|a| a.key == "location").map(|a| a.value.as_str());
 
     let mut provision_payload = if is_storage {
         serde_json::json!({
@@ -1411,7 +1466,7 @@ pub(crate) async fn place_order(
     } else {
         serde_json::json!({
             "server_type": product.specs.get("server_type").and_then(|v| v.as_str()).unwrap_or("cx22"),
-            "location": product.specs.get("location").and_then(|v| v.as_str()).unwrap_or("fsn1"),
+            "location": chosen_location.or_else(|| product.specs.get("location").and_then(|v| v.as_str())).unwrap_or("fsn1"),
             "image": custom_image,
             "ssh_keys": [],
             "name": hostname,
@@ -1549,12 +1604,17 @@ pub(crate) async fn place_order(
         }
     }
 
-    let initial_order_state = if verified_payment_intent_id.is_some() {
+    let waiting_note = extras.waits().then(|| format!("We still need a few details from you: {}.", crate::order_forms::names(&extras.open)));
+    let initial_order_state = if waiting_note.is_some() {
+        "action_required"
+    } else if verified_payment_intent_id.is_some() {
         "payment_received"
     } else {
         "provisioning"
     };
-    let initial_order_state_note: Option<&str> = if product.provider == "reliablesite" {
+    let initial_order_state_note: Option<&str> = if waiting_note.is_some() {
+        waiting_note.as_deref()
+    } else if product.provider == "reliablesite" {
         Some("Queued for dedicated hardware provisioning (regularly up to 7 business days after payment).")
     } else {
         None
@@ -1837,6 +1897,18 @@ pub(crate) async fn place_order(
         }
     }
 
+    if let Some(record) = extras.record() {
+        if let Some(obj) = initial_service_config.as_object_mut() {
+            if rs_quote.is_some() {
+                extras.write_to(obj);
+            }
+            obj.insert("order_form".to_string(), record);
+        }
+    }
+    if extras.waits() {
+        crate::order_forms::hold(&mut provision_payload);
+    }
+
     let service_display_name = if let Some(ref slug) = ocd_template_slug {
         format!("{} ({})", product.name, slug)
     } else {
@@ -1919,72 +1991,18 @@ pub(crate) async fn place_order(
             }
         })?;
 
-        if let Some(ref q) = rs_quote {
-            let mut sort_idx = 0i32;
-            for (idx, item) in q.line_items.iter().enumerate() {
-                let item_total = (item.recurring + item.setup_fee).round_dp(2);
-                if idx > 0 && item_total <= Decimal::ZERO {
-                    continue;
-                }
-                let desc = if item.group_name == "Base Server" {
-                    item.label.clone()
-                } else {
-                    format!("{}: {}", item.group_name, item.label)
-                };
-                sqlx::query(
-                    r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
-                    VALUES ($1, $2, $3, 1, $4, $5, $6, $7)"#,
-                )
-                .bind(Uuid::now_v7())
-                .bind(invoice_id)
-                .bind(desc)
-                .bind(item_total)
-                .bind(item_total)
-                .bind(service_id)
-                .bind(sort_idx)
-                .execute(&mut *tx)
-                .await?;
-                sort_idx += 1;
-            }
-        } else if setup_fee_net > Decimal::ZERO {
-            let rec = recurring_net.max(Decimal::ZERO).round_dp(2);
-            let setup = setup_fee_net.max(Decimal::ZERO).round_dp(2);
+        let lines = crate::order_forms::invoice_lines(&product.name, plan_recurring, plan_setup, rs_quote.as_ref(), &extras);
+        for (i, (description, total)) in lines.into_iter().enumerate() {
             sqlx::query(
                 r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
-                VALUES ($1, $2, $3, 1, $4, $5, $6, 0)"#,
+                VALUES ($1, $2, $3, 1, $4, $4, $5, $6)"#,
             )
             .bind(Uuid::now_v7())
             .bind(invoice_id)
-            .bind(&product.name)
-            .bind(rec)
-            .bind(rec)
+            .bind(description)
+            .bind(total)
             .bind(service_id)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
-                VALUES ($1, $2, $3, 1, $4, $5, $6, 1)"#,
-            )
-            .bind(Uuid::now_v7())
-            .bind(invoice_id)
-            .bind(format!("{} (Setup Fee)", product.name))
-            .bind(setup)
-            .bind(setup)
-            .bind(service_id)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query(
-                r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)
-                VALUES ($1, $2, $3, 1, $4, $5, $6, 0)"#,
-            )
-            .bind(Uuid::now_v7())
-            .bind(invoice_id)
-            .bind(&product.name)
-            .bind(subtotal_net.round_dp(2))
-            .bind(subtotal_net.round_dp(2))
-            .bind(service_id)
+            .bind(i as i32)
             .execute(&mut *tx)
             .await?;
         }
@@ -2009,14 +2027,16 @@ pub(crate) async fn place_order(
     }
 
     sqlx::query(
-        r#"INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload)
-        VALUES ($1, 'provision', $2, $3, $4, $5)"#,
+        r#"INSERT INTO jobs (id, task, target_api, customer_id, service_id, request_payload, scheduled_at)
+        VALUES ($1, 'provision', $2, $3, $4, $5, CASE WHEN $6 THEN now() + interval '100 years' ELSE now() END)"#,
     )
     .bind(job_id)
     .bind(&product.provider)
     .bind(auth.0.sub)
     .bind(service_id)
     .bind(&provision_payload)
+    // Until its details are there, the setup of an order never comes due.
+    .bind(extras.waits())
     .execute(&mut *tx)
     .await?;
 
@@ -2112,6 +2132,9 @@ pub(crate) async fn place_order(
             .is_some()
             .then_some(invoice_total),
     );
+    if waiting_note.is_some() {
+        crate::mailer::spawn_order_state_updated_notification(state.clone(), service_id, "action_required".into(), waiting_note.clone());
+    }
 
     crate::activity::by_customer(&state, &auth.0, "services", "order_placed", service_id, format!("Ordered {}", product.name));
 

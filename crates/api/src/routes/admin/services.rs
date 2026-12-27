@@ -360,6 +360,7 @@ pub async fn terminate(
     .fetch_optional(&state.db)
     .await?
     .ok_or_else(|| ApiError::NotFound("Service not found".into()))?;
+    crate::order_forms::void_open_invoice(&state.db, id).await?;
 
     let _ = sqlx::query(
         "UPDATE jobs SET status = 'cancelled'::job_status, completed_at = now() WHERE service_id = $1 AND status = 'queued'::job_status",

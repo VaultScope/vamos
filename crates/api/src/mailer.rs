@@ -1379,7 +1379,8 @@ pub fn spawn_order_state_updated_notification(
         let target_url = if is_dedicated {
             format!("{}/dashboard/ds/{}", base_url, service_id)
         } else {
-            format!("{}/dashboard/orders", base_url)
+            // The page sends every kind of service to its own address.
+            format!("{}/dashboard/vps/{}", base_url, service_id)
         };
         let subject = format!("[VaultScope] Order Status Update ({}): {}", state_label, service_name);
         let body = format!(

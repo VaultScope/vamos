@@ -104,6 +104,7 @@ pub async fn after_invoice_paid(tx: &mut Transaction<'_, Postgres>, invoice_id: 
     reactivate_paid_services(tx, invoice_id).await;
     apply_paid_sftp_quota(tx, invoice_id).await;
     reactivate_paid_domain_addon(tx, invoice_id).await;
+    crate::order_forms::after_invoice_paid(tx, invoice_id).await;
     crate::outbound_webhooks::queue_invoice_paid(tx, invoice_id, via).await;
 }
 

@@ -55,6 +55,10 @@ pub fn env_schema_from_fields(fields: &Value) -> Result<Value, String> {
             return Err(format!("The variable \"{key}\" is used twice."));
         }
 
+        if crate::order_forms::is_priced(field) {
+            return Err(format!("\"{label}\": the settings of an app or game are free and part of the order. Prices and questions after the payment are for products."));
+        }
+
         let kind = Some(text(field, "type")).filter(|s| !s.is_empty()).unwrap_or("text");
         let default = field.get("default").and_then(Value::as_str).unwrap_or("");
         let mut entry = Map::new();

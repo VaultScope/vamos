@@ -13,6 +13,7 @@ pub mod mailer;
 pub mod media;
 pub mod middleware;
 pub mod openapi;
+pub mod order_forms;
 pub mod notices;
 pub mod sessions;
 pub mod ticket_stream;

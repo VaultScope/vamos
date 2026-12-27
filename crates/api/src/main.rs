@@ -13,6 +13,7 @@ mod mailer;
 mod media;
 mod middleware;
 mod openapi;
+mod order_forms;
 mod notices;
 mod sessions;
 mod ticket_stream;

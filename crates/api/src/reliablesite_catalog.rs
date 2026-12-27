@@ -375,6 +375,8 @@ pub struct DedicatedAddonOption {
     pub addon_id: i32,
     pub group_id: i32,
     pub addon_description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub addon_description_de: Option<String>,
     pub sort_order: i32,
     pub setup_1_month: Decimal,
     pub setup_3_month: Decimal,
@@ -394,6 +396,15 @@ pub struct DedicatedAddonOption {
 pub struct DedicatedAddonGroupView {
     pub group_id: i32,
     pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description_de: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help_de: Option<String>,
+    /// Whether most customers can leave it as it is. Only said by an order form.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advanced: Option<bool>,
     pub sort_order: i32,
     pub required: bool,
     pub options: Vec<DedicatedAddonOption>,
@@ -412,8 +423,12 @@ pub struct DedicatedProductOptionsResponse {
 pub struct QuoteLineItem {
     pub group_id: Option<i32>,
     pub group_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name_de: Option<String>,
     pub addon_id: Option<i32>,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_de: Option<String>,
     pub recurring: Decimal,
     pub setup_fee: Decimal,
 }
@@ -694,7 +709,8 @@ pub async fn get_product_options_with_policy(
         server.stock = s;
     }
 
-    let groups = load_server_groups_with_addons(db, server.product_id).await?;
+    let rules = crate::order_forms::GroupRules::load(db, product).await?;
+    let groups = rules.apply(load_server_groups_with_addons(db, server.product_id).await?);
 
     let mut available_cycles = Vec::new();
     for cycle in OrderBillingCycle::ALL {
@@ -713,6 +729,10 @@ pub async fn get_product_options_with_policy(
 
     let mut default_config_options = BTreeMap::new();
     for g in &groups {
+        if let Some(chosen) = rules.default_of(g) {
+            default_config_options.insert(g.group_id.to_string(), chosen as u32);
+            continue;
+        }
         // Prefer the lowest-cost 1m option (typically $0.00 included baseline), breaking ties by sort_order
         if let Some(best) = g
             .options
@@ -764,6 +784,9 @@ pub async fn get_dedicated_options_with_policy(
     policy: DedicatedPricingPolicy,
 ) -> Result<DedicatedProductOptionsResponse, ApiError> {
     let raw = get_product_options_with_policy(db, product, live_stock_override, policy).await?;
+    let rules = crate::order_forms::GroupRules::load(db, product).await?;
+    // A negative price says that the option can't be had in this cycle.
+    let price = |o: &ReliableSiteAddon, cycle| rules.price(o, cycle, policy).unwrap_or((Decimal::NEGATIVE_ONE, Decimal::ZERO));
     Ok(DedicatedProductOptionsResponse {
         product_id: raw.vaultscope_product_id,
         server: DedicatedServerSummary {
@@ -777,31 +800,37 @@ pub async fn get_dedicated_options_with_policy(
         groups: raw
             .groups
             .into_iter()
-            .map(|g| DedicatedAddonGroupView {
+            .map(|g| (rules.words(g.group_id), g))
+            .map(|(words, g)| DedicatedAddonGroupView {
                 group_id: g.group_id,
                 description: g.description,
+                description_de: words.label_de,
+                help: words.help,
+                help_de: words.help_de,
+                advanced: words.advanced,
                 sort_order: g.sort_order,
                 required: g.required,
                 options: g
                     .options
                     .into_iter()
                     .map(|o| DedicatedAddonOption {
+                        addon_description: o.addon_description.clone(),
+                        addon_description_de: rules.addon_de(o.group_id, o.addon_id),
                         addon_id: o.addon_id,
                         group_id: o.group_id,
-                        addon_description: o.addon_description,
                         sort_order: o.sort_order,
-                        setup_1_month: convert_usd_to_retail_eur(o.setup_1_month, policy),
-                        setup_3_month: convert_usd_to_retail_eur(o.setup_3_month, policy),
-                        setup_6_month: convert_usd_to_retail_eur(o.setup_6_month, policy),
-                        setup_12_month: convert_usd_to_retail_eur(o.setup_12_month, policy),
-                        setup_24_month: convert_usd_to_retail_eur(o.setup_24_month, policy),
-                        setup_36_month: convert_usd_to_retail_eur(o.setup_36_month, policy),
-                        recurring_1_month: convert_usd_to_retail_eur(o.recurring_1_month, policy),
-                        recurring_3_month: convert_usd_to_retail_eur(o.recurring_3_month, policy),
-                        recurring_6_month: convert_usd_to_retail_eur(o.recurring_6_month, policy),
-                        recurring_12_month: convert_usd_to_retail_eur(o.recurring_12_month, policy),
-                        recurring_24_month: convert_usd_to_retail_eur(o.recurring_24_month, policy),
-                        recurring_36_month: convert_usd_to_retail_eur(o.recurring_36_month, policy),
+                        setup_1_month: price(&o, OrderBillingCycle::Monthly).1,
+                        setup_3_month: price(&o, OrderBillingCycle::Quarterly).1,
+                        setup_6_month: price(&o, OrderBillingCycle::Semiannually).1,
+                        setup_12_month: price(&o, OrderBillingCycle::Annually).1,
+                        setup_24_month: price(&o, OrderBillingCycle::Biennially).1,
+                        setup_36_month: price(&o, OrderBillingCycle::Triennially).1,
+                        recurring_1_month: price(&o, OrderBillingCycle::Monthly).0,
+                        recurring_3_month: price(&o, OrderBillingCycle::Quarterly).0,
+                        recurring_6_month: price(&o, OrderBillingCycle::Semiannually).0,
+                        recurring_12_month: price(&o, OrderBillingCycle::Annually).0,
+                        recurring_24_month: price(&o, OrderBillingCycle::Biennially).0,
+                        recurring_36_month: price(&o, OrderBillingCycle::Triennially).0,
                     })
                     .collect(),
             })
@@ -939,7 +968,8 @@ pub async fn compute_quote_with_policy(
 
     let (base_recurring, base_setup) =
         retail_base_for_cycle(product, &server, cycle, upstream_rec, policy);
-    let groups = load_server_groups_with_addons(db, server.product_id).await?;
+    let rules = crate::order_forms::GroupRules::load(db, product).await?;
+    let groups = rules.apply(load_server_groups_with_addons(db, server.product_id).await?);
 
     let group_map: HashMap<i32, &ReliableSiteConfigGroupView> =
         groups.iter().map(|g| (g.group_id, g)).collect();
@@ -1006,8 +1036,10 @@ pub async fn compute_quote_with_policy(
     let mut line_items = vec![QuoteLineItem {
         group_id: None,
         group_name: "Base Server".to_string(),
+        group_name_de: None,
         addon_id: None,
         label: server.description.clone(),
+        label_de: None,
         recurring: base_recurring,
         setup_fee: base_setup,
     }];
@@ -1028,17 +1060,13 @@ pub async fn compute_quote_with_policy(
                 ))
             })?;
 
-        let add_rec_usd = addon_recurring_for_cycle(addon, cycle).ok_or_else(|| {
+        let (add_rec, add_setup) = rules.price(addon, cycle, policy).ok_or_else(|| {
             ApiError::BadRequest(format!(
                 "Addon '{}' is not available on billing cycle '{}'",
                 addon.addon_description,
                 cycle.as_str()
             ))
         })?;
-        let add_setup_usd = addon_setup_for_cycle(addon, cycle);
-
-        let add_rec = convert_usd_to_retail_eur(add_rec_usd, policy);
-        let add_setup = convert_usd_to_retail_eur(add_setup_usd, policy);
 
         recurring_net += add_rec;
         setup_fee_net += add_setup;
@@ -1046,8 +1074,10 @@ pub async fn compute_quote_with_policy(
         line_items.push(QuoteLineItem {
             group_id: Some(grp.group_id),
             group_name: grp.description.clone(),
+            group_name_de: rules.words(grp.group_id).label_de,
             addon_id: Some(addon.addon_id),
             label: addon.addon_description.clone(),
+            label_de: rules.addon_de(grp.group_id, addon.addon_id),
             recurring: add_rec,
             setup_fee: add_setup,
         });

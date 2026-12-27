@@ -226,6 +226,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
             || starts(sub, "/meta")
             || starts(sub, "/ocd/apps")
             || starts(sub, "/ocd/games")
+            || starts(sub, "/orders/form")
             || (sub.starts_with("/dedicated/products/") && sub.ends_with("/options")))
     {
         return RouteRule::AnyKey;
