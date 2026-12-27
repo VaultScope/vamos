@@ -13,6 +13,7 @@ mod mailer;
 mod media;
 mod middleware;
 mod openapi;
+mod notices;
 mod outbound_webhooks;
 mod payments;
 mod ocd_versions;

@@ -154,6 +154,7 @@ const QUERIES: &[(&str, &str)] = &[
           ORDER BY p.created_at), '[]')
          FROM forum_posts p JOIN forum_threads t ON t.id = p.thread_id WHERE p.customer_id = $1",
     ),
+    ("hidden_notifications.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('title', n.title_en, 'hidden_at', d.created_at) ORDER BY d.created_at), '[]') FROM notice_dismissals d JOIN notices n ON n.id = d.notice_id WHERE d.customer_id = $1"),
     ("billing_emails.json", "SELECT COALESCE(jsonb_agg(to_jsonb(b)), '[]') FROM customer_billing_emails b WHERE customer_id = $1"),
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
     ("marketing_attribution.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM analytics_conversions a WHERE customer_id = $1"),

@@ -13,6 +13,7 @@ pub mod mailer;
 pub mod media;
 pub mod middleware;
 pub mod openapi;
+pub mod notices;
 pub mod outbound_webhooks;
 pub mod payments;
 pub mod discord_roles;

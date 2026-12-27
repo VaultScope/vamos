@@ -77,6 +77,10 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/forum/") && !is_read {
         return false;
     }
+    // Hiding a notice for good is up to the customer.
+    if sub.starts_with("/notices/") && !is_read {
+        return false;
+    }
     if permissions::reveals_a_login(sub) {
         return false;
     }

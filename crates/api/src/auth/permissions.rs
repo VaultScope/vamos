@@ -243,7 +243,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         if starts(sub, "/tickets") {
             return RouteRule::AnyOf(&["tickets:read"]);
         }
-        if starts(sub, "/profile") || starts(sub, "/api-keys") || starts(sub, "/activity") {
+        if starts(sub, "/profile") || starts(sub, "/api-keys") || starts(sub, "/activity") || starts(sub, "/notices") {
             return RouteRule::AnyOf(&["account:read"]);
         }
         return RouteRule::Deny;
