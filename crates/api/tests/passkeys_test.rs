@@ -273,6 +273,48 @@ async fn add_passkey_sign_in_and_remove() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     sqlx::query("UPDATE customers SET status = 'active' WHERE id = $1").bind(cust).execute(&pool).await.unwrap();
 
+    // CAMOS: only for accounts that belong to staff, and only with a challenge given out for CAMOS.
+    let camos = "http://localhost:5183";
+    // A router of its own: the limit for sign-ins is used up above.
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let staff_in = |device: &mut Authenticator, start: &Value| json!({ "challenge_id": start["challenge_id"], "credential": device.get(&start["options"], cust, camos, true) });
+    let (_, ls) = call(&app, "POST", "/api/auth/passkey/staff/login/start", None, None).await;
+    let (s, _) = call(&app, "POST", "/api/auth/passkey/staff/login/finish", None, Some(staff_in(&mut device, &ls))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let staff = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO staff (id, external_id, username, first_name, last_name, email, email_verified, role_id, mfa_enabled)
+         VALUES ($1, 'customer_' || $2::text, $3, 'Passkey', 'Staff', $4, true, (SELECT id FROM roles LIMIT 1), true)",
+    )
+    .bind(staff)
+    .bind(cust)
+    .bind(format!("stf_pk_{}", &short[18..]))
+    .bind(&email)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_, ls) = call(&app, "POST", "/api/auth/passkey/staff/login/start", None, None).await;
+    let (s, signed_in) = call(&app, "POST", "/api/auth/passkey/staff/login/finish", None, Some(staff_in(&mut device, &ls))).await;
+    assert_eq!(s, StatusCode::OK, "{signed_in}");
+    assert_eq!((&signed_in["claims"]["sub"], &signed_in["claims"]["audience"]), (&json!(staff), &json!("admin")));
+    assert!(signed_in["claims"]["permissions"].is_array());
+    let (s, _) = call(&app, "GET", "/api/admin/staff/me", signed_in["token"].as_str(), None).await;
+    assert_eq!(s, StatusCode::OK);
+    // A challenge from the website doesn't open CAMOS, nor the other way round.
+    let (_, ls) = call(&app, "POST", "/api/auth/passkey/login/start", None, None).await;
+    let (s, _) = call(&app, "POST", "/api/auth/passkey/staff/login/finish", None, Some(staff_in(&mut device, &ls))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, ls) = call(&app, "POST", "/api/auth/passkey/staff/login/start", None, None).await;
+    let (s, _) = call(&app, "POST", "/api/auth/passkey/login/finish", None,
+        Some(json!({ "challenge_id": ls["challenge_id"], "credential": device.get(&ls["options"], cust, ORIGIN, true) }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Whoever needs a code on CAMOS but not on the website doesn't get around it.
+    sqlx::query("UPDATE customers SET two_factor_enabled = false WHERE id = $1").bind(cust).execute(&pool).await.unwrap();
+    let (_, ls) = call(&app, "POST", "/api/auth/passkey/staff/login/start", None, None).await;
+    let (s, _) = call(&app, "POST", "/api/auth/passkey/staff/login/finish", None, Some(staff_in(&mut device, &ls))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    sqlx::query("DELETE FROM staff WHERE id = $1").bind(staff).execute(&pool).await.unwrap();
+
     // Remove it; then it no longer signs in.
     let id = list[0]["id"].as_str().unwrap().to_string();
     let (s, _) = call(&app, "DELETE", &format!("{base}/{id}"), Some(&token), None).await;

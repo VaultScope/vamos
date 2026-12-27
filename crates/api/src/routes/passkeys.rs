@@ -6,6 +6,8 @@
 //!   the same session as a password sign-in. The authenticator must verify the user (PIN,
 //!   fingerprint, face), so a passkey counts as two factors and no 2FA code is asked.
 //! - Ceremony state lives in `webauthn_challenges`, is used once and expires after 5 minutes.
+//! - CAMOS: staff sign in with the passkey of their linked VaultScope account
+//!   (`/staff/login/start` and `/finish`), from CAMOS's own addresses only.
 //! - Only public keys are stored. The OCD Panel signs in through VaultScope, so passkeys work there too.
 
 use axum::extract::{Path, State};
@@ -38,6 +40,8 @@ pub fn auth_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(login_start))
         .routes(routes!(login_finish))
+        .routes(routes!(staff_login_start))
+        .routes(routes!(staff_login_finish))
 }
 
 /// Account endpoints, mounted under `/api/storefront/profile/passkeys`.
@@ -61,6 +65,23 @@ fn webauthn(state: &AppState) -> Result<Webauthn, ApiError> {
     WebauthnBuilder::new(&rp_id, &origin)
         .and_then(|b| b.rp_name("VaultScope").build())
         .map_err(|e| ApiError::Internal(format!("Passkeys are not configured: {e}")))
+}
+
+/// The same passkeys, used on CAMOS. It runs on a subdomain of the storefront, so browsers offer
+/// them there too; only its own addresses are let in, and only here.
+fn webauthn_for_staff(storefront_url: &str) -> Result<Webauthn, ApiError> {
+    let broken = |e: String| ApiError::Internal(format!("Passkeys are not configured: {e}"));
+    let site = Url::parse(storefront_url.trim_end_matches('/')).map_err(|e| broken(e.to_string()))?;
+    let rp_id = site.host_str().ok_or_else(|| broken("no host".into()))?.to_string();
+    if rp_id == "localhost" {
+        // On a developer's computer CAMOS differs from the site by its port only.
+        return WebauthnBuilder::new(&rp_id, &site).and_then(|b| b.allow_any_port(true).build()).map_err(|e| broken(e.to_string()));
+    }
+    let [admin, camos] = ["admin", "camos"].map(|name| Url::parse(&format!("https://{name}.{rp_id}")));
+    let (admin, camos) = (admin.map_err(|e| broken(e.to_string()))?, camos.map_err(|e| broken(e.to_string()))?);
+    WebauthnBuilder::new(&rp_id, &admin)
+        .and_then(|b| b.rp_name("VaultScope").append_allowed_origin(&camos).build())
+        .map_err(|e| broken(e.to_string()))
 }
 
 fn verify_failed() -> ApiError {
@@ -393,11 +414,15 @@ pub(crate) async fn delete_passkey(
     responses((status = 200, description = "Options for the browser's passkey dialog", body = CeremonyResponse))
 )]
 pub(crate) async fn login_start(State(state): State<AppState>) -> Result<Json<CeremonyResponse>, ApiError> {
-    let (rcr, auth_state): (_, DiscoverableAuthentication) = webauthn(&state)?
+    begin_login(&state, webauthn(&state)?, "login").await
+}
+
+async fn begin_login(state: &AppState, wa: Webauthn, kind: &str) -> Result<Json<CeremonyResponse>, ApiError> {
+    let (rcr, auth_state): (_, DiscoverableAuthentication) = wa
         .start_discoverable_authentication()
         .map_err(|e| ApiError::Internal(format!("Passkey sign-in failed: {e}")))?;
     let ceremony = serde_json::to_value(&auth_state).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let challenge_id = store_ceremony(&state, None, "login", ceremony).await?;
+    let challenge_id = store_ceremony(state, None, kind, ceremony).await?;
     let options = serde_json::to_value(&rcr.public_key).map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(CeremonyResponse { challenge_id, options }))
 }
@@ -427,12 +452,45 @@ pub(crate) async fn login_finish(
     crate::routes::auth::OptionalPeerIp(peer): crate::routes::auth::OptionalPeerIp,
     Json(payload): Json<LoginFinishPayload>,
 ) -> Result<(axum::http::HeaderMap, Json<Value>), ApiError> {
-    let ceremony = take_ceremony(&state, payload.challenge_id, None, "login")
+    let user_id = whose(&state, webauthn(&state)?, "login", payload).await?;
+
+    let customer: Option<(String, String, String, bool, String, String, i64)> = sqlx::query_as(
+        "SELECT COALESCE(username, ''), name, email, email_verified, status::text, lifecycle_state, auth_version
+           FROM customers WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?;
+    let (username, name, email, email_verified, status, lifecycle_state, auth_version) =
+        customer.ok_or(ApiError::Unauthorized)?;
+    if status != "active" || lifecycle_state != "active" {
+        return Err(ApiError::Unauthorized);
+    }
+    if !email_verified {
+        return Err(ApiError::BadRequest("Please verify your email address before signing in.".into()));
+    }
+    crate::routes::auth::finish_customer_login(
+        &state,
+        &headers,
+        peer,
+        user_id,
+        username,
+        name,
+        email,
+        email_verified,
+        auth_version,
+        "passkey",
+    )
+    .await
+}
+
+/// Checks the answer of a passkey and says whose it is.
+async fn whose(state: &AppState, wa: Webauthn, kind: &str, payload: LoginFinishPayload) -> Result<Uuid, ApiError> {
+    let ceremony = take_ceremony(state, payload.challenge_id, None, kind)
         .await?
         .ok_or_else(|| ApiError::BadRequest("This sign-in expired. Please try again.".into()))?;
     let auth_state: DiscoverableAuthentication = serde_json::from_value(ceremony).map_err(|_| verify_failed())?;
     let cred: PublicKeyCredential = serde_json::from_value(payload.credential).map_err(|_| verify_failed())?;
-    let wa = webauthn(&state)?;
     let (user_id, cred_id) = wa.identify_discoverable_authentication(&cred).map_err(|_| verify_failed())?;
 
     let row: Option<(Uuid, sqlx::types::Json<Passkey>)> = sqlx::query_as(
@@ -464,33 +522,90 @@ pub(crate) async fn login_finish(
     .bind(sqlx::types::Json(&passkey))
     .execute(&state.db)
     .await?;
+    Ok(user_id)
+}
 
-    let customer: Option<(String, String, String, bool, String, String, i64)> = sqlx::query_as(
-        "SELECT COALESCE(username, ''), name, email, email_verified, status::text, lifecycle_state, auth_version
-           FROM customers WHERE id = $1",
+#[utoipa::path(
+    post,
+    path = "/staff/login/start",
+    tag = "Auth",
+    responses((status = 200, description = "Options for `navigator.credentials.get()` on CAMOS", body = CeremonyResponse))
+)]
+pub(crate) async fn staff_login_start(State(state): State<AppState>) -> Result<Json<CeremonyResponse>, ApiError> {
+    begin_login(&state, webauthn_for_staff(&state.config.storefront_url)?, "staff_login").await
+}
+
+#[utoipa::path(
+    post,
+    path = "/staff/login/finish",
+    tag = "Auth",
+    request_body = LoginFinishPayload,
+    responses(
+        (status = 200, description = "Signed in to CAMOS", body = LoginSuccessResponse),
+        (status = 400, description = "Expired or invalid passkey response", body = ErrorResponse),
+        (status = 401, description = "Unknown passkey or account not active", body = ErrorResponse),
+        (status = 403, description = "The account behind the passkey has no access to CAMOS, or needs two-factor authentication first", body = ErrorResponse)
     )
-    .bind(user_id)
+)]
+pub(crate) async fn staff_login_finish(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    crate::routes::auth::OptionalPeerIp(peer): crate::routes::auth::OptionalPeerIp,
+    Json(payload): Json<LoginFinishPayload>,
+) -> Result<(axum::http::HeaderMap, Json<Value>), ApiError> {
+    let customer = whose(&state, webauthn_for_staff(&state.config.storefront_url)?, "staff_login", payload).await?;
+    #[derive(sqlx::FromRow)]
+    struct Found {
+        id: Uuid,
+        email: String,
+        role: String,
+        permissions: Vec<String>,
+        email_verified: bool,
+        auth_version: i64,
+        staff_mfa: bool,
+        own_mfa: bool,
+        active: bool,
+    }
+    let found: Option<Found> = sqlx::query_as(
+        "SELECT s.id, s.email, r.name AS role, r.permissions, s.email_verified, s.auth_version, s.mfa_enabled AS staff_mfa,
+                c.two_factor_enabled AS own_mfa, (c.status::text = 'active' AND c.lifecycle_state = 'active') AS active
+           FROM staff s JOIN roles r ON r.id = s.role_id JOIN customers c ON ('customer_' || c.id::text) = s.external_id
+          WHERE c.id = $1",
+    )
+    .bind(customer)
     .fetch_optional(&state.db)
     .await?;
-    let (username, name, email, email_verified, status, lifecycle_state, auth_version) =
-        customer.ok_or(ApiError::Unauthorized)?;
-    if status != "active" || lifecycle_state != "active" {
+    let Some(staff) = found else {
+        return Err(ApiError::ForbiddenMsg("This passkey belongs to an account without access to CAMOS.".into()));
+    };
+    if !staff.active {
         return Err(ApiError::Unauthorized);
     }
-    if !email_verified {
-        return Err(ApiError::BadRequest("Please verify your email address before signing in.".into()));
+    // Adding a passkey takes what signing in to the site takes. If that is the password alone while
+    // CAMOS asks for a code, a stolen password must not become a way around the code.
+    if staff.staff_mfa && !staff.own_mfa {
+        return Err(ApiError::ForbiddenMsg("Sign in with your password and code. Passkeys work here once two-factor authentication is on for your VaultScope account too.".into()));
     }
-    crate::routes::auth::finish_customer_login(
-        &state,
-        &headers,
-        peer,
-        user_id,
-        username,
-        name,
-        email,
-        email_verified,
-        auth_version,
-        "passkey",
-    )
-    .await
+    let staff = crate::routes::auth::StaffLogin {
+        id: staff.id,
+        email: staff.email,
+        role: staff.role,
+        permissions: staff.permissions,
+        email_verified: staff.email_verified,
+        auth_version: staff.auth_version,
+    };
+    crate::routes::auth::finish_staff_login(&state, &headers, peer, staff, "passkey").await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staff_passkeys_count_on_camos_only() {
+        let wa = webauthn_for_staff("https://vaultscope.de/").unwrap();
+        let let_in: Vec<&str> = wa.get_allowed_origins().iter().map(Url::as_str).collect();
+        assert_eq!(let_in, ["https://admin.vaultscope.de/", "https://camos.vaultscope.de/"]);
+        assert!(webauthn_for_staff("").is_err());
+    }
 }

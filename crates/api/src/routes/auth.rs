@@ -506,56 +506,8 @@ pub(crate) async fn login(
             ));
         }
 
-        let client_ip = extract_trusted_client_ip(&headers, peer_ip).unwrap_or_default();
-        sqlx::query(
-            "UPDATE staff SET last_login = now(), last_login_ip = COALESCE(NULLIF($2, ''), last_login_ip) WHERE id = $1",
-        )
-        .bind(staff_id)
-        .bind(&client_ip)
-        .execute(&state.db)
-        .await?;
-
-        let claims = Claims {
-            sub: staff_id,
-            email: email.clone(),
-            role: role_name,
-            audience: Audience::Admin,
-            iat: Utc::now().timestamp(),
-            exp: jwt::new_expiry(),
-            auth_version: Some(auth_version),
-            jti: Some(Uuid::now_v7().to_string()),
-        };
-
-        let token = jwt::sign(&claims, &state.config.jwt_secret)?;
-
-        crate::activity::spawn_record(
-            state.db.clone(),
-            Some(staff_id),
-            vaultscope_db::models::ActorType::Staff,
-            email.clone(),
-            "auth".to_string(),
-            "login".to_string(),
-            "CAMOS Admin".to_string(),
-            format!("Staff login by @{}", email),
-        );
-
-        let mut claims_json = serde_json::to_value(&claims).unwrap_or_else(|_| json!({}));
-        if let Some(obj) = claims_json.as_object_mut() {
-            obj.insert("permissions".to_string(), json!(role_permissions));
-        }
-
-        let mut resp_headers = HeaderMap::new();
-        resp_headers.insert(
-            axum::http::header::SET_COOKIE,
-            crate::auth::session_cookie_header(
-                &Audience::Admin,
-                &token,
-                claims.exp - claims.iat,
-                state.config.dev_mode,
-            ),
-        );
-
-        Ok((resp_headers, Json(json!({ "token": token, "claims": claims_json, "email_verified": email_verified }))))
+        let staff = StaffLogin { id: staff_id, email, role: role_name, permissions: role_permissions, email_verified, auth_version };
+        finish_staff_login(&state, &headers, peer_ip, staff, "password").await
     } else {
         if identifier.contains('@') {
             validate_email(&identifier)?;
@@ -694,6 +646,76 @@ pub(crate) async fn login(
 
         finish_customer_login(&state, &headers, peer_ip, customer_id, username, name, email, email_verified, auth_version, "password").await
     }
+}
+
+/// Whoever may enter CAMOS.
+pub(crate) struct StaffLogin {
+    pub id: Uuid,
+    pub email: String,
+    pub role: String,
+    pub permissions: Vec<String>,
+    pub email_verified: bool,
+    pub auth_version: i64,
+}
+
+/// Records the sign-in and issues the CAMOS session. The caller has checked both factors.
+pub(crate) async fn finish_staff_login(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+    staff: StaffLogin,
+    method: &str,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    let client_ip = extract_trusted_client_ip(headers, peer).unwrap_or_default();
+    sqlx::query(
+        "UPDATE staff SET last_login = now(), last_login_ip = COALESCE(NULLIF($2, ''), last_login_ip) WHERE id = $1",
+    )
+    .bind(staff.id)
+    .bind(&client_ip)
+    .execute(&state.db)
+    .await?;
+
+    let claims = Claims {
+        sub: staff.id,
+        email: staff.email.clone(),
+        role: staff.role,
+        audience: Audience::Admin,
+        iat: Utc::now().timestamp(),
+        exp: jwt::new_expiry(),
+        auth_version: Some(staff.auth_version),
+        jti: Some(Uuid::now_v7().to_string()),
+    };
+
+    let token = jwt::sign(&claims, &state.config.jwt_secret)?;
+
+    crate::activity::spawn_record(
+        state.db.clone(),
+        Some(staff.id),
+        vaultscope_db::models::ActorType::Staff,
+        staff.email.clone(),
+        "auth".to_string(),
+        "login".to_string(),
+        "CAMOS Admin".to_string(),
+        format!("Staff login by @{}{}", staff.email, if method == "passkey" { " (passkey)" } else { "" }),
+    );
+
+    let mut claims_json = serde_json::to_value(&claims).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = claims_json.as_object_mut() {
+        obj.insert("permissions".to_string(), json!(staff.permissions));
+    }
+
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        axum::http::header::SET_COOKIE,
+        crate::auth::session_cookie_header(
+            &Audience::Admin,
+            &token,
+            claims.exp - claims.iat,
+            state.config.dev_mode,
+        ),
+    );
+
+    Ok((resp_headers, Json(json!({ "token": token, "claims": claims_json, "email_verified": staff.email_verified }))))
 }
 
 /// Records the sign-in and issues the storefront session. Shared by password and passkey
