@@ -14,6 +14,7 @@ use uuid::Uuid;
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
+use crate::ocd_versions::UpdateBy;
 use crate::openapi::{ErrorResponse, OkResponse};
 use crate::state::AppState;
 use vaultscope_connectors::ocd_engine::{
@@ -588,12 +589,13 @@ fn template_with_version(
     t: &OcdAppTemplate,
     eggs: &[Value],
     releases: &std::collections::HashMap<String, String>,
+    builds: &crate::ocd_images::Builds,
 ) -> Value {
     let mut v = serde_json::to_value(t).unwrap_or_else(|_| json!({}));
     if let Some(obj) = v.as_object_mut() {
         obj.insert(
             "latest_version".into(),
-            json!(crate::ocd_versions::latest_for_template(t, eggs, releases)),
+            json!(crate::ocd_versions::latest_for_template(t, eggs, releases, builds)),
         );
         obj.insert("deployable".into(), json!(is_managed_deployable(t)));
     }
@@ -698,7 +700,8 @@ pub(crate) async fn list_app_templates(
 
     let eggs = crate::ocd_versions::cached_eggs(&state).await;
     let releases = crate::ocd_versions::latest_releases(&state.db).await;
-    Ok(Json(filtered.iter().map(|t| template_with_version(t, &eggs, &releases)).collect()))
+    let builds = crate::ocd_images::known(&state.db).await;
+    Ok(Json(filtered.iter().map(|t| template_with_version(t, &eggs, &releases, &builds)).collect()))
 }
 
 #[utoipa::path(
@@ -723,7 +726,8 @@ pub(crate) async fn get_app_template(
             .ok_or_else(|| ApiError::NotFound("OCD application template not found".into()))?;
     let eggs = crate::ocd_versions::cached_eggs(&state).await;
     let releases = crate::ocd_versions::latest_releases(&state.db).await;
-    Ok(Json(template_with_version(&tpl, &eggs, &releases)))
+    let builds = crate::ocd_images::known(&state.db).await;
+    Ok(Json(template_with_version(&tpl, &eggs, &releases, &builds)))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -2434,6 +2438,8 @@ struct VersionContext {
     server: vaultscope_connectors::ocd_engine::PelicanServerAttributes,
     env: BTreeMap<String, String>,
     version: crate::ocd_versions::InstanceVersion,
+    /// The image the catalog has chosen for this game.
+    game_image: Option<String>,
 }
 
 async fn load_version_context(
@@ -2467,25 +2473,36 @@ async fn load_version_context(
         .await?;
     let eggs = crate::ocd_versions::cached_eggs(state).await;
     let releases = crate::ocd_versions::latest_releases(&state.db).await;
-    let is_release = template
-        .as_ref()
-        .is_some_and(|t| matches!(crate::ocd_versions::source_of(t), crate::ocd_versions::VersionSource::Release { .. }));
-    let installed = if is_release {
-        engine.wings_read_small_file(pid, ".vs-app-version").await.ok().flatten()
-    } else {
-        None
+    let builds = crate::ocd_images::known(&state.db).await;
+    let wanted = template.as_ref().and_then(crate::ocd_versions::version_file);
+    let file = async {
+        match &wanted {
+            Some(path) => engine.wings_read_small_file(pid, path).await.ok().flatten(),
+            None => None,
+        }
     };
+    let (file, usage) = tokio::join!(file, engine.server_usage(pid));
+    let (usage, _) = usage.map_err(|e| {
+        tracing::warn!("Wings lookup failed for {}: {}", srv.id, e);
+        ApiError::Internal("Couldn't reach the app's server. Try again in a minute.".into())
+    })?;
+    let started = (usage.state != "offline").then(|| chrono::Utc::now() - chrono::Duration::seconds(usage.uptime_seconds));
     let image = server.container.get("image").and_then(|v| v.as_str()).map(str::to_string);
     let version = crate::ocd_versions::instance_version(
-        template.as_ref(),
-        crate::ocd_versions::egg_by_id(&eggs, server.egg),
-        template.as_ref().and_then(|t| crate::ocd_versions::egg_for_template(&eggs, t)),
-        image.as_deref(),
-        installed.as_deref(),
-        env.get("APP_VERSION").map(String::as_str),
+        &crate::ocd_versions::Instance {
+            template: template.as_ref(),
+            egg: crate::ocd_versions::egg_by_id(&eggs, server.egg),
+            catalog_egg: template.as_ref().and_then(|t| crate::ocd_versions::egg_for_template(&eggs, t)),
+            image: image.as_deref(),
+            env: Some(&env),
+            started,
+            file: file.as_deref(),
+        },
         &releases,
+        &builds,
     );
-    Ok(VersionContext { pid, server, env, version })
+    let game_image = template.as_ref().and_then(|t| t.compose_template.pointer("/game/docker_image")?.as_str().map(str::to_string));
+    Ok(VersionContext { pid, server, env, version, game_image })
 }
 
 /// The app version this instance runs and whether a newer one can be installed.
@@ -2554,42 +2571,37 @@ pub(crate) async fn update_instance_version(
             None => "This app is already on the latest version.".into(),
         }));
     }
-    let (from, to) = (v.deployed.clone().unwrap_or_default(), v.latest.clone().unwrap_or_default());
+    let (from, to) = (v.deployed.clone().unwrap_or_else(|| "unknown".into()), v.latest.clone().unwrap_or_default());
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     let was_running = engine.get_wings_server_state(ctx.pid).await.map(|s| s == "running").unwrap_or(false);
 
-    let message = match v.kind.as_str() {
-        "release" => {
-            if !vaultscope_connectors::egg_env::is_valid_app_version(&to) {
-                return Err(ApiError::Internal("The latest version isn't known yet. Try again later.".into()));
-            }
+    let failed = |step: &'static str| {
+        move |e: vaultscope_connectors::ConnectorError| {
+            tracing::error!("Version update ({step}) failed for {id}: {e}");
+            ApiError::Internal("Failed to start the update".into())
+        }
+    };
+    let message = match v.update_by {
+        Some(UpdateBy::Reinstall) => {
             let mut env = ctx.env.clone();
-            env.insert("APP_VERSION".into(), to.clone());
-            engine
-                .update_server_startup(ctx.pid, None, &env, ctx.server.egg, None)
-                .await
-                .map_err(|e| {
-                    tracing::error!("Version update (env) failed for {}: {}", id, e);
-                    ApiError::Internal("Failed to start the update".into())
-                })?;
-            engine.reinstall_server(ctx.pid).await.map_err(|e| {
-                tracing::error!("Version update (reinstall) failed for {}: {}", id, e);
-                ApiError::Internal("Failed to start the update".into())
-            })?;
+            // A game's install script looks up the newest version itself.
+            if v.kind == "release" {
+                if !vaultscope_connectors::egg_env::is_valid_app_version(&to) {
+                    return Err(ApiError::Internal("The latest version isn't known yet. Try again later.".into()));
+                }
+                env.insert("APP_VERSION".into(), to.clone());
+            }
+            // A newer Minecraft may need the newer Java that the catalog has chosen for it.
+            engine.update_server_startup(ctx.pid, None, &env, ctx.server.egg, ctx.game_image.as_deref()).await.map_err(failed("settings"))?;
+            engine.reinstall_server(ctx.pid).await.map_err(failed("reinstall"))?;
             if was_running {
                 spawn_start_when_done(state.clone(), ctx.pid, id);
             }
             format!("Updating from {from} to {to}. The app is offline until the update finishes, usually a few minutes.")
         }
-        "runtime" => {
+        Some(UpdateBy::Image) => {
             let image = v.latest_image.clone().ok_or_else(|| ApiError::Internal("No newer image found".into()))?;
-            engine
-                .update_server_startup(ctx.pid, None, &ctx.env, ctx.server.egg, Some(&image))
-                .await
-                .map_err(|e| {
-                    tracing::error!("Version update (image) failed for {}: {}", id, e);
-                    ApiError::Internal("Failed to start the update".into())
-                })?;
+            engine.update_server_startup(ctx.pid, None, &ctx.env, ctx.server.egg, Some(&image)).await.map_err(failed("image"))?;
             if was_running {
                 engine.wings_power_action(ctx.pid, "restart").await.map_err(|e| {
                     tracing::error!("Restart after image update failed for {}: {}", id, e);
@@ -2600,7 +2612,12 @@ pub(crate) async fn update_instance_version(
                 format!("Switched from {from} to {to}. Start the app to use it.")
             }
         }
-        _ => return Err(ApiError::BadRequest("This app can't be updated in place.".into())),
+        // Every start loads the newest build.
+        Some(UpdateBy::Restart) => {
+            engine.wings_power_action(ctx.pid, "restart").await.map_err(failed("restart"))?;
+            format!("Updating from {from} to {to}. The app is restarting.")
+        }
+        None => return Err(ApiError::BadRequest(v.note.clone().unwrap_or_else(|| "This app can't be updated in place.".into()))),
     };
 
     let detail = format!("Update of {} from {} to {} started (risks accepted)", srv.hostname, from, to);

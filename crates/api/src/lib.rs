@@ -20,6 +20,7 @@ pub mod ticket_stream;
 pub mod outbound_webhooks;
 pub mod payments;
 pub mod discord_roles;
+pub mod ocd_images;
 pub mod ocd_versions;
 pub mod pricing_changes;
 pub mod pdf;

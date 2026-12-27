@@ -19,6 +19,7 @@ mod sessions;
 mod ticket_stream;
 mod outbound_webhooks;
 mod payments;
+mod ocd_images;
 mod ocd_versions;
 mod discord_roles;
 mod pricing_changes;
@@ -316,7 +317,7 @@ async fn async_main() {
     tokio::spawn(billing_runner.run(shutdown_rx.clone()));
     tokio::spawn(routes::admin::providers::run_scheduled_sync(state.clone(), shutdown_rx.clone()));
     tokio::spawn(outbound_webhooks::run_worker(state.clone(), shutdown_rx.clone()));
-    ocd_versions::spawn_release_refresher(state.db.clone());
+    ocd_versions::spawn_release_refresher(state.clone());
     tokio::spawn(routes::storefront::ocd_usage::run_sampler(state.clone(), shutdown_rx.clone()));
     tokio::spawn(forum::run_purge(state.clone(), shutdown_rx.clone()));
     tokio::spawn(sessions::run_purge(state.db.clone(), shutdown_rx.clone()));
