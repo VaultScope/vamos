@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod discord;
 pub mod config;
 pub mod dedicated;
+pub mod first_steps;
 pub mod forum;
 pub mod invoices;
 pub mod meta;
@@ -124,6 +125,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/config", config::routes())
         .nest("/dedicated", dedicated::routes())
         .nest("/discord", discord::routes())
+        .nest("/first-steps", first_steps::routes())
         .nest("/forum", forum::routes())
         .nest("/invoices", invoices::routes())
         .nest("/meta", meta::routes())

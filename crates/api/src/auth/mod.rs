@@ -81,8 +81,8 @@ pub fn is_impersonated_route_allowed(
     if sub == "/sessions" || sub.starts_with("/sessions/") {
         return false;
     }
-    // Hiding a notice for good is up to the customer.
-    if sub.starts_with("/notices/") && !is_read {
+    // Hiding a notice or the first steps for good is up to the customer.
+    if (sub.starts_with("/notices/") || sub.starts_with("/first-steps/")) && !is_read {
         return false;
     }
     if permissions::reveals_a_login(sub) {
@@ -716,6 +716,7 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/forum/posts/1"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/forum/threads/a-question-1a2b3c"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/sessions"));
+        assert!(!is_impersonated_route_allowed(&Method::PUT, "/first-steps/hidden"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/sessions/1"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/discord/link"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/discord"));
