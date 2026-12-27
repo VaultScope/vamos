@@ -423,6 +423,8 @@ pub struct LoginFinishPayload {
 )]
 pub(crate) async fn login_finish(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    crate::routes::auth::OptionalPeerIp(peer): crate::routes::auth::OptionalPeerIp,
     Json(payload): Json<LoginFinishPayload>,
 ) -> Result<(axum::http::HeaderMap, Json<Value>), ApiError> {
     let ceremony = take_ceremony(&state, payload.challenge_id, None, "login")
@@ -480,13 +482,15 @@ pub(crate) async fn login_finish(
     }
     crate::routes::auth::finish_customer_login(
         &state,
+        &headers,
+        peer,
         user_id,
         username,
         name,
         email,
         email_verified,
         auth_version,
-        " (passkey)",
+        "passkey",
     )
     .await
 }

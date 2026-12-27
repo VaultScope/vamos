@@ -19,6 +19,7 @@ pub mod partners;
 pub mod profile;
 pub mod servers;
 pub mod services;
+pub mod sessions;
 pub mod storage;
 pub mod tickets;
 
@@ -127,6 +128,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/invoices", invoices::routes())
         .nest("/meta", meta::routes())
         .nest("/notices", notices::routes())
+        .nest("/sessions", sessions::routes())
         .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()))
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())

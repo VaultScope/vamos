@@ -308,6 +308,21 @@ pub fn extract_trusted_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -
     }
 }
 
+/// The country Cloudflare saw a request come from, in two letters. Trusted like `CF-Connecting-IP`.
+pub fn trusted_country(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> Option<String> {
+    let peer = peer_ip.map(normalize_ip)?;
+    if !default_trust_cloudflare_headers() || !is_trusted_proxy(peer, cached_trusted_proxy_cidrs()) {
+        return None;
+    }
+    country_code(headers.get("cf-ipcountry")?.to_str().ok()?)
+}
+
+/// "XX" means unknown and "T1" means Tor.
+fn country_code(said: &str) -> Option<String> {
+    let code = said.trim();
+    (code.len() == 2 && code != "XX" && code.bytes().all(|b| b.is_ascii_uppercase())).then(|| code.to_string())
+}
+
 pub async fn rate_limit_middleware(
     axum::extract::Extension(limiter): axum::extract::Extension<RateLimiter>,
     req: Request,

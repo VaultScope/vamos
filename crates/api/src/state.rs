@@ -22,6 +22,9 @@ pub struct SseTicketEntry {
     pub role: String,
     pub audience: Audience,
     pub auth_version: Option<i64>,
+    /// The session that asked for it, so that the stream ends with it.
+    #[serde(default)]
+    pub jti: Option<String>,
     pub expires_at: i64,
 }
 

@@ -692,7 +692,7 @@ pub(crate) async fn login(
             }
         }
 
-        finish_customer_login(&state, customer_id, username, name, email, email_verified, auth_version, "").await
+        finish_customer_login(&state, &headers, peer_ip, customer_id, username, name, email, email_verified, auth_version, "password").await
     }
 }
 
@@ -701,13 +701,15 @@ pub(crate) async fn login(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish_customer_login(
     state: &AppState,
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
     customer_id: Uuid,
     username: String,
     name: String,
     email: String,
     email_verified: bool,
     auth_version: i64,
-    via: &str,
+    method: &str,
 ) -> Result<(HeaderMap, Json<Value>), ApiError> {
     sqlx::query("UPDATE customers SET last_login = now() WHERE id = $1")
         .bind(customer_id)
@@ -746,6 +748,7 @@ pub(crate) async fn finish_customer_login(
     };
 
     let token = jwt::sign(&claims, &state.config.jwt_secret)?;
+    crate::sessions::begin(&state.db, &claims, method, headers, peer).await?;
 
     crate::activity::spawn_record(
         state.db.clone(),
@@ -755,7 +758,7 @@ pub(crate) async fn finish_customer_login(
         "auth".to_string(),
         "login".to_string(),
         "Customer Portal".to_string(),
-        format!("Customer login by {}{}", email, via),
+        format!("Customer login by {}{}", email, if method == "passkey" { " (passkey)" } else { "" }),
     );
 
     let mut resp_headers = HeaderMap::new();
@@ -784,7 +787,7 @@ pub(crate) async fn finish_customer_login(
     tag = "Auth",
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Session revoked by bumping auth_version", body = OkResponse),
+        (status = 200, description = "Signed out. Customers stay signed in elsewhere, staff don't", body = OkResponse),
         (status = 401, description = "Unauthorized", body = ErrorResponse)
     )
 )]
@@ -797,25 +800,14 @@ pub(crate) async fn logout(
         return Err(ApiError::Forbidden);
     }
 
-    let rows_affected = match claims.audience {
+    match claims.audience {
         Audience::Admin => {
             sqlx::query("UPDATE staff SET auth_version = auth_version + 1, updated_at = now() WHERE id = $1")
                 .bind(claims.sub)
                 .execute(&state.db)
-                .await?
-                .rows_affected()
+                .await?;
         }
-        Audience::Storefront => {
-            sqlx::query("UPDATE customers SET auth_version = auth_version + 1, updated_at = now() WHERE id = $1")
-                .bind(claims.sub)
-                .execute(&state.db)
-                .await?
-                .rows_affected()
-        }
-    };
-
-    if rows_affected == 0 {
-        return Err(ApiError::Unauthorized);
+        Audience::Storefront => crate::sessions::sign_out(&state.db, &claims).await?,
     }
 
     let mut resp_headers = HeaderMap::new();
@@ -861,6 +853,7 @@ pub(crate) async fn create_sse_ticket(
         role: claims.role,
         audience: claims.audience,
         auth_version: claims.auth_version,
+        jti: claims.jti,
         expires_at: now + 30,
     };
 

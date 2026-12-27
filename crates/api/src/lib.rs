@@ -14,6 +14,8 @@ pub mod media;
 pub mod middleware;
 pub mod openapi;
 pub mod notices;
+pub mod sessions;
+pub mod ticket_stream;
 pub mod outbound_webhooks;
 pub mod payments;
 pub mod discord_roles;

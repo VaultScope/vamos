@@ -1,11 +1,9 @@
 use std::convert::Infallible;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::sse::{Event, Sse};
 use axum::Json;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::BroadcastStream;
 use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -543,21 +541,5 @@ pub(crate) async fn ticket_events(
         return Err(ApiError::NotFound("ticket not found".into()));
     }
 
-    let rx = state.ticket_bus.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |item| match item {
-        Ok(event) => {
-            // Admin can see all messages for this ticket (including internal notes)
-            if event.ticket_id == id {
-                match serde_json::to_string(&event.message) {
-                    Ok(data) => Some(Ok(Event::default().event("message").data(data))),
-                    Err(_) => None,
-                }
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
-    });
-
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Ok(crate::ticket_stream::listen(state, auth.0, id, true))
 }

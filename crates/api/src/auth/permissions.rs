@@ -184,6 +184,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
     if sub == "/api-keys/self" && is_read {
         return RouteRule::AnyKey;
     }
+    // Where the account is signed in is shown to a person only.
+    if starts(sub, "/sessions") {
+        return RouteRule::Deny;
+    }
     // Whether an app may use the account is asked of a person.
     if starts(sub, "/api-keys/request") {
         return RouteRule::Deny;

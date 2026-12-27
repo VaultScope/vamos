@@ -455,7 +455,7 @@ async fn test_unverified_login_blocked_and_logout_revokes_session() {
         .unwrap();
     assert_eq!(profile_before.status(), StatusCode::OK);
 
-    // 4. Logout bumps auth_version in DB
+    // 4. Logout ends this session, and leaves the account's version to the others
     let logout_resp = app
         .clone()
         .oneshot(
@@ -475,7 +475,7 @@ async fn test_unverified_login_blocked_and_logout_revokes_session() {
         .fetch_one(&state.db)
         .await
         .unwrap();
-    assert_eq!(db_ver, 2);
+    assert_eq!(db_ver, 1);
 
     // 5. Prior JWT is immediately rejected on protected endpoints & logout
     let profile_after = app

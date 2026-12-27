@@ -174,7 +174,7 @@ pub(crate) async fn change_password(
     crate::activity::by_customer(&state, &auth.0, "security", "password_changed", "Password", "Changed the account password");
 
     Ok((
-        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version).await,
         Json(serde_json::json!({
             "ok": true,
             "message": "Password updated."
@@ -927,7 +927,7 @@ pub(crate) async fn enable_mfa(
     );
 
     Ok((
-        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version).await,
         Json(serde_json::json!({
             "ok": true,
             "message": "Two-factor authentication successfully activated.",
@@ -1091,7 +1091,7 @@ pub(crate) async fn disable_mfa(
     crate::routes::ocd_sso::spawn_panel_staff_sync(state.clone(), vec![format!("customer_{}", auth.0.sub)]);
 
     Ok((
-        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version),
+        crate::auth::renewed_session(&state, &headers, &auth.0, auth_version).await,
         Json(serde_json::json!({
             "ok": true,
             "message": "Two-factor authentication has been disabled."

@@ -1,7 +1,7 @@
 pub mod jwt;
 pub mod permissions;
 
-use axum::extract::{FromRef, FromRequestParts};
+use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
@@ -75,6 +75,10 @@ pub fn is_impersonated_route_allowed(
     }
     // Nobody writes in public in a customer's name.
     if sub.starts_with("/forum/") && !is_read {
+        return false;
+    }
+    // Where the customer is signed in is nobody else's business.
+    if sub == "/sessions" || sub.starts_with("/sessions/") {
         return false;
     }
     // Hiding a notice for good is up to the customer.
@@ -160,7 +164,8 @@ where
             return Err(ApiError::Forbidden);
         }
         if !is_api_key_session(&claims) {
-            verify_customer_live(&app_state, &claims).await?;
+            let peer = parts.extensions.get::<ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip());
+            crate::sessions::check(&app_state, &claims, &parts.headers, peer).await?;
         }
         Ok(AuthCustomer(claims))
     }
@@ -189,24 +194,6 @@ pub async fn verify_admin_live(state: &AppState, claims: &Claims) -> Result<(), 
             (Some("active"), Some("active")) => {}
             _ => return Err(ApiError::Unauthorized),
         }
-    }
-    Ok(())
-}
-
-pub async fn verify_customer_live(state: &AppState, claims: &Claims) -> Result<(), ApiError> {
-    let claim_version = claims.auth_version.ok_or(ApiError::Unauthorized)?;
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT status::text, lifecycle_state, auth_version FROM customers WHERE id = $1",
-    )
-    .bind(claims.sub)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some((status, lifecycle_state, db_ver)) = row else {
-        return Err(ApiError::Unauthorized);
-    };
-    if status != "active" || lifecycle_state != "active" || claim_version != db_ver {
-        return Err(ApiError::Unauthorized);
     }
     Ok(())
 }
@@ -408,7 +395,7 @@ pub fn session_cookie_header(
 /// that made it goes on: its cookie moves to the new version and ends when it would have anyway.
 /// `auth_version` is what the change itself wrote, so a sign-out that came later still counts.
 /// Only for browsers: whoever sends a token along holds it themselves.
-pub fn renewed_session(state: &AppState, headers: &HeaderMap, claims: &Claims, auth_version: i64) -> HeaderMap {
+pub async fn renewed_session(state: &AppState, headers: &HeaderMap, claims: &Claims, auth_version: i64) -> HeaderMap {
     let mut out = HeaderMap::new();
     let by_cookie = !headers.contains_key(AUTHORIZATION) && extract_cookie(headers, SESSION_COOKIE_STOREFRONT).is_some();
     if !by_cookie || claims.audience != Audience::Storefront || is_impersonated_session(claims) || is_api_key_session(claims) {
@@ -422,6 +409,9 @@ pub fn renewed_session(state: &AppState, headers: &HeaderMap, claims: &Claims, a
         ..claims.clone()
     };
     if let Ok(token) = jwt::sign(&renewed, &state.config.jwt_secret) {
+        if let Err(e) = crate::sessions::renew(&state.db, claims, &renewed).await {
+            tracing::warn!(error = %e, "A session was not moved to its new token");
+        }
         let cookie = session_cookie_header(&Audience::Storefront, &token, renewed.exp - now, state.config.dev_mode);
         out.insert(axum::http::header::SET_COOKIE, cookie);
     }
@@ -455,7 +445,7 @@ pub async fn authenticate_any_bearer(
         let claims = jwt::verify_any_audience(token, &state.config.jwt_secret)?;
         match claims.audience {
             Audience::Admin => verify_admin_live(state, &claims).await?,
-            Audience::Storefront => verify_customer_live(state, &claims).await?,
+            Audience::Storefront => crate::sessions::check(state, &claims, headers, None).await?,
         }
         return Ok(claims);
     }
@@ -469,7 +459,7 @@ pub async fn authenticate_any_bearer(
     }
     if let Some(tok) = extract_cookie(headers, SESSION_COOKIE_STOREFRONT) {
         if let Ok(claims) = jwt::verify(&tok, &state.config.jwt_secret, Audience::Storefront) {
-            if verify_customer_live(state, &claims).await.is_ok() {
+            if crate::sessions::check(state, &claims, headers, None).await.is_ok() {
                 return Ok(claims);
             }
         }
@@ -587,7 +577,7 @@ async fn consume_sse_ticket(
         exp: entry.expires_at,
         iat: now,
         auth_version: entry.auth_version,
-        jti: None,
+        jti: entry.jti,
     })
 }
 
@@ -725,6 +715,8 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::POST, "/forum/threads"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/forum/posts/1"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/forum/threads/a-question-1a2b3c"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/sessions"));
+        assert!(!is_impersonated_route_allowed(&Method::DELETE, "/api/storefront/sessions/1"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/discord/link"));
         assert!(!is_impersonated_route_allowed(&Method::DELETE, "/discord"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/discord"));

@@ -158,6 +158,7 @@ const QUERIES: &[(&str, &str)] = &[
     ("billing_emails.json", "SELECT COALESCE(jsonb_agg(to_jsonb(b)), '[]') FROM customer_billing_emails b WHERE customer_id = $1"),
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
     ("marketing_attribution.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM analytics_conversions a WHERE customer_id = $1"),
+    ("sessions.json", "SELECT COALESCE(jsonb_agg(to_jsonb(s) - 'id' - 'jti' - 'customer_id' - 'auth_version' ORDER BY s.created_at), '[]') FROM customer_sessions s WHERE customer_id = $1"),
     ("passkeys.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'created_at', created_at, 'last_used_at', last_used_at) ORDER BY created_at), '[]') FROM customer_passkeys WHERE customer_id = $1"),
     ("coupon_uses.json", "SELECT COALESCE(jsonb_agg(to_jsonb(r) - 'payment_intent_id' ORDER BY r.created_at), '[]') FROM coupon_redemptions r WHERE customer_id = $1"),
     ("cancellations.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.created_at), '[]') FROM cancellation_requests c WHERE customer_id = $1"),

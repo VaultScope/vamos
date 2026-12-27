@@ -361,6 +361,9 @@ async fn finish_jobs(state: &AppState, service: Uuid) {
         .unwrap();
 }
 
+/// The snapshot limit counts for the whole database, so the tests that depend on it take turns.
+static SNAPSHOT_LIMIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn path(service: Uuid, part: &str) -> String {
     format!("/api/storefront/services/{service}/{part}")
 }
@@ -388,7 +391,9 @@ async fn recorded(state: &AppState, service: Uuid, action: &str) -> bool {
 
 #[tokio::test]
 async fn a_vps_shows_what_it_is_doing() {
+    let _turn = SNAPSHOT_LIMIT.lock().await;
     let (state, app) = app().await;
+    sqlx::query("DELETE FROM settings WHERE key = 'vps_snapshot_limit'").execute(&state.db).await.unwrap();
     let (me, tok) = customer(&state).await;
     add_cloud_server("710001", json!({}));
     let vps = service(&state, me, "hetzner_cloud", "710001").await;
@@ -712,6 +717,7 @@ async fn the_remote_console_login_is_the_one_staff_entered() {
 
 #[tokio::test]
 async fn snapshots_stay_within_their_limit() {
+    let _turn = SNAPSHOT_LIMIT.lock().await;
     let (state, app) = app().await;
     let (me, tok) = customer(&state).await;
     add_cloud_server("750001", json!({}));

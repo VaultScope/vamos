@@ -14,6 +14,8 @@ mod media;
 mod middleware;
 mod openapi;
 mod notices;
+mod sessions;
+mod ticket_stream;
 mod outbound_webhooks;
 mod payments;
 mod ocd_versions;
@@ -316,6 +318,7 @@ async fn async_main() {
     ocd_versions::spawn_release_refresher(state.db.clone());
     tokio::spawn(routes::storefront::ocd_usage::run_sampler(state.clone(), shutdown_rx.clone()));
     tokio::spawn(forum::run_purge(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(sessions::run_purge(state.db.clone(), shutdown_rx.clone()));
     tokio::spawn(discord_roles::run_sync_loop(state.clone(), shutdown_rx.clone()));
 
     axum::serve(
