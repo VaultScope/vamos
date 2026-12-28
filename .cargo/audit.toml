@@ -6,4 +6,10 @@ ignore = [
     # symmetric HMAC-SHA256 JWTs and PostgreSQL (sqlx-postgres); RSA decryption/signing
     # and MySQL drivers are never invoked at runtime.
     "RUSTSEC-2023-0071",
+    # RUSTSEC-2026-0387 (crypto-bigint 0.5) and RUSTSEC-2026-0620 (curve25519-dalek 4): only
+    # jsonwebtoken brings these, for RS/ES/EdDSA tokens. Ours are HS256 and nothing else is accepted.
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
+    # RUSTSEC-2026-0459 (libsqlite3-sys): listed in Cargo.lock through sqlx, never compiled.
+    "RUSTSEC-2026-0459",
 ]
