@@ -160,6 +160,7 @@ pub(crate) struct NewSshKey {
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
+#[schema(as = RenameSshKey)]
 pub(crate) struct NewName {
     name: String,
 }

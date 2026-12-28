@@ -174,3 +174,38 @@ async fn test_openapi_spec_and_scalar_docs_exposed() {
         "Expected Scalar HTML page at /api/docs"
     );
 }
+
+/// Two types of the same name share one entry in the spec, and one of them is then described wrongly.
+#[test]
+fn every_schema_has_its_own_name() {
+    fn read(dir: &std::path::Path, seen: &mut std::collections::BTreeMap<String, Vec<String>>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                read(&path, seen);
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let (mut listed, mut alias) = (false, None);
+            for line in text.lines().map(str::trim) {
+                if line.starts_with("#[derive(") {
+                    (listed, alias) = (line.contains("ToSchema"), None);
+                } else if let Some((_, rest)) = line.split_once("schema(as = ") {
+                    alias = rest.split([')', ',']).next().map(str::to_string);
+                } else if listed && !line.starts_with("#[") && !line.starts_with("//") {
+                    let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+                    if words.any(|w| w == "struct" || w == "enum") {
+                        let name = alias.take().unwrap_or_else(|| words.next().unwrap().to_string());
+                        seen.entry(name).or_default().push(path.display().to_string());
+                    }
+                    listed = false;
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut seen);
+    assert!(seen.len() > 100, "only {} schemas found", seen.len());
+    let twice: Vec<_> = seen.iter().filter(|(_, files)| files.len() > 1).collect();
+    assert!(twice.is_empty(), "give one of them #[schema(as = OtherName)]: {twice:#?}");
+}

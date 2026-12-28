@@ -289,6 +289,7 @@ pub(crate) async fn create_instance_folder(
 }
 
 #[derive(Deserialize, ToSchema)]
+#[schema(as = RenameFile)]
 pub(crate) struct NewName {
     #[serde(default)]
     directory: String,

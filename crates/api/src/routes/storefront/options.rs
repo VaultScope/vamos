@@ -25,6 +25,7 @@ pub struct OsImage {
 }
 
 #[derive(Serialize, ToSchema)]
+#[schema(as = SshKeyOption)]
 pub struct SshKey {
     pub id: String,
     pub name: String,

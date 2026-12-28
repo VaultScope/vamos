@@ -166,6 +166,7 @@ pub(crate) async fn audience(auth: AuthAdmin, State(state): State<AppState>) -> 
 
 #[derive(Debug, Default, Deserialize, ToSchema)]
 #[serde(default)]
+#[schema(as = NoticeAudience)]
 pub(crate) struct Audience {
     /// Kinds of service. Empty: all.
     categories: Vec<String>,
@@ -174,6 +175,7 @@ pub(crate) struct Audience {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+#[schema(as = NoticeReach)]
 pub(crate) struct Reach {
     customers: i64,
 }

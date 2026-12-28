@@ -260,6 +260,7 @@ pub struct Offer {
 
 /// A field as a customer gets it for one product and one billing cycle.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[schema(as = OrderField)]
 pub struct Asked {
     pub key: String,
     pub label: String,

@@ -874,6 +874,7 @@ async fn record_failure(state: &AppState, customer_id: Uuid, error: String) -> S
 }
 
 #[derive(Debug, Default, Serialize, ToSchema)]
+#[schema(as = DiscordSyncSummary)]
 pub struct SyncSummary {
     pub linked: usize,
     pub synced: usize,
