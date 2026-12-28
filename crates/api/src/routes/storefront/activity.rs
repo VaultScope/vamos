@@ -64,6 +64,8 @@ pub struct ActivityEntry {
     pub api_key: Option<String>,
     /// VaultScope support did it, signed in for the customer.
     pub by_support: bool,
+    /// Who did it: `you`, `api_key`, `support`, or `system` for what happens by itself.
+    pub actor: String,
 }
 
 #[derive(Serialize, FromRow, ToSchema)]
@@ -103,6 +105,10 @@ const FOUND: &str = r#"
                 WHEN a.category IN ('support', 'ticket', 'forum') THEN 'support'
                 WHEN a.category IN ('auth', 'security') THEN 'security'
                 ELSE 'account' END AS area,
+           CASE WHEN a.by_support OR a.actor_type = 'staff' THEN 'support'
+                WHEN a.actor_type = 'system' THEN 'system'
+                WHEN a.api_key_id IS NOT NULL THEN 'api_key'
+                ELSE 'you' END AS actor,
            k.name AS api_key, s.id AS service_id, s.name AS service_name
     FROM activity_log a
     LEFT JOIN customer_api_keys k ON k.id = a.api_key_id
@@ -271,5 +277,6 @@ async fn opened(state: &AppState, auth: &AuthCustomer) -> Result<Option<Activity
         service_name: None,
         api_key: None,
         by_support: false,
+        actor: "you".to_string(),
     }))
 }
