@@ -108,6 +108,10 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/services/") && sub.ends_with("/details") && !is_read {
         return false;
     }
+    // The command connects the server to the storage.
+    if sub.starts_with("/services/") && sub.ends_with("/server-backup") && !is_read {
+        return false;
+    }
     if permissions::reveals_a_login(sub) {
         return false;
     }

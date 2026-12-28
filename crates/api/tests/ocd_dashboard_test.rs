@@ -1085,7 +1085,8 @@ async fn activity_says_who_did_what_and_can_be_searched() {
     .unwrap();
 
     assert_eq!(send(&app, &tok, "PATCH", &uri, Some(json!({ "name": "Shop 100%" }))).await.0, StatusCode::OK);
-    activity(&app, &tok, "", 1).await;
+    // Without the filter, the account's beginning would count as one.
+    activity(&app, &tok, "area=services", 1).await;
     assert_eq!(send(&app, &raw, "PATCH", &uri, Some(json!({ "name": "Shop" }))).await.0, StatusCode::OK);
     activity(&app, &tok, "", 2).await;
     let ticket = json!({ "subject": "DNS question", "content": "Hello", "category": "support", "priority": "normal" });

@@ -28,6 +28,7 @@ pub mod servers;
 pub mod services;
 pub mod sessions;
 pub mod ssh_keys;
+pub mod server_backups;
 pub mod storage_shares;
 pub mod storage;
 pub mod tickets;
@@ -166,7 +167,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/partners", partners::routes())
         .nest("/ps", partners::routes())
         .nest("/profile", profile::routes())
-        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()))
+        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()).merge(server_backups::routes()))
         .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
         .nest("/tickets", tickets::routes())
         .layer(axum::middleware::from_fn_with_state(

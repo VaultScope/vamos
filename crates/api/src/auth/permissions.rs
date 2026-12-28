@@ -166,7 +166,7 @@ pub fn reveals_a_login(sub: &str) -> bool {
     let Some((_, part)) = sub.strip_prefix("/services/").and_then(|rest| rest.split_once('/')) else { return false };
     matches!(
         part.trim_end_matches('/'),
-        "credentials" | "ipmi" | "console" | "server/access" | "server/rescue" | "server/root-password" | "storage/password" | "storage/keys"
+        "credentials" | "ipmi" | "console" | "server/access" | "server/rescue" | "server/root-password" | "storage/password" | "storage/keys" | "server-backup/password"
     )
 }
 
@@ -240,6 +240,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::AnyKey;
     }
 
+    // The command runs on the server as root.
+    if sub.starts_with("/services/") && sub.ends_with("/server-backup") && !is_read {
+        return RouteRule::Deny;
+    }
     // The names of files, and links that open them.
     if sub.starts_with("/services/") && (sub.ends_with("/storage/files") || sub.contains("/storage/shares")) {
         return RouteRule::AnyOf(&["services:manage"]);

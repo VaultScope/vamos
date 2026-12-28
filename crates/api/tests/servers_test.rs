@@ -1013,3 +1013,81 @@ async fn an_ordered_dedicated_server_waits_for_staff() {
         sqlx::query_as("SELECT status::text, order_state, provider_resource_id FROM services WHERE id = $1").bind(ds).fetch_one(&state.db).await.unwrap();
     assert_eq!((status.as_str(), order.as_str(), number.as_str()), ("pending", "provisioning", ""));
 }
+
+#[tokio::test]
+async fn a_server_is_connected_to_its_backup_storage_by_one_command() {
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let (state, app) = app().await;
+    let (me, tok) = customer(&state).await;
+    let (stranger, other) = customer(&state).await;
+    let user = format!("vs_{}", &me.simple().to_string()[20..]);
+    outside().lock().unwrap().users.insert(user.clone(), json!({ "username": user, "status": 1, "public_keys": ["ssh-rsa AAAA robin@laptop"] }));
+    let box_ = service(&state, me, "sftpgo", &user).await;
+    let vps = service(&state, me, "hetzner_cloud", "4711").await;
+    let theirs = service(&state, stranger, "sftpgo", "vs_someone").await;
+    let backup = path(vps, "server-backup");
+    let raw = |method: &'static str, url: String, body: &'static str| {
+        let app = app.clone();
+        async move {
+            let at = url.split("/api/b/").nth(1).unwrap().to_string();
+            let req = axum::http::Request::builder().method(method).uri(format!("/api/b/{at}")).body(axum::body::Body::from(body)).unwrap();
+            let res = tower::ServiceExt::oneshot(app, req).await.unwrap();
+            let status = res.status();
+            (status, String::from_utf8(axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+        }
+    };
+
+    assert_eq!(send(&app, &tok, "GET", &backup, None).await, (StatusCode::OK, json!({ "backup": null })));
+    for (token, at, storage, why) in [
+        (&other, &backup, theirs, StatusCode::NOT_FOUND),
+        (&tok, &backup, theirs, StatusCode::NOT_FOUND),
+        (&tok, &backup, vps, StatusCode::BAD_REQUEST),
+        (&tok, &path(box_, "server-backup"), box_, StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(send(&app, token, "POST", at, Some(json!({ "storage_id": storage }))).await.0, why, "{at} {storage}");
+    }
+    let make = || async {
+        let (status, made) = send(&app, &tok, "POST", &backup, Some(json!({ "storage_id": box_ }))).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        made["command"].as_str().unwrap().split(' ').nth(2).unwrap().to_string()
+    };
+    let url = make().await;
+    let (status, script) = raw("GET", url.clone(), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(script.starts_with("#!/bin/sh\n") && !script.contains('\r') && script.contains(&format!("sftp:{user}@")), "{script}");
+    assert!(!["@USER@", "@HOST@", "@PORT@", "@FOLDER@", "@SETUP@", "@REPORT@", "@COMMENT@", "@PASSWORD@"].iter().any(|p| script.contains(p)), "{script}");
+    let report = script.lines().find(|l| l.starts_with("tell()")).unwrap().split('\'').nth(1).unwrap().to_string();
+    // Nothing to report before the server is connected.
+    assert_eq!(raw("POST", report.clone(), "ok").await.0, StatusCode::NOT_FOUND);
+
+    // The key is added to those that are there, and the command is used up.
+    assert_eq!(raw("POST", url.clone(), "-----BEGIN OPENSSH PRIVATE KEY-----").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(raw("POST", url.clone(), KEY).await.0, StatusCode::OK);
+    let keys = || outside().lock().unwrap().users[&user]["public_keys"].clone();
+    assert_eq!(keys(), json!(["ssh-rsa AAAA robin@laptop", KEY]));
+    assert_eq!((raw("GET", url.clone(), "").await.0, raw("POST", url, KEY).await.0), (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND));
+    assert_eq!((raw("POST", report.clone(), "maybe").await.0, raw("POST", report, "ok").await.0), (StatusCode::BAD_REQUEST, StatusCode::OK));
+    let (_, now) = send(&app, &tok, "GET", &backup, None).await;
+    assert!(now["backup"]["last_ok_at"].is_string() && now["backup"]["last_failed_at"].is_null(), "{now}");
+
+    // Its password is the one in the script, and stays when the server is set up again.
+    let (_, shown) = send(&app, &tok, "POST", &format!("{backup}/password"), None).await;
+    let password = shown["password"].as_str().unwrap();
+    assert!(password.len() == 32 && script.contains(password));
+    let (_, again) = raw("GET", make().await, "").await;
+    assert!(again.contains(password));
+
+    // One that ran out.
+    let late = make().await;
+    sqlx::query("UPDATE server_backups SET setup_expires_at = now() WHERE service_id = $1").bind(vps).execute(&state.db).await.unwrap();
+    assert_eq!(raw("GET", late, "").await.0, StatusCode::NOT_FOUND);
+
+    assert_eq!(send(&app, &other, "DELETE", &backup, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "DELETE", &backup, None).await.0, StatusCode::OK);
+    assert_eq!(keys(), json!(["ssh-rsa AAAA robin@laptop"]));
+    assert_eq!(send(&app, &tok, "DELETE", &backup, None).await.0, StatusCode::NOT_FOUND);
+    // The backups that stay can still be read.
+    assert_eq!(send(&app, &tok, "POST", &format!("{backup}/password"), None).await.1["password"], password);
+    let (_, back) = raw("GET", make().await, "").await;
+    assert!(back.contains(password));
+}

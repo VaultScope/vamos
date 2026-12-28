@@ -22,8 +22,8 @@ use crate::openapi::ErrorResponse;
 use crate::servers;
 use crate::state::AppState;
 
-const PORT: u16 = 2022;
-const MOST_KEYS: usize = 10;
+pub(super) const PORT: u16 = 2022;
+pub(super) const MOST_KEYS: usize = 10;
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -68,11 +68,15 @@ fn shown(key: ssh_keys::PublicKey) -> StorageKey {
     StorageKey { key: key.line, kind: key.kind, comment: key.comment, fingerprint: key.fingerprint }
 }
 
+/// Where every storage is reached.
+pub(super) fn host() -> String {
+    std::env::var("SFTP_DOMAIN").ok().filter(|h| !h.trim().is_empty()).unwrap_or_else(|| "sftp.vaultscope.de".into())
+}
+
 fn view(service: &Service, usage: Result<StorageUse, &'static str>) -> StorageView {
-    let host = std::env::var("SFTP_DOMAIN").ok().filter(|h| !h.trim().is_empty());
     let plan = service.quota_gb.map(|gb| i64::from(gb) * 1024 * 1024 * 1024);
     let empty = StorageView {
-        host: host.unwrap_or_else(|| "sftp.vaultscope.de".into()),
+        host: host(),
         port: PORT,
         username: service.provider_resource_id.clone(),
         used_bytes: None,

@@ -69,10 +69,10 @@ pub(super) async fn target_of(state: &AppState, service: Uuid) -> Result<Option<
 }
 
 /// A folder name that works everywhere. The number keeps two services of one name apart.
-fn folder(service: &Service) -> String {
-    let words: Vec<String> = service
-        .name
-        .split(|c: char| !c.is_alphanumeric())
+pub(super) fn folder(service: &Service) -> String {
+    let plain = service.name.replace('ä', "ae").replace('ö', "oe").replace('ü', "ue").replace('ß', "ss");
+    let words: Vec<String> = plain
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
