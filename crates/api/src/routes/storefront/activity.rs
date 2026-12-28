@@ -106,7 +106,7 @@ const FOUND: &str = r#"
                 WHEN a.category IN ('auth', 'security') THEN 'security'
                 ELSE 'account' END AS area,
            CASE WHEN a.by_support OR a.actor_type = 'staff' THEN 'support'
-                WHEN a.actor_type = 'system' THEN 'system'
+                WHEN a.actor_type = 'system' OR a.actor_name = 'Billing System' THEN 'system'
                 WHEN a.api_key_id IS NOT NULL THEN 'api_key'
                 ELSE 'you' END AS actor,
            k.name AS api_key, s.id AS service_id, s.name AS service_name

@@ -181,7 +181,7 @@ impl BillingRunner {
             );
             sqlx::query(
                 r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, created_at)
-                   VALUES ($1, $2, 'customer'::actor_type, 'Billing System', 'billing', 'upcoming_payment_7d_notice', $3, $4, now())"#,
+                   VALUES ($1, $2, 'system'::actor_type, 'Billing System', 'billing', 'upcoming_payment_7d_notice', $3, $4, now())"#,
             )
             .bind(Uuid::now_v7())
             .bind(row.customer_id)
@@ -222,7 +222,7 @@ impl BillingRunner {
             );
             sqlx::query(
                 r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, created_at)
-                   VALUES ($1, $2, 'customer'::actor_type, 'Billing System', 'billing', 'invoice_due_7d_warning', $3, $4, now())"#,
+                   VALUES ($1, $2, 'system'::actor_type, 'Billing System', 'billing', 'invoice_due_7d_warning', $3, $4, now())"#,
             )
             .bind(Uuid::now_v7())
             .bind(inv.customer_id)
@@ -258,7 +258,7 @@ impl BillingRunner {
             );
             sqlx::query(
                 r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, created_at)
-                   VALUES ($1, $2, 'customer'::actor_type, 'Billing System', 'billing', 'invoice_overdue', $3, $4, now())"#,
+                   VALUES ($1, $2, 'system'::actor_type, 'Billing System', 'billing', 'invoice_overdue', $3, $4, now())"#,
             )
             .bind(Uuid::now_v7())
             .bind(inv.customer_id)
@@ -360,7 +360,7 @@ impl BillingRunner {
                 .await?;
                 sqlx::query(
                     r#"INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, created_at)
-                       SELECT $1, customer_id, 'customer'::actor_type, 'Billing System', 'billing', 'service_paused', id::text,
+                       SELECT $1, customer_id, 'system'::actor_type, 'Billing System', 'billing', 'service_paused', id::text,
                               'Paused "' || name || '" because its invoice is overdue', now()
                        FROM services WHERE id = $2"#,
                 )

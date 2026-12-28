@@ -122,7 +122,8 @@ async fn cloud(path: &str, method: &str, body: Value) -> Response {
         .into_response(),
         ("DELETE", ["images", _]) => StatusCode::NO_CONTENT.into_response(),
         ("POST", ["firewalls"]) => {
-            let id = 5000 + all.firewalls.len() as i64;
+            // Never the number of an earlier run, whose rows may still be in the database.
+            let id = chrono::Utc::now().timestamp_micros();
             all.firewalls.insert(id.to_string(), Vec::new());
             (StatusCode::CREATED, Json(json!({ "firewall": { "id": id }, "actions": [] }))).into_response()
         }
@@ -1130,10 +1131,10 @@ async fn one_firewall_goes_onto_several_servers() {
     let (state, app) = app().await;
     let (me, tok) = customer(&state).await;
     let (_, other) = customer(&state).await;
-    for id in ["720001", "720002"] {
+    for id in ["720021", "720022"] {
         add_cloud_server(id, json!({}));
     }
-    let (one, two) = (service(&state, me, "hetzner_cloud", "720001").await, service(&state, me, "hetzner_cloud", "720002").await);
+    let (one, two) = (service(&state, me, "hetzner_cloud", "720021").await, service(&state, me, "hetzner_cloud", "720022").await);
     let robot = service(&state, me, "hetzner_robot", "323").await;
 
     for wrong in [tcp("0", &[]), tcp("80,443", &[]), tcp("22", &["home"]), json!({ "protocol": "gre", "ports": null })] {
@@ -1157,7 +1158,7 @@ async fn one_firewall_goes_onto_several_servers() {
         assert_eq!(status, StatusCode::OK, "{said}");
     }
     let cloud: String = sqlx::query_scalar("SELECT cloud_id FROM customer_firewalls WHERE id = $1::uuid").bind(&id).fetch_one(&state.db).await.unwrap();
-    assert_eq!(outside().lock().unwrap().firewalls[&cloud], [720001, 720002], "one at Hetzner for both");
+    assert_eq!(outside().lock().unwrap().firewalls[&cloud], [720021, 720022], "one at Hetzner for both");
     let sent = asked("/robot/firewall/323").pop().unwrap().1;
     for part in ["status=active", "filter_ipv6=true", "tcp_flags%5D=ack", "src_ip%5D=203.0.113.0%2F24", "rules%5Boutput%5D%5B0%5D%5Baction%5D=accept"] {
         assert!(sent.contains(part), "{part} in {sent}");
