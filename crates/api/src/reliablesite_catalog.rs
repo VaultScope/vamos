@@ -560,7 +560,8 @@ pub fn addon_recurring_for_cycle(
         OrderBillingCycle::Biennially => addon.recurring_24_month,
         OrderBillingCycle::Triennially => addon.recurring_36_month,
     };
-    if v < Decimal::ZERO {
+    // ReliableSite leaves 0 where it has no price for a longer period. Taken as it is, that would be free.
+    if v < Decimal::ZERO || (v.is_zero() && addon.recurring_1_month > Decimal::ZERO) {
         None
     } else {
         Some(v)

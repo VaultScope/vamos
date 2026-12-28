@@ -502,8 +502,33 @@ pub struct Offered {
     #[serde(skip_serializing_if = "Option::is_none")]
     label_de: Option<String>,
     required: bool,
+    /// Few people change it, so it starts under the further options.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    advanced: bool,
     choices: Vec<OfferedChoice>,
     products: Vec<Uuid>,
+}
+
+/// ReliableSite's names for its options, in words that say more: English, German, and whether few people
+/// change it. The website has the same names for servers without a form (`serverParts.ts`).
+fn group_words(name: &str) -> (&str, Option<&'static str>, bool) {
+    const KNOWN: [(&str, &str, &str, bool); 13] = [
+        ("operating system", "System", "Betriebssystem", false),
+        ("memory", "Memory", "Arbeitsspeicher", false),
+        ("bandwidth", "Bandwidth", "Bandbreite", false),
+        ("graphics", "Graphics card", "Grafikkarte", false),
+        ("crypto", "Crypto mining or staking", "Krypto-Mining oder Staking", true),
+        ("total ips", "IP addresses", "IP-Adressen", true),
+        ("port speed", "Port speed", "Port-Geschwindigkeit", true),
+        ("ddos", "DDoS protection", "DDoS-Schutz", true),
+        ("ftp backup", "FTP backup space", "FTP-Backup-Speicher", true),
+        ("server management", "Server management", "Server-Verwaltung", true),
+        ("control panel", "Control panel", "Verwaltungsoberfläche", true),
+        ("kvm access", "KVM access", "KVM-Zugriff", true),
+        ("microsoft sql server", "Microsoft SQL Server", "Microsoft SQL Server", true),
+    ];
+    let low = name.to_lowercase();
+    KNOWN.iter().find(|(start, ..)| low.starts_with(start)).map_or((name, None, true), |(_, en, de, advanced)| (en, Some(de), *advanced))
 }
 
 /// Hetzner's locations. An unknown one keeps its short name.
@@ -521,15 +546,16 @@ fn city(location: &str) -> (&str, Option<&str>) {
 
 pub async fn offered(state: &AppState, products: &[Product]) -> Result<Vec<Offered>, ApiError> {
     let policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
-    let at_cost = DedicatedPricingPolicy { markup_percent: Decimal::ZERO, ..policy };
+    // Not rounded to cents: CAMOS adds a markup to it and has to arrive at the price of the order.
+    let cost = |usd: Decimal| (usd.max(Decimal::ZERO) * policy.usd_to_eur_rate).round_dp(4);
     let mut out: Vec<Offered> = Vec::new();
     let mut systems: HashMap<&str, Vec<(String, String)>> = HashMap::new();
-    let mut add = |source: Value, label: &str, label_de: Option<&str>, required: bool, product: Uuid, choices: Vec<OfferedChoice>| {
+    let mut add = |source: Value, (label, label_de, advanced): (&str, Option<&str>, bool), required: bool, product: Uuid, choices: Vec<OfferedChoice>| {
         if choices.is_empty() {
             return;
         }
         let i = out.iter().position(|o| o.source == source).unwrap_or_else(|| {
-            out.push(Offered { source, label: label.into(), label_de: label_de.map(str::to_string), required, choices: Vec::new(), products: Vec::new() });
+            out.push(Offered { source, label: label.into(), label_de: label_de.map(str::to_string), required, advanced, choices: Vec::new(), products: Vec::new() });
             out.len() - 1
         });
         let o = &mut out[i];
@@ -563,14 +589,14 @@ pub async fn offered(state: &AppState, products: &[Product]) -> Result<Vec<Offer
                         .options
                         .iter()
                         .map(|a| OfferedChoice {
-                            cost_monthly: Some(reliablesite_catalog::convert_usd_to_retail_eur(a.recurring_1_month, at_cost)),
-                            cost_once: Some(reliablesite_catalog::convert_usd_to_retail_eur(a.setup_1_month, at_cost)),
+                            cost_monthly: Some(cost(a.recurring_1_month)),
+                            cost_once: Some(cost(a.setup_1_month)),
                             monthly: Some(reliablesite_catalog::convert_usd_to_retail_eur(a.recurring_1_month, policy)),
                             once: Some(reliablesite_catalog::convert_usd_to_retail_eur(a.setup_1_month, policy)),
                             ..free(&a.addon_id.to_string(), &a.addon_description, None)
                         })
                         .collect();
-                    add(json!({ "provider": RELIABLESITE, "group": g.group_id }), &g.description, None, g.required, p.id, choices);
+                    add(json!({ "provider": RELIABLESITE, "group": g.group_id }), group_words(&g.description), g.required, p.id, choices);
                 }
             }
             HETZNER_CLOUD => {
@@ -581,7 +607,7 @@ pub async fn offered(state: &AppState, products: &[Product]) -> Result<Vec<Offer
                     systems.insert(architecture, list.into_iter().map(|s| (s.id, s.name)).collect());
                 }
                 let choices = systems[architecture].iter().map(|(id, name)| free(id, name, None)).collect();
-                add(json!({ "provider": HETZNER_CLOUD, "what": "system" }), "Operating system", Some("Betriebssystem"), true, p.id, choices);
+                add(json!({ "provider": HETZNER_CLOUD, "what": "system" }), ("Operating system", Some("Betriebssystem"), false), true, p.id, choices);
                 let locations: Option<Vec<String>> =
                     sqlx::query_scalar("SELECT locations FROM provider_catalog WHERE provider = $1 AND LOWER(offer_id) = LOWER($2)")
                         .bind(HETZNER_CLOUD)
@@ -589,7 +615,7 @@ pub async fn offered(state: &AppState, products: &[Product]) -> Result<Vec<Offer
                         .fetch_optional(&state.db)
                         .await?;
                 let choices = locations.unwrap_or_default().iter().map(|l| free(l, city(l).0, city(l).1)).collect();
-                add(json!({ "provider": HETZNER_CLOUD, "what": "location" }), "Location", Some("Standort"), true, p.id, choices);
+                add(json!({ "provider": HETZNER_CLOUD, "what": "location" }), ("Location", Some("Standort"), false), true, p.id, choices);
             }
             _ => {}
         }
@@ -1241,6 +1267,13 @@ mod tests {
         let old = json!([{ "id": "1", "label": "Hostname", "variable": "", "type": "select", "options": "", "required": true }]);
         assert!(check_fields(&old).is_ok());
         assert_eq!(without_priced(&old), old);
+    }
+
+    #[test]
+    fn options_of_the_provider_get_better_names() {
+        assert_eq!(group_words("Total IPs (Port 25 Blocked)"), ("IP addresses", Some("IP-Adressen"), true));
+        assert_eq!(group_words("Memory"), ("Memory", Some("Arbeitsspeicher"), false));
+        assert_eq!(group_words("Rack colour"), ("Rack colour", None, true));
     }
 
     #[test]

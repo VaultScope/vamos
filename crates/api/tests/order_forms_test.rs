@@ -464,6 +464,14 @@ async fn a_form_names_hides_and_prices_the_options_of_a_dedicated_server() {
     let (status, _) = send(&app, &tok, "POST", &path, Some(quote("monthly", n + 2))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "an option that isn't offered");
 
+    // ReliableSite leaves 0 where an option has no price for a longer period. That must not make it free.
+    sqlx::query("UPDATE reliablesite_servers SET recurring_3_month = 270 WHERE product_id = $1").bind(n).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE reliablesite_addons SET recurring_3_month = 0 WHERE group_id = $1").bind(n).execute(&pool).await.unwrap();
+    let (status, body) = send(&app, &tok, "POST", &path, Some(quote("quarterly", n))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(&app, &tok, "POST", &path, Some(quote("quarterly", n + 1))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
     // Ordered: the second group is asked afterwards and then goes to ReliableSite with the first.
     let code = free_code(&pool).await;
     let order = json!({ "product_id": product, "billing_cycle": "monthly", "promo_code": code, "config": { "billing_cycle": "monthly", "config_options": { n.to_string(): n + 1 } } });
