@@ -28,7 +28,7 @@ use crate::state::AppState;
 /// How often it looks for new backups.
 const EVERY: Duration = Duration::from_secs(600);
 /// An automatic copy that failed is tried this often in all.
-const ATTEMPTS: i32 = 3;
+pub(crate) const ATTEMPTS: i32 = 3;
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(copy_backup_to_storage)).routes(routes!(set_backup_storage))

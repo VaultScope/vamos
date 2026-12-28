@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod alerts;
 pub mod analytics;
 pub mod apps;
 pub mod app_forms;

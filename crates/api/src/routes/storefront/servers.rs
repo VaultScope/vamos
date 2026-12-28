@@ -108,7 +108,7 @@ pub(crate) struct ServerView {
     addresses: Vec<ServerAddress>,
     traffic: Option<ServerTraffic>,
     /// What can be done with it here: `start`, `stop`, `restart`, `kill`, `console`, `reinstall`, `rescue`,
-    /// `root_password`, `reverse_dns`, `iso`, `usage`, `traffic`, `snapshots`, `remote_access`.
+    /// `root_password`, `reverse_dns`, `iso`, `usage`, `traffic`, `snapshots`, `remote_access`, `firewall`.
     can: Vec<&'static str>,
     /// The last thing that was asked of it in the past half hour.
     task: Option<ServerTask>,
@@ -151,7 +151,7 @@ fn cloud_view(service: &Service, s: CloudServer, snapshots: i64) -> ServerView {
         "unknown" => vec!["start", "stop", "restart", "kill", "console"],
         _ => vec!["console"],
     };
-    can.extend(["reinstall", "rescue", "reverse_dns", "iso", "usage"]);
+    can.extend(["reinstall", "rescue", "reverse_dns", "iso", "usage", "firewall"]);
     if snapshots > 0 {
         can.push("snapshots");
     }
@@ -195,7 +195,7 @@ fn robot_view(service: &Service, s: RobotServer) -> ServerView {
             None => {}
         }
     }
-    can.extend(["reverse_dns", "traffic"]);
+    can.extend(["reverse_dns", "traffic", "firewall"]);
     ServerView {
         state: match s.running {
             Some(true) => "running",
@@ -213,10 +213,10 @@ fn robot_view(service: &Service, s: RobotServer) -> ServerView {
 
 // ── Finding the server, and saying what went wrong ──────────────────────────
 
-fn explain(e: ConnectorError, what: &str) -> ApiError {
+pub(super) fn explain(e: ConnectorError, what: &str) -> ApiError {
     let sentence = match error_code(&e).as_deref() {
         // Hetzner's own words, first those of the cloud, then those of Robot.
-        Some("locked" | "conflict" | "server_error" | "resource_in_use" | "RESET_MANUAL_ACTIVE" | "BOOT_ALREADY_ENABLED") => {
+        Some("locked" | "conflict" | "server_error" | "resource_in_use" | "RESET_MANUAL_ACTIVE" | "BOOT_ALREADY_ENABLED" | "FIREWALL_IN_PROCESS") => {
             "Something is still being done to this server. Try again in a minute."
         }
         Some("server_not_stopped") => "Stop the server first.",
@@ -254,7 +254,7 @@ fn is_server(provider: &str) -> bool {
 }
 
 /// The customer's own server, ready to be worked on.
-async fn running_server(state: &AppState, auth: &AuthCustomer, id: Uuid) -> Result<(Service, Machine), ApiError> {
+pub(super) async fn running_server(state: &AppState, auth: &AuthCustomer, id: Uuid) -> Result<(Service, Machine), ApiError> {
     let service = own_service(state, auth.0.sub, id).await?;
     let provider = get_service_provider(&state.db, &service).await;
     if !is_server(&provider) {
@@ -267,7 +267,7 @@ async fn running_server(state: &AppState, auth: &AuthCustomer, id: Uuid) -> Resu
     Ok((service, machine))
 }
 
-fn only_by_hand() -> ApiError {
+pub(super) fn only_by_hand() -> ApiError {
     ApiError::BadRequest("This can't be done from here for this server. Write to support and we'll do it for you.".into())
 }
 
@@ -279,7 +279,7 @@ async fn running_cloud_server(state: &AppState, auth: &AuthCustomer, id: Uuid) -
     }
 }
 
-fn resource(service: &Service) -> &str {
+pub(super) fn resource(service: &Service) -> &str {
     service.provider_resource_id.trim()
 }
 
@@ -1088,9 +1088,9 @@ mod tests {
             can_rescue: true,
             ..Default::default()
         };
-        assert_eq!(robot_view(&service, server(None, &["hw", "power"])).can, ["restart", "reinstall", "rescue", "reverse_dns", "traffic"]);
+        assert_eq!(robot_view(&service, server(None, &["hw", "power"])).can, ["restart", "reinstall", "rescue", "reverse_dns", "traffic", "firewall"]);
         assert!(robot_view(&service, server(Some(true), &["power"])).can.contains(&"stop"));
         assert!(robot_view(&service, server(Some(false), &["power"])).can.contains(&"start"));
-        assert_eq!(robot_view(&service, server(None, &[])).can, ["reverse_dns", "traffic"]);
+        assert_eq!(robot_view(&service, server(None, &[])).can, ["reverse_dns", "traffic", "firewall"]);
     }
 }

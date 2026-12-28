@@ -1,4 +1,5 @@
 mod activity;
+mod alerts;
 mod analytics;
 mod apps;
 mod app_forms;
@@ -322,6 +323,8 @@ async fn async_main() {
     ocd_versions::spawn_release_refresher(state.clone());
     tokio::spawn(routes::storefront::ocd_usage::run_sampler(state.clone(), shutdown_rx.clone()));
     tokio::spawn(routes::storefront::backup_copies::run_copies(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(alerts::run(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(routes::storefront::firewalls::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(forum::run_purge(state.clone(), shutdown_rx.clone()));
     tokio::spawn(sessions::run_purge(state.db.clone(), shutdown_rx.clone()));
     tokio::spawn(discord_roles::run_sync_loop(state.clone(), shutdown_rx.clone()));

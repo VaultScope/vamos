@@ -163,7 +163,7 @@ impl HetznerRobot {
         Ok(id)
     }
 
-    async fn call(&self, method: Method, path: &str, form: &[(&str, &str)]) -> ConnectorResult<Value> {
+    pub(crate) async fn call(&self, method: Method, path: &str, form: &[(&str, &str)]) -> ConnectorResult<Value> {
         if self.user.is_empty() || self.password.is_empty() {
             return Err(ConnectorError::BadConfig);
         }

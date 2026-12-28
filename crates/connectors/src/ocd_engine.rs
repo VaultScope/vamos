@@ -1839,6 +1839,16 @@ impl OcdEngine {
         Ok(free)
     }
 
+    /// Gives a server to another user of the panel. Returns whose it was.
+    pub async fn set_server_owner(&self, server_id: i64, user_id: i64) -> ConnectorResult<i64> {
+        let path = format!("/servers/{server_id}");
+        let now = self.app_request_json::<PelicanObject<PelicanServerAttributes>>(reqwest::Method::GET, &path, None).await?.attributes;
+        // The panel empties what is left out.
+        let body = serde_json::json!({ "user": user_id, "name": now.name, "external_id": now.external_id, "description": now.description });
+        self.app_request_json::<serde_json::Value>(reqwest::Method::PATCH, &format!("{path}/details"), Some(&body)).await?;
+        Ok(now.user)
+    }
+
     /// Adds and/or removes allocations on a server, keeping its current limits. Pelican's build
     /// endpoint needs the full build, so it is read first. The allocation limit follows the
     /// number of allocations the server ends up with.

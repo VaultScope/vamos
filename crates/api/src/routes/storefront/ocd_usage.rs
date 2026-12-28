@@ -13,6 +13,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 use vaultscope_connectors::ocd_engine::OcdEngine;
+use vaultscope_connectors::ocd_live::ServerUsage;
 use vaultscope_db::models::Service;
 
 use super::ocd::require_running_ocd_service;
@@ -415,7 +416,7 @@ pub async fn sample_once(state: &AppState) -> Result<usize, ApiError> {
     // The panel's short identifier is the start of the id the node uses.
     let (all, silent) = engine.usage_of_all_servers().await?;
     crate::notices::note_silent(&silent, Utc::now());
-    let usage: HashMap<String, _> = all
+    let usage: HashMap<String, ServerUsage> = all
         .into_iter()
         .map(|(uuid, usage)| (uuid.chars().take(8).collect(), usage))
         .collect();
@@ -437,6 +438,10 @@ pub async fn sample_once(state: &AppState) -> Result<usize, ApiError> {
             rx.push(u.network_rx_bytes);
             tx.push(u.network_tx_bytes);
         }
+    }
+
+    if let Err(e) = crate::alerts::watch_apps(state, &engine, &usage, Utc::now()).await {
+        tracing::warn!("Apps and game servers were not checked for alerts: {:?}", e);
     }
 
     // On the five-minute mark, so two API processes never write the same measurement twice.

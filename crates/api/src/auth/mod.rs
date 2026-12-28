@@ -92,6 +92,10 @@ pub fn is_impersonated_route_allowed(
     if (sub == "/discord" || sub.starts_with("/discord/")) && !is_read {
         return false;
     }
+    // Where the customer gets alerts is up to them.
+    if (sub == "/alerts" || sub.starts_with("/alerts/")) && !is_read {
+        return false;
+    }
     // Nobody writes in public in a customer's name.
     if sub.starts_with("/forum/") && !is_read {
         return false;
@@ -110,6 +114,10 @@ pub fn is_impersonated_route_allowed(
     }
     // Agreeing to something, maybe at a price, is up to the customer.
     if sub.starts_with("/tickets/") && sub.contains("/offers/") {
+        return false;
+    }
+    // Whom a service belongs to is decided by both owners alone.
+    if sub.starts_with("/transfers") || (sub.starts_with("/services/") && sub.ends_with("/transfer") && !is_read) {
         return false;
     }
     // The command connects the server to the storage.

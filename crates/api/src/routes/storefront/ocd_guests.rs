@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
-use vaultscope_connectors::ocd_engine::OcdEngine;
+use vaultscope_connectors::ocd_engine::{OcdEngine, PelicanUserAttributes};
 use vaultscope_connectors::ocd_guests::RIGHTS;
 use vaultscope_connectors::ocd_live::PanelError;
 
@@ -394,22 +394,7 @@ pub(crate) async fn accept_shared_server(auth: AuthCustomer, State(state): State
     }
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
     let identifier = identifier_of(&engine, &one.resource).await?;
-    let username: String = sqlx::query_scalar("SELECT username FROM customers WHERE id = $1").bind(auth.0.sub).fetch_one(&state.db).await?;
-    let name = if username.trim().is_empty() { email.split('@').next().unwrap_or("vsuser").to_string() } else { username };
-    let customer = auth.0.sub.to_string();
-    // Their account in the panel, under their VaultScope login, as for a server of their own.
-    let user = match engine.ensure_user(&customer, &email, &name, None, None).await {
-        Ok(user) if user.email.eq_ignore_ascii_case(&email) => Ok(user),
-        Ok(_) => engine.sync_user_credentials(&customer, &email, &name, None, None).await,
-        Err(e) => Err(e),
-    }
-    .map_err(|e| {
-        tracing::warn!(%customer, error = %e, "no panel account for a guest");
-        ApiError::BadRequest("Your OCD panel account could not be prepared. Please contact support.".into())
-    })?;
-    if user.root_admin || user.external_id.as_deref() != Some(customer.as_str()) {
-        return Err(ApiError::BadRequest("Your OCD panel account could not be matched. Please contact support.".into()));
-    }
+    let user = panel_account(&state, &engine, auth.0.sub, &email).await?;
     let panel_user = engine.admit_guest(&identifier, &user.email, &one.rights).await.map_err(explain)?;
     // Taken back in the meantime: then nobody may stay in the panel.
     let kept: Option<(Uuid, Vec<String>)> = sqlx::query_as(
@@ -437,6 +422,27 @@ pub(crate) async fn accept_shared_server(auth: AuthCustomer, State(state): State
         tracing::warn!("Failed to write activity_log: {e}");
     }
     Ok(Json(OkResponse { ok: true }))
+}
+
+/// The account of a customer in the panel, under their VaultScope login. Made if there is none.
+pub(super) async fn panel_account(state: &AppState, engine: &OcdEngine, customer: Uuid, email: &str) -> Result<PelicanUserAttributes, ApiError> {
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM customers WHERE id = $1").bind(customer).fetch_one(&state.db).await?;
+    let username = username.unwrap_or_default();
+    let name = if username.trim().is_empty() { email.split('@').next().unwrap_or("vsuser").to_string() } else { username };
+    let customer = customer.to_string();
+    let user = match engine.ensure_user(&customer, email, &name, None, None).await {
+        Ok(user) if user.email.eq_ignore_ascii_case(email) => Ok(user),
+        Ok(_) => engine.sync_user_credentials(&customer, email, &name, None, None).await,
+        Err(e) => Err(e),
+    }
+    .map_err(|e| {
+        tracing::warn!(%customer, error = %e, "no panel account for a customer");
+        ApiError::BadRequest("Your OCD panel account could not be prepared. Please contact support.".into())
+    })?;
+    if user.root_admin || user.external_id.as_deref() != Some(customer.as_str()) {
+        return Err(ApiError::BadRequest("Your OCD panel account could not be matched. Please contact support.".into()));
+    }
+    Ok(user)
 }
 
 /// Declines an invitation, or gives the access back.

@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod egg_env;
+pub mod firewall;
 pub mod hetzner_cloud;
 pub mod hetzner_live;
 pub mod hetzner_robot;

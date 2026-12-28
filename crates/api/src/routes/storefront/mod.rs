@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod alerts;
 pub mod api_keys;
 pub mod billing;
 pub mod blog;
@@ -7,6 +8,7 @@ pub mod discord;
 pub mod config;
 pub mod dedicated;
 pub mod first_steps;
+pub mod firewalls;
 pub mod forum;
 pub mod invoices;
 pub mod meta;
@@ -33,6 +35,7 @@ pub mod storage_shares;
 pub mod storage;
 pub mod ticket_offers;
 pub mod tickets;
+pub mod transfers;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -149,6 +152,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/ssh-keys", ssh_keys::keys())
         .nest("/scripts", ssh_keys::scripts())
         .nest("/activity", activity::routes())
+        .nest("/alerts", alerts::routes())
         .nest("/api-keys", api_keys::routes())
         .nest("/billing", billing::routes())
         .nest("/blog", blog::routes())
@@ -168,8 +172,10 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/partners", partners::routes())
         .nest("/ps", partners::routes())
         .nest("/profile", profile::routes())
-        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()).merge(server_backups::routes()))
+        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()).merge(server_backups::routes()).merge(transfers::routes()).merge(firewalls::of_a_server()))
         .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
+        .nest("/firewalls", firewalls::routes())
+        .nest("/transfers", transfers::receiving())
         .nest("/tickets", tickets::routes().merge(ticket_offers::routes()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -233,7 +233,7 @@ pub fn load_target(key: &[u8; 32], kind: &str, url_encrypted: &str, secret_encry
     })
 }
 
-fn client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))

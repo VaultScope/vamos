@@ -199,6 +199,13 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
     if starts(sub, "/profile") && !is_read {
         return RouteRule::Deny;
     }
+    // Whoever gets the alerts reads along.
+    if starts(sub, "/alerts") {
+        return RouteRule::Deny;
+    }
+    if starts(sub, "/transfers") || sub.ends_with("/transfer") {
+        return RouteRule::Deny;
+    }
     // A key on a server lets somebody in, and a script runs there as root.
     if (starts(sub, "/ssh-keys") && !is_read) || starts(sub, "/scripts") {
         return RouteRule::Deny;
@@ -254,7 +261,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
     }
 
     if is_read {
-        if starts(sub, "/services") {
+        if starts(sub, "/services") || starts(sub, "/firewalls") {
             return RouteRule::AnyOf(&["services:read"]);
         }
         if sub == "/ocd/export" || starts(sub, "/ocd/migrations") {
@@ -290,13 +297,16 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
             return RouteRule::AnyOf(&["services:manage"]);
         }
         let part = rest.split_once('/').map_or("", |(_, part)| part);
-        if matches!(part, "server/reverse-dns" | "server/iso") || starts(part, "server/snapshots") {
+        if matches!(part, "server/reverse-dns" | "server/iso" | "server/firewall") || starts(part, "server/snapshots") {
             return RouteRule::AnyOf(&["services:manage"]);
         }
         if !has_action && (*method == Method::DELETE || *method == Method::PATCH) {
             return RouteRule::AnyOf(&["services:manage"]);
         }
         return RouteRule::Deny;
+    }
+    if starts(sub, "/firewalls") {
+        return RouteRule::AnyOf(&["services:manage"]);
     }
     if sub == "/ocd/parse-compose" {
         return RouteRule::AnyOf(&["ocd:read", "ocd:manage", "orders:ocd", "orders:create"]);

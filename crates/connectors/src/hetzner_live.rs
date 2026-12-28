@@ -173,7 +173,7 @@ impl HetznerCloud {
     }
 
     /// Waits until what was started with `act` is done. Most of it takes a second or two.
-    async fn finished(&self, answer: &Value) -> ConnectorResult<()> {
+    pub(crate) async fn finished(&self, answer: &Value) -> ConnectorResult<()> {
         let mut action = answer["action"].clone();
         for _ in 0..20 {
             match action["status"].as_str() {

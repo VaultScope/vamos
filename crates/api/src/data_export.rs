@@ -156,6 +156,7 @@ const QUERIES: &[(&str, &str)] = &[
          FROM forum_posts p JOIN forum_threads t ON t.id = p.thread_id WHERE p.customer_id = $1",
     ),
     ("hidden_notifications.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('title', n.title_en, 'hidden_at', d.created_at) ORDER BY d.created_at), '[]') FROM notice_dismissals d JOIN notices n ON n.id = d.notice_id WHERE d.customer_id = $1"),
+    ("alerts.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', kind, 'goes_to', hint, 'events', events, 'storage_percent', storage_percent, 'enabled', enabled, 'created_at', created_at, 'last_sent_at', last_sent_at) ORDER BY created_at), '[]') FROM customer_alert_channels WHERE customer_id = $1"),
     ("billing_emails.json", "SELECT COALESCE(jsonb_agg(to_jsonb(b)), '[]') FROM customer_billing_emails b WHERE customer_id = $1"),
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
     ("marketing_attribution.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM analytics_conversions a WHERE customer_id = $1"),
@@ -163,6 +164,7 @@ const QUERIES: &[(&str, &str)] = &[
     ("storage_links.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'path', l.path, 'expires_at', l.expires_at, 'opened', l.opened, 'created_at', l.created_at) ORDER BY l.created_at), '[]') FROM storage_shares l JOIN services s ON s.id = l.service_id WHERE s.customer_id = $1"),
     ("backup_copies.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'path', c.path, 'state', c.state, 'automatic', c.automatic, 'started_at', c.started_at) ORDER BY c.started_at), '[]') FROM backup_copies c JOIN services s ON s.id = c.service_id WHERE s.customer_id = $1"),
     ("server_backups.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'folder', b.folder, 'connected_at', b.connected_at, 'last_ok_at', b.last_ok_at, 'last_failed_at', b.last_failed_at) ORDER BY b.created_at), '[]') FROM server_backups b JOIN services s ON s.id = b.service_id WHERE s.customer_id = $1"),
+    ("firewalls.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'rules', rules, 'created_at', created_at) ORDER BY created_at), '[]') FROM customer_firewalls WHERE customer_id = $1"),
     ("ssh_keys.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'public_key', public_key, 'fingerprint', fingerprint, 'created_at', created_at) ORDER BY created_at), '[]') FROM customer_ssh_keys WHERE customer_id = $1"),
     // What they say may hold passwords, which this export leaves out.
     ("start_scripts.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'created_at', created_at, 'updated_at', updated_at) ORDER BY created_at), '[]') FROM customer_scripts WHERE customer_id = $1"),

@@ -29,6 +29,8 @@ struct Outside {
     servers: HashMap<String, Value>,
     /// Snapshots by the number of their server.
     snapshots: HashMap<String, Vec<Value>>,
+    /// Firewalls by their number, with the servers that have them.
+    firewalls: HashMap<String, Vec<i64>>,
     /// Users of the file server.
     users: HashMap<String, Value>,
     asked: Vec<(String, String)>,
@@ -119,6 +121,29 @@ async fn cloud(path: &str, method: &str, body: Value) -> Response {
         ], "meta": { "pagination": { "next_page": null } } }))
         .into_response(),
         ("DELETE", ["images", _]) => StatusCode::NO_CONTENT.into_response(),
+        ("POST", ["firewalls"]) => {
+            let id = 5000 + all.firewalls.len() as i64;
+            all.firewalls.insert(id.to_string(), Vec::new());
+            (StatusCode::CREATED, Json(json!({ "firewall": { "id": id }, "actions": [] }))).into_response()
+        }
+        ("POST", ["firewalls", id, "actions", action]) => {
+            let Some(on) = all.firewalls.get_mut(*id) else { return error(StatusCode::NOT_FOUND, "not_found") };
+            let server = |list: &str| body[list][0]["server"]["id"].as_i64().unwrap();
+            match *action {
+                "apply_to_resources" if on.contains(&server("apply_to")) => return error(StatusCode::CONFLICT, "firewall_already_applied"),
+                "apply_to_resources" => on.push(server("apply_to")),
+                "remove_from_resources" => on.retain(|s| *s != server("remove_from")),
+                _ => {}
+            }
+            Json(json!({ "actions": [done] })).into_response()
+        }
+        ("DELETE", ["firewalls", id]) => match all.firewalls.get(*id) {
+            Some(on) if !on.is_empty() => error(StatusCode::CONFLICT, "resource_in_use"),
+            _ => {
+                all.firewalls.insert(id.to_string(), Vec::new());
+                StatusCode::NO_CONTENT.into_response()
+            }
+        },
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
 }
@@ -694,7 +719,7 @@ async fn staff_connects_a_dedicated_server() {
 
     let (_, view) = send(&app, &tok, "GET", &path(ds, "server"), None).await;
     assert_eq!((&view["state"], &view["city"], &view["unavailable"]), (&json!("running"), &json!("Falkenstein"), &Value::Null));
-    assert_eq!(names(&view["can"]), ["restart", "reinstall", "rescue", "stop", "reverse_dns", "traffic"]);
+    assert_eq!(names(&view["can"]), ["restart", "reinstall", "rescue", "stop", "reverse_dns", "traffic", "firewall"]);
     assert_eq!(view["addresses"][0]["names"][0]["name"], "db-01.example.com");
 
     let (status, traffic) = send(&app, &tok, "GET", &path(ds, "server/traffic"), None).await;
@@ -1090,4 +1115,93 @@ async fn a_server_is_connected_to_its_backup_storage_by_one_command() {
     assert_eq!(send(&app, &tok, "POST", &format!("{backup}/password"), None).await.1["password"], password);
     let (_, back) = raw("GET", make().await, "").await;
     assert!(back.contains(password));
+}
+
+// ── Firewalls ───────────────────────────────────────────────────────────────
+
+fn tcp(ports: &str, sources: &[&str]) -> Value {
+    json!({ "protocol": "tcp", "ports": ports, "sources": sources, "note": "" })
+}
+
+const FIREWALLS: &str = "/api/storefront/firewalls";
+
+#[tokio::test]
+async fn one_firewall_goes_onto_several_servers() {
+    let (state, app) = app().await;
+    let (me, tok) = customer(&state).await;
+    let (_, other) = customer(&state).await;
+    for id in ["720001", "720002"] {
+        add_cloud_server(id, json!({}));
+    }
+    let (one, two) = (service(&state, me, "hetzner_cloud", "720001").await, service(&state, me, "hetzner_cloud", "720002").await);
+    let robot = service(&state, me, "hetzner_robot", "323").await;
+
+    for wrong in [tcp("0", &[]), tcp("80,443", &[]), tcp("22", &["home"]), json!({ "protocol": "gre", "ports": null })] {
+        let (status, said) = send(&app, &tok, "POST", FIREWALLS, Some(json!({ "name": "x", "rules": [wrong] }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    }
+    let (status, made) = send(&app, &tok, "POST", FIREWALLS, Some(json!({ "name": " Web ", "rules": [tcp("22", &["203.0.113.7/24"]), tcp("443", &[])] }))).await;
+    assert_eq!((status, made["name"].as_str()), (StatusCode::OK, Some("Web")), "{made}");
+    assert_eq!(made["rules"][0]["sources"], json!(["203.0.113.0/24"]));
+    let id = made["id"].as_str().unwrap().to_string();
+    let mine = format!("{FIREWALLS}/{id}");
+    let choose = |id: Option<&str>| Some(json!({ "firewall_id": id }));
+
+    // Somebody else can neither use nor change it.
+    assert_eq!(send(&app, &other, "PUT", &path(one, "server/firewall"), choose(Some(&id))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &other, "PUT", &mine, Some(json!({ "name": "Mine", "rules": [] }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &other, "DELETE", &mine, None).await.0, StatusCode::NOT_FOUND);
+
+    for server in [one, two, one, robot] {
+        let (status, said) = send(&app, &tok, "PUT", &path(server, "server/firewall"), choose(Some(&id))).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    let cloud: String = sqlx::query_scalar("SELECT cloud_id FROM customer_firewalls WHERE id = $1::uuid").bind(&id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(outside().lock().unwrap().firewalls[&cloud], [720001, 720002], "one at Hetzner for both");
+    let sent = asked("/robot/firewall/323").pop().unwrap().1;
+    for part in ["status=active", "filter_ipv6=true", "tcp_flags%5D=ack", "src_ip%5D=203.0.113.0%2F24", "rules%5Boutput%5D%5B0%5D%5Baction%5D=accept"] {
+        assert!(sent.contains(part), "{part} in {sent}");
+    }
+    let listed = send(&app, &tok, "GET", FIREWALLS, None).await.1;
+    assert_eq!(listed[0]["servers"].as_array().unwrap().len(), 3, "{listed}");
+
+    // A change reaches all of them, and one that a dedicated server can't take reaches none.
+    let many: Vec<Value> = (0..5).map(|i| tcp(&(9000 + i).to_string(), &[])).collect();
+    let changes = |cloud: &str| asked(&format!("/cloud/firewalls/{cloud}/actions/set_rules")).len();
+    let (status, said) = send(&app, &tok, "PUT", &mine, Some(json!({ "name": "Web", "rules": many }))).await;
+    assert_eq!((status, changes(&cloud)), (StatusCode::BAD_REQUEST, 0), "{said}");
+    assert_eq!(send(&app, &tok, "PUT", &mine, Some(json!({ "name": "Web", "rules": [tcp("443", &[])] }))).await.0, StatusCode::OK);
+    assert_eq!(changes(&cloud), 1);
+    assert!(!asked("/robot/firewall/323").pop().unwrap().1.contains("203.0.113.0"));
+
+    assert_eq!(send(&app, &tok, "DELETE", &mine, None).await.0, StatusCode::BAD_REQUEST, "servers have it");
+    for server in [one, two, robot] {
+        let (status, said) = send(&app, &tok, "PUT", &path(server, "server/firewall"), choose(None)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    assert!(asked("/robot/firewall/323").pop().unwrap().1.contains("status=disabled"));
+    assert!(outside().lock().unwrap().firewalls[&cloud].is_empty());
+    assert!(recorded(&state, one, "firewall_on").await && recorded(&state, one, "firewall_off").await);
+
+    // What no server needs is deleted at Hetzner, but not right away.
+    let there = |id: String| async move { sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM customer_firewalls WHERE id = $1::uuid)").bind(id).fetch_one(&common::test_app_state().await.db).await.unwrap() };
+    assert_eq!(send(&app, &tok, "DELETE", &mine, None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "GET", FIREWALLS, None).await.1, json!([]));
+    vaultscope_api::routes::storefront::firewalls::tidy(&state).await.unwrap();
+    assert!(there(id.clone()).await);
+    sqlx::query("UPDATE customer_firewalls SET updated_at = now() - interval '1 hour' WHERE id = $1::uuid").bind(&id).execute(&state.db).await.unwrap();
+    vaultscope_api::routes::storefront::firewalls::tidy(&state).await.unwrap();
+    assert!(!there(id).await);
+    assert_eq!(asked(&format!("DELETE /cloud/firewalls/{cloud}")).len(), 1);
+}
+
+#[tokio::test]
+async fn a_service_without_a_machine_has_no_firewall() {
+    let (state, app) = app().await;
+    let (me, tok) = customer(&state).await;
+    let id = send(&app, &tok, "POST", FIREWALLS, Some(json!({ "name": "Web", "rules": [] }))).await.1["id"].clone();
+    for (provider, resource) in [("sftpgo", "vs_x"), ("reliablesite", "ds-1")] {
+        let it = service(&state, me, provider, resource).await;
+        assert_eq!(send(&app, &tok, "PUT", &path(it, "server/firewall"), Some(json!({ "firewall_id": id }))).await.0, StatusCode::BAD_REQUEST, "{provider}");
+    }
 }

@@ -121,6 +121,11 @@ impl DiscordConfig {
         !self.bot_token.is_empty() && is_snowflake(&self.guild_id)
     }
 
+    /// The bot can write to people.
+    pub fn can_write(&self) -> bool {
+        self.enabled && !self.bot_token.is_empty()
+    }
+
     pub fn redirect_uri(state: &AppState) -> String {
         format!("{}/dashboard/discord/callback", state.config.storefront_url.trim_end_matches('/'))
     }
@@ -207,6 +212,29 @@ async fn token_request(cfg: &DiscordConfig, form: &[(&str, &str)]) -> Result<Tok
         return Err(TokenError::Other(format!("Discord token request answered {status} {what}").trim_end().to_string()));
     }
     resp.json::<TokenResponse>().await.map_err(|e| TokenError::Other(format!("Unexpected token response: {e}")))
+}
+
+/// Writes to somebody as the bot. Discord only lets it if they share a server and take messages from there.
+pub async fn direct_message(state: &AppState, user_id: &str, message: &Value) -> Result<(), crate::alerts::Problem> {
+    use crate::alerts::Problem;
+    let later = || Problem { why: "unreachable", for_good: false, wait: None };
+    let cfg = DiscordConfig::load(state).await;
+    if !cfg.can_write() {
+        return Err(later());
+    }
+    let post = |path: String, body: &Value| http().post(format!("{}{path}", api_base())).header("Authorization", format!("Bot {}", cfg.bot_token)).json(body);
+    let refused = |status: u16| if (400..500).contains(&status) && status != 429 && status != 401 { Problem { why: "closed", for_good: true, wait: None } } else { later() };
+    let opened = send(post("/users/@me/channels".into(), &json!({ "recipient_id": user_id }))).await.map_err(|_| later())?;
+    if !opened.status().is_success() {
+        return Err(refused(opened.status().as_u16()));
+    }
+    let channel: Value = opened.json().await.map_err(|_| later())?;
+    let channel = channel["id"].as_str().filter(|id| is_snowflake(id)).ok_or_else(later)?.to_string();
+    let sent = send(post(format!("/channels/{channel}/messages"), message)).await.map_err(|_| later())?;
+    match sent.status().is_success() {
+        true => Ok(()),
+        false => Err(refused(sent.status().as_u16())),
+    }
 }
 
 async fn set_member_role(cfg: &DiscordConfig, user_id: &str, role_id: &str, add: bool) -> Result<(), String> {
