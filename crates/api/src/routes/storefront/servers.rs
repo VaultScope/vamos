@@ -182,6 +182,10 @@ fn robot_view(service: &Service, s: RobotServer) -> ServerView {
     let mut can = Vec::new();
     if has("hw") {
         can.extend(["restart", "reinstall"]);
+        // Where Ctrl+Alt+Del works, that is the restart, and the reset button is for emergencies.
+        if has("sw") {
+            can.push("kill");
+        }
         if s.can_rescue {
             can.push("rescue");
         }
@@ -1089,6 +1093,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(robot_view(&service, server(None, &["hw", "power"])).can, ["restart", "reinstall", "rescue", "reverse_dns", "traffic", "firewall"]);
+        assert!(robot_view(&service, server(None, &["sw", "hw"])).can.contains(&"kill"));
         assert!(robot_view(&service, server(Some(true), &["power"])).can.contains(&"stop"));
         assert!(robot_view(&service, server(Some(false), &["power"])).can.contains(&"start"));
         assert_eq!(robot_view(&service, server(None, &[])).can, ["reverse_dns", "traffic", "firewall"]);

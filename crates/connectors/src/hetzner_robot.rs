@@ -212,7 +212,12 @@ impl HetznerRobot {
         Ok(read_server(&server, &reset["reset"], &names, rescue["rescue"]["active"].as_bool().unwrap_or(false)))
     }
 
-    /// `hw` is the reset button of the machine, `power` its power button.
+    async fn presses(&self, resource_id: &str, kind: &str) -> ConnectorResult<bool> {
+        let answer = self.maybe(&format!("/reset/{}", Self::number(resource_id)?)).await?;
+        Ok(answer["reset"]["type"].as_array().is_some_and(|all| all.iter().any(|k| k == kind)))
+    }
+
+    /// `hw` is the reset button of the machine, `power` its power button, `sw` Ctrl+Alt+Del.
     pub async fn reset(&self, resource_id: &str, kind: &str) -> ConnectorResult<()> {
         let n = Self::number(resource_id)?;
         self.call(Method::POST, &format!("/reset/{n}"), &[("type", kind)]).await.map(|_| ())
@@ -360,6 +365,8 @@ impl ProvisioningProvider for HetznerRobot {
     async fn power_action(&self, resource_id: &str, action: PowerAction) -> ConnectorResult<()> {
         let kind = match action {
             PowerAction::Start | PowerAction::Stop => "power",
+            // Ctrl+Alt+Del, which lets the system shut down first. Not every machine can be sent it.
+            PowerAction::Restart if self.presses(resource_id, "sw").await? => "sw",
             PowerAction::Restart | PowerAction::Reset => "hw",
         };
         self.reset(resource_id, kind).await
@@ -479,6 +486,7 @@ mod tests {
             match line.as_str() {
                 "GET /server/321" => Json(json!({ "server": server() })).into_response(),
                 "GET /reset/321" => Json(json!({ "reset": { "type": ["hw"], "operating_status": "not supported" } })).into_response(),
+                "GET /reset/322" => Json(json!({ "reset": { "type": ["sw", "hw"], "operating_status": "running" } })).into_response(),
                 l if l.starts_with("GET /rdns") => missing("NOT_FOUND"),
                 "GET /boot/321/rescue" => Json(json!({ "rescue": { "active": false, "password": null } })).into_response(),
                 "POST /boot/321/rescue os=linux" => {
@@ -495,7 +503,7 @@ mod tests {
                 l if l.starts_with("POST /boot/321/linux") => {
                     Json(json!({ "linux": { "active": true, "password": "new-pass" } })).into_response()
                 }
-                l if l.starts_with("POST /reset/321") => Json(json!({ "reset": { "type": "hw" } })).into_response(),
+                l if l.starts_with("POST /reset/") => Json(json!({ "reset": { "type": "hw" } })).into_response(),
                 l if l.starts_with("DELETE /rdns") => missing("RDNS_NOT_FOUND"),
                 _ => (
                     StatusCode::FORBIDDEN,
@@ -524,6 +532,17 @@ mod tests {
             "POST /boot/321/linux dist=Debian+12+base&lang=en",
             "POST /reset/321 type=hw",
         ]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_lets_the_system_shut_down_where_the_machine_can() {
+        let seen = Seen::default();
+        let api = stand_in(seen.clone()).await;
+        for (server, action) in [("322", PowerAction::Restart), ("322", PowerAction::Reset), ("321", PowerAction::Restart)] {
+            api.power_action(server, action).await.unwrap();
+        }
+        let pressed: Vec<String> = seen.lock().unwrap().iter().filter(|l| l.starts_with("POST")).cloned().collect();
+        assert_eq!(pressed, ["POST /reset/322 type=sw", "POST /reset/322 type=hw", "POST /reset/321 type=hw"]);
     }
 
     #[tokio::test]
