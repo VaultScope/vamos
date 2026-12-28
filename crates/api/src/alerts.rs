@@ -20,7 +20,7 @@ use crate::outbound_webhooks as hooks;
 use crate::state::AppState;
 
 /// What a channel can be told about.
-pub const EVENTS: &[&str] = &["storage", "crash", "backup", "invoice"];
+pub const EVENTS: &[&str] = &["storage", "crash", "backup", "update", "invoice"];
 
 const POLL: Duration = Duration::from_secs(5);
 const LOOK_EVERY: i64 = 30;

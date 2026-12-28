@@ -156,6 +156,8 @@ const QUERIES: &[(&str, &str)] = &[
          FROM forum_posts p JOIN forum_threads t ON t.id = p.thread_id WHERE p.customer_id = $1",
     ),
     ("hidden_notifications.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('title', n.title_en, 'hidden_at', d.created_at) ORDER BY d.created_at), '[]') FROM notice_dismissals d JOIN notices n ON n.id = d.notice_id WHERE d.customer_id = $1"),
+    ("app_passwords.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'user_name', w.username, 'set_at', w.updated_at) ORDER BY w.updated_at), '[]') FROM service_web_logins w JOIN services s ON s.id = w.service_id WHERE s.customer_id = $1"),
+    ("automatic_updates.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'on', u.enabled, 'weekdays', u.days, 'from_hour', u.from_hour, 'hours', u.hours, 'time_zone', u.time_zone, 'major_versions', u.major, 'last_result', u.result, 'last_from', u.from_version, 'last_to', u.to_version, 'last_at', u.finished_at) ORDER BY u.updated_at), '[]') FROM service_auto_updates u JOIN services s ON s.id = u.service_id WHERE s.customer_id = $1"),
     ("alerts.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('kind', kind, 'goes_to', hint, 'events', events, 'storage_percent', storage_percent, 'enabled', enabled, 'created_at', created_at, 'last_sent_at', last_sent_at) ORDER BY created_at), '[]') FROM customer_alert_channels WHERE customer_id = $1"),
     ("billing_emails.json", "SELECT COALESCE(jsonb_agg(to_jsonb(b)), '[]') FROM customer_billing_emails b WHERE customer_id = $1"),
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
@@ -188,7 +190,7 @@ const QUERIES: &[(&str, &str)] = &[
         "activity.json",
         "SELECT COALESCE(jsonb_agg(jsonb_build_object('category', a.category, 'action', a.action, 'target', a.target,
             'detail', a.detail, 'created_at', a.created_at) ORDER BY a.created_at DESC), '[]')
-         FROM (SELECT * FROM activity_log WHERE (actor_id = $1 AND actor_type = 'customer'::actor_type) OR target = $1::text
+         FROM (SELECT * FROM activity_log WHERE (actor_id = $1 AND actor_type IN ('customer'::actor_type, 'system'::actor_type)) OR target = $1::text
                ORDER BY created_at DESC LIMIT 5000) a",
     ),
 ];

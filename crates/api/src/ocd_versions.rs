@@ -453,6 +453,19 @@ pub struct InstanceVersion {
     pub note: Option<String>,
     #[serde(skip)]
     pub latest_image: Option<String>,
+    #[serde(skip)]
+    pub automatic: Automatic,
+}
+
+/// Whether a server can be brought to the newest version, and back, without anybody there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Automatic {
+    Yes,
+    /// It loads the newest version at every start, so there is no way back.
+    #[default]
+    AtStart,
+    /// Its settings name a version.
+    Chosen,
 }
 
 /// What is known about a server.
@@ -509,6 +522,7 @@ fn game_version(i: &Instance, t: &OcdAppTemplate, releases: &HashMap<String, Str
         let latest = known.filter(|_| env("SRCDS_BETAID").is_none_or(|b| b == "public"));
         // Rust checks for updates at every start, the others only while the setting is on.
         let by_restart = t.slug == "game-rust" || env("AUTO_UPDATE") == Some("1");
+        v.automatic = if by_restart { Automatic::AtStart } else { Automatic::Yes };
         v.update_available = matches!((latest, installed), (Some(l), Some(d)) if is_newer(l, d));
         if v.update_available {
             v.update_by = Some(if by_restart { UpdateBy::Restart } else { UpdateBy::Reinstall });
@@ -525,9 +539,11 @@ fn game_version(i: &Instance, t: &OcdAppTemplate, releases: &HashMap<String, Str
     v.deployed = installed.map(str::to_string);
     v.latest = known.map(str::to_string);
     v.update_available = matches!((known, installed), (Some(l), Some(d)) if is_newer(l, d));
+    let chosen = ["MINECRAFT_VERSION", "MC_VERSION", "VANILLA_VERSION"].into_iter().find_map(env).filter(|set| *set != "latest" && vaultscope_connectors::egg_env::is_valid_app_version(set));
+    v.automatic = if chosen.is_some() { Automatic::Chosen } else { Automatic::Yes };
     if v.update_available {
-        match ["MINECRAFT_VERSION", "MC_VERSION", "VANILLA_VERSION"].into_iter().find_map(env).filter(|set| *set != "latest") {
-            Some(set) if vaultscope_connectors::egg_env::is_valid_app_version(set) => {
+        match chosen {
+            Some(set) => {
                 v.note = Some(format!("Version {set} is chosen in the settings of this server. Choose another one there to update."));
             }
             _ => v.update_by = Some(UpdateBy::Reinstall),
@@ -555,7 +571,7 @@ pub fn instance_version(i: &Instance, releases: &HashMap<String, String>, builds
         let note = deployed
             .is_none()
             .then(|| "The installed version couldn't be read. If the app doesn't start, reinstall it.".to_string());
-        return InstanceVersion { kind: "release".into(), deployed, latest, update_available, update_by: update_available.then_some(UpdateBy::Reinstall), note, latest_image: None };
+        return InstanceVersion { kind: "release".into(), deployed, latest, update_available, update_by: update_available.then_some(UpdateBy::Reinstall), note, latest_image: None, automatic: Automatic::Yes };
     }
 
     let fixed_app = i.template.is_some_and(|t| source_of(t) == VersionSource::Fixed);

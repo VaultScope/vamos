@@ -2437,16 +2437,16 @@ pub(crate) fn spawn_start_when_done(st: AppState, pid: i64, id: Uuid) {
 }
 
 /// Everything needed to read or change an instance's version.
-struct VersionContext {
+pub(super) struct VersionContext {
     pid: i64,
-    server: vaultscope_connectors::ocd_engine::PelicanServerAttributes,
-    env: BTreeMap<String, String>,
-    version: crate::ocd_versions::InstanceVersion,
+    pub(super) server: vaultscope_connectors::ocd_engine::PelicanServerAttributes,
+    pub(super) env: BTreeMap<String, String>,
+    pub(super) version: crate::ocd_versions::InstanceVersion,
     /// The image the catalog has chosen for this game.
     game_image: Option<String>,
 }
 
-async fn load_version_context(
+pub(super) async fn load_version_context(
     state: &AppState,
     srv: &Service,
 ) -> Result<VersionContext, ApiError> {
@@ -2533,6 +2533,25 @@ pub(crate) async fn get_instance_version(
     Ok(Json(ctx.version))
 }
 
+/// Installs an app or game server once more, at this version. Its data stays.
+pub(super) async fn reinstall_at(engine: &vaultscope_connectors::ocd_engine::OcdEngine, ctx: &VersionContext, to: &str) -> Result<(), ApiError> {
+    let failed = |e| {
+        tracing::error!("Version update failed for server {}: {e}", ctx.pid);
+        ApiError::Internal("Failed to start the update".into())
+    };
+    let mut env = ctx.env.clone();
+    // A game's install script looks up the newest version itself.
+    if ctx.version.kind == "release" {
+        if !vaultscope_connectors::egg_env::is_valid_app_version(to) {
+            return Err(ApiError::Internal("The latest version isn't known yet. Try again later.".into()));
+        }
+        env.insert("APP_VERSION".into(), to.to_string());
+    }
+    // A newer Minecraft may need the newer Java that the catalog has chosen for it.
+    engine.update_server_startup(ctx.pid, None, &env, ctx.server.egg, ctx.game_image.as_deref()).await.map_err(failed)?;
+    engine.reinstall_server(ctx.pid).await.map_err(failed)
+}
+
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct UpdateInstancePayload {
     /// Must be `true`: the customer confirmed the update risks (downtime, possible data loss)
@@ -2564,6 +2583,9 @@ pub(crate) async fn update_instance_version(
         ));
     }
     let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
+    if super::ocd_updates::under_way(&state, srv.id).await? {
+        return Err(ApiError::BadRequest("An automatic update is under way. Wait until it is done.".into()));
+    }
     let ctx = load_version_context(&state, &srv).await?;
     if ctx.server.status.as_ref().and_then(|v| v.as_str()).is_some() {
         return Err(ApiError::BadRequest("The app is being installed right now. Try again when it's done.".into()));
@@ -2587,17 +2609,7 @@ pub(crate) async fn update_instance_version(
     };
     let message = match v.update_by {
         Some(UpdateBy::Reinstall) => {
-            let mut env = ctx.env.clone();
-            // A game's install script looks up the newest version itself.
-            if v.kind == "release" {
-                if !vaultscope_connectors::egg_env::is_valid_app_version(&to) {
-                    return Err(ApiError::Internal("The latest version isn't known yet. Try again later.".into()));
-                }
-                env.insert("APP_VERSION".into(), to.clone());
-            }
-            // A newer Minecraft may need the newer Java that the catalog has chosen for it.
-            engine.update_server_startup(ctx.pid, None, &env, ctx.server.egg, ctx.game_image.as_deref()).await.map_err(failed("settings"))?;
-            engine.reinstall_server(ctx.pid).await.map_err(failed("reinstall"))?;
+            reinstall_at(&engine, &ctx, &to).await?;
             if was_running {
                 spawn_start_when_done(state.clone(), ctx.pid, id);
             }

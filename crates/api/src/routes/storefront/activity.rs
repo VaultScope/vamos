@@ -113,7 +113,7 @@ const FOUND: &str = r#"
     FROM activity_log a
     LEFT JOIN customer_api_keys k ON k.id = a.api_key_id
     LEFT JOIN services s ON s.customer_id = $1 AND s.id::text = a.target
-    WHERE ((a.actor_id = $1 AND a.actor_type = 'customer'::actor_type) OR a.target = $9)
+    WHERE ((a.actor_id = $1 AND a.actor_type IN ('customer'::actor_type, 'system'::actor_type)) OR a.target = $9)
       AND ($2::text IS NULL OR lower(a.category) = $2)
       AND ($3::text IS NULL OR a.action ILIKE $3)
       AND ($4::uuid IS NULL OR s.id = $4)
