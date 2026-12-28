@@ -785,6 +785,55 @@ async fn a_picture_answers_a_ticket_without_words() {
         let list = send(&app, &tok, "GET", "/api/storefront/tickets", None).await.1;
         assert_eq!((list[0]["id"].as_str(), list[0]["answered"].as_bool()), (Some(id.as_str()), Some(answered)), "{list}");
     }
+
+    // Closed by the customer, and only by theirs. A new message opens it again.
+    let close = format!("/api/storefront/tickets/{id}/close");
+    let (_, stranger) = customer(&state).await;
+    assert_eq!(send(&app, &stranger, "POST", &close, None).await.0, StatusCode::NOT_FOUND);
+    for _ in 0..2 {
+        let (status, ticket) = send(&app, &tok, "POST", &close, None).await;
+        assert_eq!((status, ticket["status"].as_str()), (StatusCode::OK, Some("closed")), "{ticket}");
+    }
+    assert_eq!(activity(&app, &tok, "area=support&search=Closed", 1).await["items"][0]["action"], "ticket_closed");
+    assert_eq!(send(&app, &tok, "POST", &uri, Some(json!({ "content": "Still black." }))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "GET", &format!("/api/storefront/tickets/{id}"), None).await.1["ticket"]["status"], "open");
+}
+
+#[tokio::test]
+async fn the_email_address_changes_once_its_link_is_opened() {
+    use vaultscope_api::routes::storefront::email_change::link_token;
+    let state = common::test_app_state().await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (id, tok) = customer(&state).await;
+    let (other, _) = customer(&state).await;
+    sqlx::query("UPDATE customers SET password_hash = $2 WHERE id = $1").bind(id).bind(bcrypt::hash("right-password", 4).unwrap()).execute(&state.db).await.unwrap();
+    let address = |id: Uuid| { let db = state.db.clone(); async move { sqlx::query_scalar::<_, String>("SELECT email FROM customers WHERE id = $1").bind(id).fetch_one(&db).await.unwrap() } };
+    let (before, taken) = (address(id).await, address(other).await);
+    let next = format!("new-{}@test.local", id.simple());
+
+    let ask = |email: &str, password: &str| json!({ "email": email, "current_password": password });
+    for (email, password) in [(next.as_str(), "wrong"), (taken.as_str(), "right-password"), (before.as_str(), "right-password"), ("x@yopmail.com", "right-password"), ("nonsense", "right-password")] {
+        let (status, said) = send(&app, &tok, "POST", "/api/storefront/profile/email", Some(ask(email, password))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{email}: {said}");
+    }
+    assert_eq!(send(&app, &tok, "POST", "/api/storefront/profile/email", Some(ask(&next, "right-password"))).await.0, StatusCode::OK);
+    activity(&app, &tok, "area=security", 1).await;
+    assert_eq!(address(id).await, before, "nothing changes before the link is opened");
+
+    let open = |token: String| send(&app, "", "POST", "/api/auth/verify-email", Some(json!({ "token": token })));
+    // Made before the last change of the password.
+    assert_eq!(open(link_token(&state, id, &next, 0).unwrap()).await.0, StatusCode::BAD_REQUEST);
+    // Someone else took the address meanwhile.
+    assert_eq!(open(link_token(&state, id, &taken, 1).unwrap()).await.0, StatusCode::BAD_REQUEST);
+    // A sign-in token is no such link.
+    assert_eq!(open(tok.clone()).await.0, StatusCode::BAD_REQUEST);
+
+    let link = link_token(&state, id, &next, 1).unwrap();
+    let (status, said) = open(link.clone()).await;
+    assert_eq!((status, said["email"].as_str()), (StatusCode::OK, Some(next.as_str())), "{said}");
+    assert_eq!(address(id).await, next);
+    assert_eq!(open(link).await.0, StatusCode::BAD_REQUEST, "it works once");
+    assert_eq!(send(&app, &tok, "GET", "/api/storefront/profile", None).await.0, StatusCode::UNAUTHORIZED, "every device is signed out");
 }
 
 #[tokio::test]

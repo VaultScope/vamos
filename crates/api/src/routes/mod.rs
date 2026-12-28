@@ -65,6 +65,10 @@ fn attachment_content_type(filename: &str) -> &'static str {
         "image/png"
     } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
+    } else if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
     } else {
         "application/octet-stream"
     }

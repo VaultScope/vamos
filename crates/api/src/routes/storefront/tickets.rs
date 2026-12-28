@@ -28,6 +28,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get_one))
         .routes(routes!(add_message))
         .routes(routes!(ticket_events))
+        .routes(routes!(close_ticket))
         .merge(attachment_router)
 }
 
@@ -284,8 +285,8 @@ pub struct AttachmentResponse {
     params(("id" = Uuid, Path, description = "Ticket ID")),
     request_body(content = BinaryFileUpload, content_type = "multipart/form-data"),
     responses(
-        (status = 200, description = "Uploaded image attachment", body = AttachmentResponse),
-        (status = 400, description = "Invalid image or size exceeded", body = ErrorResponse),
+        (status = 200, description = "Uploaded picture, text file or ZIP archive", body = AttachmentResponse),
+        (status = 400, description = "Not a permitted file, or too large", body = ErrorResponse),
         (status = 404, description = "Ticket not found", body = ErrorResponse)
     )
 )]
@@ -333,7 +334,7 @@ pub(crate) async fn upload_attachment(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-        let processed = crate::media::validate_and_save_ticket_attachment(
+        let processed = crate::media::validate_and_save_ticket_file(
             &safe_filename,
             content_type.as_deref(),
             &data,
@@ -461,8 +462,8 @@ pub(crate) async fn add_message(
     // Notify support staff via email and webhooks
     let said = match (payload.content.trim().is_empty(), pictures) {
         (false, _) => payload.content,
-        (true, 1) => "(1 picture)".to_string(),
-        (true, n) => format!("({n} pictures)"),
+        (true, 1) => "(1 attachment)".to_string(),
+        (true, n) => format!("({n} attachments)"),
     };
     crate::mailer::spawn_customer_reply_notification(state.clone(), id, said);
     {
@@ -518,4 +519,43 @@ pub(crate) async fn ticket_events(
     }
 
     Ok(crate::ticket_stream::listen(state, auth.0, id, false))
+}
+
+#[utoipa::path(
+    post,
+    path = "/{id}/close",
+    tag = "Storefront Support",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Ticket ID")),
+    responses(
+        (status = 200, description = "The ticket is closed. A new message opens it again.", body = Ticket),
+        (status = 404, description = "Ticket not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn close_ticket(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Ticket>, ApiError> {
+    // Closing one that is closed already changes nothing, so its date stays.
+    let closed: Option<Ticket> = sqlx::query_as(
+        "UPDATE tickets SET status = $1, updated_at = NOW()
+         WHERE id = $2 AND customer_id = $3 AND status <> $1 RETURNING *",
+    )
+    .bind(TicketStatus::Closed)
+    .bind(id)
+    .bind(auth.0.sub)
+    .fetch_optional(&state.db)
+    .await?;
+    if let Some(ticket) = closed {
+        crate::activity::by_customer(&state, &auth.0, "support", "ticket_closed", &ticket.subject, format!("Closed the ticket \"{}\"", ticket.subject));
+        return Ok(Json(ticket));
+    }
+    sqlx::query_as("SELECT * FROM tickets WHERE id = $1 AND customer_id = $2")
+        .bind(id)
+        .bind(auth.0.sub)
+        .fetch_optional(&state.db)
+        .await?
+        .map(Json)
+        .ok_or_else(|| ApiError::NotFound("ticket not found".into()))
 }

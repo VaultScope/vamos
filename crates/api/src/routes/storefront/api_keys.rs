@@ -16,6 +16,7 @@ use crate::auth::{
     hash_api_key, is_api_key_session, normalize_api_key_scopes, AuthCustomer,
     AuthenticatedApiKey, CUSTOMER_API_KEY_PREFIX,
 };
+use crate::auth::confirm::{customer_is_there, is_risky, Proof};
 use crate::error::ApiError;
 use crate::openapi::{DeletedResponse, ErrorResponse};
 use crate::state::AppState;
@@ -24,11 +25,16 @@ const MAX_ACTIVE_API_KEYS: i64 = 25;
 const MAX_EXPIRY_DAYS: i64 = 3650;
 
 pub fn routes() -> OpenApiRouter<AppState> {
+    // Codes and passwords are tried here, so not often.
+    let confirmed = OpenApiRouter::new()
+        .routes(routes!(allow_app))
+        .layer(axum::middleware::from_fn(crate::middleware::rate_limit::rate_limit_middleware))
+        .layer(axum::extract::Extension(crate::middleware::rate_limit::RateLimiter::new(20, 60)));
     OpenApiRouter::new()
+        .merge(confirmed)
         .routes(routes!(list_api_keys, create_api_key))
         .routes(routes!(current_api_key))
         .routes(routes!(app_question))
-        .routes(routes!(allow_app))
         .routes(routes!(refuse_app))
         .routes(routes!(revoke_api_key))
 }
@@ -471,6 +477,9 @@ pub(crate) struct AllowPayload {
     /// The access ends by itself after this many days. Omitted: it stays until it is removed.
     #[serde(default)]
     expires_in_days: Option<i64>,
+    /// Needed for `services:manage`, `orders:create` and `billing:pay`.
+    #[serde(default)]
+    confirm: Proof,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -492,7 +501,7 @@ pub(crate) struct AppAnswered {
     request_body = AllowPayload,
     responses(
         (status = 200, description = "The app gets its access", body = AppAnswered),
-        (status = 400, description = "The request or the choice is wrong", body = ErrorResponse),
+        (status = 400, description = "The request or the choice is wrong, or it was not confirmed", body = ErrorResponse),
         (status = 404, description = "The link has expired or was already used", body = ErrorResponse)
     )
  )]
@@ -506,6 +515,9 @@ pub(crate) async fn allow_app(auth: AuthCustomer, State(state): State<AppState>,
     let mut scopes = payload.permissions;
     scopes.sort();
     scopes.dedup();
+    if is_risky(&scopes) {
+        customer_is_there(&state, auth.0.sub, &payload.confirm).await?;
+    }
     let device = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(crate::device::system);
     let go_to = apps::allow(&state, &payload.asked, apps::Yes { customer: auth.0.sub, scopes: &scopes, days: payload.expires_in_days, device }).await?;
     Ok(Json(AppAnswered { go_to }))

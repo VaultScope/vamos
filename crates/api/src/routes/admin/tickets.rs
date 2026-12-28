@@ -374,7 +374,7 @@ pub(crate) async fn upload_attachment(
             .await
             .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
-        let processed = crate::media::validate_and_save_ticket_attachment(
+        let processed = crate::media::validate_and_save_ticket_file(
             &safe_filename,
             content_type.as_deref(),
             &data,

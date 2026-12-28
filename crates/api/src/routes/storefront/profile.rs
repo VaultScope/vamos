@@ -19,6 +19,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     let strict_profile_auth_limiter = crate::middleware::rate_limit::RateLimiter::new(20, 60);
     let sensitive_routes = OpenApiRouter::new()
         .routes(routes!(change_password))
+        .routes(routes!(super::email_change::change_email))
         .routes(routes!(setup_mfa))
         .routes(routes!(enable_mfa))
         .routes(routes!(disable_mfa))
@@ -490,12 +491,7 @@ pub(crate) async fn add_billing_email(
     }
 
     // Security Check 4: Disposable email domains blocking
-    let disposable_domains = [
-        "@mailinator.com", "@tempmail.com", "@10minutemail.com", "@guerrillamail.com",
-        "@trashmail.com", "@throwawaymail.com", "@yopmail.com", "@sharklasers.com",
-        "@getairmail.com", "@temp-mail.org", "@dispostable.com"
-    ];
-    if disposable_domains.iter().any(|d| email.ends_with(d)) {
+    if crate::validation::is_disposable_email(&email) {
         return Err(ApiError::BadRequest(
             "Temporary or disposable email domains are not allowed".into(),
         ));
@@ -746,6 +742,11 @@ pub(crate) async fn setup_mfa(
 
 fn normalize_recovery_code(raw: &str) -> String {
     raw.trim().replace(['-', ' '], "").to_uppercase()
+}
+
+/// How the recovery code is stored, however it was typed.
+pub(crate) fn recovery_code_hash(typed: &str) -> String {
+    hash_recovery_code(&normalize_recovery_code(typed))
 }
 
 fn hash_recovery_code(normalized: &str) -> String {

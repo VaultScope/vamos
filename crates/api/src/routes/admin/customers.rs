@@ -71,6 +71,26 @@ pub(crate) async fn ensure_caller_can_touch_customer_staff_link(
     Ok(())
 }
 
+/// The part of an ID in what was searched for: a whole ID, or a customer number such as "VS-1A2B3C4D".
+fn customer_number(search: &str) -> Option<String> {
+    let id = search.to_ascii_lowercase();
+    let id = id.strip_prefix("vs-").unwrap_or(&id).replace('-', "");
+    (id.len() >= 8 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::customer_number;
+
+    #[test]
+    fn a_customer_number_is_the_end_of_an_id() {
+        assert_eq!(customer_number("VS-1A2B3C4D").as_deref(), Some("1a2b3c4d"));
+        assert_eq!(customer_number("019b1c2d-0000-7000-8000-00001a2b3c4d").as_deref(), Some("019b1c2d00007000800000001a2b3c4d"));
+        assert_eq!(customer_number("max mustermann"), None);
+        assert_eq!(customer_number("abc"), None);
+    }
+}
+
 #[derive(Deserialize, IntoParams)]
 pub(crate) struct ListParams {
     status: Option<String>,
@@ -96,48 +116,23 @@ pub(crate) async fn list(
     let limit = params.limit.unwrap_or(50).clamp(1, 500);
     let offset = params.offset.unwrap_or(0).max(0);
 
-    let customers: Vec<Customer> = match (&params.status, &params.search) {
-        (Some(status), Some(search)) => {
-            let pattern = format!("%{}%", search);
-            sqlx::query_as(
-                "SELECT * FROM customers WHERE status = $1::customer_status AND (name ILIKE $2 OR email ILIKE $2) ORDER BY created_at DESC LIMIT $3 OFFSET $4"
-            )
-            .bind(status)
-            .bind(&pattern)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&state.db)
-            .await?
-        }
-        (Some(status), None) => {
-            sqlx::query_as(
-                "SELECT * FROM customers WHERE status = $1::customer_status ORDER BY created_at DESC LIMIT $2 OFFSET $3"
-            )
-            .bind(status)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&state.db)
-            .await?
-        }
-        (None, Some(search)) => {
-            let pattern = format!("%{}%", search);
-            sqlx::query_as(
-                "SELECT * FROM customers WHERE name ILIKE $1 OR email ILIKE $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3"
-            )
-            .bind(&pattern)
-            .bind(limit)
-            .bind(offset)
-            .fetch_all(&state.db)
-            .await?
-        }
-        (None, None) => {
-            sqlx::query_as("SELECT * FROM customers ORDER BY created_at DESC LIMIT $1 OFFSET $2")
-                .bind(limit)
-                .bind(offset)
-                .fetch_all(&state.db)
-                .await?
-        }
-    };
+    // Customers name themselves by their customer number, "VS-" and the end of their ID.
+    let search = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let id_end = search.and_then(customer_number);
+    let customers: Vec<Customer> = sqlx::query_as(
+        "SELECT * FROM customers
+         WHERE ($1::text IS NULL OR status = $1::customer_status)
+           AND ($2::text IS NULL OR name ILIKE $2 OR email ILIKE $2 OR company ILIKE $2
+                OR ($3::text IS NOT NULL AND replace(id::text, '-', '') LIKE '%' || $3))
+         ORDER BY created_at DESC LIMIT $4 OFFSET $5",
+    )
+    .bind(&params.status)
+    .bind(search.map(|s| format!("%{s}%")))
+    .bind(id_end)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await?;
 
     let mut with_stats = Vec::new();
     for c in customers {

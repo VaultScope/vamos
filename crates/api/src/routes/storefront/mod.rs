@@ -19,6 +19,7 @@ pub mod ocd_usage;
 pub mod options;
 pub mod orders;
 pub mod partners;
+pub mod email_change;
 pub mod profile;
 pub mod servers;
 pub mod services;

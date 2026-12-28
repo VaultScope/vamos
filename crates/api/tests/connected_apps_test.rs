@@ -128,6 +128,36 @@ const SERVICES: &str = "/api/storefront/services";
 
 // ── Vi ──────────────────────────────────────────────────────────────────────
 
+#[tokio::test]
+async fn risky_permissions_need_the_customer_and_not_only_the_session() {
+    let (state, app) = app().await;
+    let (id, session, _) = customer(&state).await;
+    sqlx::query("UPDATE customers SET password_hash = $2 WHERE id = $1").bind(id).bind(bcrypt::hash("right-password", 4).unwrap()).execute(&state.db).await.unwrap();
+    let (status, client) = client(&app, "Risky", "http://127.0.0.1:7777/cb").await;
+    assert_eq!(status, StatusCode::CREATED, "{client}");
+    let client = text(&client, "client_id");
+    let allow = |confirm: Value| {
+        let mut asked = asks(&client);
+        asked["redirect_uri"] = json!("http://127.0.0.1:7777/cb");
+        json!({ "asked": asked, "permissions": ["services:read", "services:manage"], "confirm": confirm })
+    };
+    let uri = format!("{REQUEST}/allow");
+    for wrong in [json!({}), json!({ "password": "wrong" }), json!({ "code": "123456" })] {
+        let (status, body) = send(&app, &session, "POST", &uri, Some(allow(wrong))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, body) = send(&app, &session, "POST", &uri, Some(allow(json!({ "password": "right-password" })))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // With two-factor sign-in the password alone is not enough. A recovery code works once.
+    let (typed, hash) = vaultscope_api::routes::storefront::profile::generate_recovery_codes(1).remove(0);
+    sqlx::query("UPDATE customers SET two_factor_enabled = true WHERE id = $1").bind(id).execute(&state.db).await.unwrap();
+    sqlx::query("INSERT INTO customer_mfa_recovery_codes (customer_id, code_hash) VALUES ($1, $2)").bind(id).bind(hash).execute(&state.db).await.unwrap();
+    assert_eq!(send(&app, &session, "POST", &uri, Some(allow(json!({ "password": "right-password" })))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, &session, "POST", &uri, Some(allow(json!({ "code": typed.to_lowercase() })))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &session, "POST", &uri, Some(allow(json!({ "code": typed })))).await.0, StatusCode::BAD_REQUEST);
+}
+
 /// Vi asks for a member. Returns what it keeps to itself and the code in the member's link.
 async fn vi_asks(app: &Router, user: &str) -> (String, String) {
     let (status, body) = form(app, "/api/oauth/device", &[("client_id", "vi"), ("client_secret", VI), ("scope", "services:read services:power billing:read"), ("user_id", user), ("user_name", "robin_h")]).await;

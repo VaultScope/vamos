@@ -13,7 +13,7 @@ use tower::ServiceExt;
 
 use vaultscope_api::{
     media::{
-        decode_and_reencode_webp, validate_and_save_ticket_attachment, validate_attachment_url,
+        decode_and_reencode_webp, validate_and_save_ticket_attachment, validate_and_save_ticket_file, validate_attachment_url,
         validate_ticket_attachments,
     },
     middleware::{
@@ -156,6 +156,26 @@ async fn test_ticket_upload_validation_rejects_gif_and_svg() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn ticket_files_are_texts_archives_or_pictures() {
+    let kept = validate_and_save_ticket_file("latest.LOG", None, b"[12:00:00] started").await.expect("a log");
+    assert!(kept.filename.ends_with(".txt") && kept.url.starts_with("/api/uploads/tickets/"), "{}", kept.url);
+    assert_eq!(kept.content_type, "text/plain");
+    let zip = validate_and_save_ticket_file("logs.zip", Some("application/zip"), b"PK\x03\x04rest").await.expect("an archive");
+    assert_eq!(zip.content_type, "application/zip");
+    for kept in [kept, zip] {
+        let _ = tokio::fs::remove_file(vaultscope_api::media::get_uploads_root().join("tickets").join(kept.filename)).await;
+    }
+
+    let refused: [(&str, &[u8]); 7] = [
+        ("run.exe", b"MZ"), ("page.html", b"<script>"), ("xss.svg", b"<svg/>"), ("log", b"no ending"),
+        ("fake.zip", b"MZ not an archive"), ("fake.log", b"MZ\0\0"), ("empty.txt", b""),
+    ];
+    for (name, data) in refused {
+        assert!(validate_and_save_ticket_file(name, None, data).await.is_err(), "{name}");
+    }
 }
 
 #[tokio::test]

@@ -1264,13 +1264,7 @@ pub(crate) async fn register(
     }
 
     // Abuse prevention: block known disposable email domains
-    let email_lower = payload.email.to_lowercase();
-    let disposable_domains = [
-        "@mailinator.com", "@tempmail.com", "@10minutemail.com", "@guerrillamail.com",
-        "@trashmail.com", "@throwawaymail.com", "@yopmail.com", "@sharklasers.com",
-        "@getairmail.com", "@temp-mail.org", "@dispostable.com"
-    ];
-    if disposable_domains.iter().any(|d| email_lower.ends_with(d)) {
+    if crate::validation::is_disposable_email(&payload.email) {
         return Err(ApiError::BadRequest("Temporary or disposable email domains are not allowed".into()));
     }
 
@@ -1584,7 +1578,12 @@ pub(crate) async fn verify_email(
         })));
     }
 
-    // 2. Atomically verify and consume billing CC verification token
+    // 2. A link that changes the address of an account
+    if let Some(email) = crate::routes::storefront::email_change::confirm(&state, token).await? {
+        return Ok(Json(json!({ "ok": true, "message": "Your email address was changed. Sign in with the new one.", "email": email })));
+    }
+
+    // 3. Atomically verify and consume billing CC verification token
     let verified_billing: Option<(Uuid, String)> = sqlx::query_as(
         r#"UPDATE customer_billing_emails
            SET verified = true,

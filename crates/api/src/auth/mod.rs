@@ -1,3 +1,4 @@
+pub mod confirm;
 pub mod jwt;
 pub mod permissions;
 

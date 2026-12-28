@@ -160,6 +160,54 @@ pub async fn save_optimized_image(
     })
 }
 
+/// Text files that may go with a ticket. They are always handed out as plain text, to be saved.
+const TICKET_TEXTS: [&str; 10] = ["log", "txt", "conf", "cfg", "ini", "json", "yml", "yaml", "toml", "properties"];
+const TICKET_KINDS: &str = "Only images (PNG, JPEG, WebP), text files (such as LOG, TXT or CONF) and ZIP archives are accepted.";
+
+/// Validates and stores what is attached to a ticket: a picture, a text file or a ZIP archive.
+pub async fn validate_and_save_ticket_file(
+    raw_filename: &str,
+    content_type: Option<&str>,
+    data: &[u8],
+) -> Result<ProcessedImage, ApiError> {
+    let ext = raw_filename.rsplit_once('.').map_or("", |(_, ext)| ext).to_ascii_lowercase();
+    if ["png", "jpg", "jpeg", "webp"].contains(&ext.as_str()) {
+        return validate_and_save_ticket_attachment(raw_filename, content_type, data).await;
+    }
+    let text = TICKET_TEXTS.contains(&ext.as_str());
+    if !text && ext != "zip" {
+        return Err(ApiError::BadRequest(TICKET_KINDS.into()));
+    }
+    if data.is_empty() {
+        return Err(ApiError::BadRequest("File is empty.".into()));
+    }
+    if data.len() > MAX_TICKET_ATTACHMENT_SIZE {
+        return Err(ApiError::BadRequest("File exceeds the 10MB size limit.".into()));
+    }
+    let fits = if text { !data.contains(&0) } else { data.starts_with(b"PK\x03\x04") };
+    if !fits {
+        return Err(ApiError::BadRequest("The content of this file does not match its type.".into()));
+    }
+
+    let id = Uuid::now_v7();
+    let (kept_as, content_type) = if text { ("txt", "text/plain") } else { ("zip", "application/zip") };
+    let filename = format!("{id}.{kept_as}");
+    let dir = get_uploads_root().join("tickets");
+    fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Failed to create upload dir: {e}")))?;
+    fs::write(dir.join(&filename), data)
+        .await
+        .map_err(|e| ApiError::Internal(format!("Failed to write file: {e}")))?;
+    Ok(ProcessedImage {
+        id,
+        url: format!("/api/uploads/tickets/{filename}"),
+        filename,
+        content_type: content_type.into(),
+        size: data.len(),
+    })
+}
+
 /// Validates and stores a ticket image attachment (PNG, JPEG, WebP only; no GIF/SVG).
 pub async fn validate_and_save_ticket_attachment(
     raw_filename: &str,

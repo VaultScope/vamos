@@ -56,6 +56,17 @@ pub fn validate_percentage(value: f64, field: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether the address is from a service for throw-away addresses.
+pub fn is_disposable_email(email: &str) -> bool {
+    const DOMAINS: [&str; 11] = [
+        "@mailinator.com", "@tempmail.com", "@10minutemail.com", "@guerrillamail.com",
+        "@trashmail.com", "@throwawaymail.com", "@yopmail.com", "@sharklasers.com",
+        "@getairmail.com", "@temp-mail.org", "@dispostable.com",
+    ];
+    let email = email.trim().to_lowercase();
+    DOMAINS.iter().any(|d| email.ends_with(d))
+}
+
 /// Validate email format strictly (rejects SQL wildcards, control chars, whitespace, and malformed domains)
 pub fn validate_email(email: &str) -> Result<(), ApiError> {
     validate_string_length(email, "Email", MAX_EMAIL_LENGTH)?;
