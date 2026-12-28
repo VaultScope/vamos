@@ -1087,6 +1087,7 @@ pub(crate) async fn group_power_action(
                 None => "skipped: not on the managed cluster".to_string(),
                 Some(pid) => match engine.wings_power_action(pid, &action).await {
                     Ok(()) => {
+                        crate::service_stream::follow(state.db.clone(), engine.clone(), pid, svc.id, &action);
                         applied += 1;
                         "ok".to_string()
                     }
@@ -2423,6 +2424,8 @@ pub(crate) fn spawn_start_when_done(st: AppState, pid: i64, id: Uuid) {
                 None if seen_installing || started.elapsed() > std::time::Duration::from_secs(60) => {
                     if let Err(e) = engine.wings_power_action(pid, "start").await {
                         tracing::warn!("Start after reinstall or restore failed for {}: {}", id, e);
+                    } else {
+                        crate::service_stream::follow(st.db.clone(), engine.clone(), pid, id, "start");
                     }
                     return;
                 }
@@ -2623,6 +2626,7 @@ pub(crate) async fn update_instance_version(
                     tracing::error!("Restart after image update failed for {}: {}", id, e);
                     ApiError::Internal("The new version is set, but the restart failed. Start the app to use it.".into())
                 })?;
+                crate::service_stream::follow(state.db.clone(), engine.clone(), ctx.pid, id, "restart");
                 format!("Switched from {from} to {to}. The app is restarting.")
             } else {
                 format!("Switched from {from} to {to}. Start the app to use it.")
@@ -2631,6 +2635,7 @@ pub(crate) async fn update_instance_version(
         // Every start loads the newest build.
         Some(UpdateBy::Restart) => {
             engine.wings_power_action(ctx.pid, "restart").await.map_err(failed("restart"))?;
+            crate::service_stream::follow(state.db.clone(), engine.clone(), ctx.pid, id, "restart");
             format!("Updating from {from} to {to}. The app is restarting.")
         }
         None => return Err(ApiError::BadRequest(v.note.clone().unwrap_or_else(|| "This app can't be updated in place.".into()))),

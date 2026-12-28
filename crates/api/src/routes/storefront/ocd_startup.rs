@@ -153,6 +153,7 @@ pub(crate) async fn change_instance_runtime(
             tracing::warn!("Restart after a new runtime failed for {id}: {e}");
             ApiError::BadRequest("The version is set, but the restart failed. Restart the server yourself.".into())
         })?;
+        crate::service_stream::follow(state.db.clone(), engine.clone(), server, id, "restart");
     }
     Ok(Json(serde_json::json!({ "ok": true, "restarting": restarting })))
 }

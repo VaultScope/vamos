@@ -20,6 +20,7 @@ use vaultscope_db::models::Service;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mine))
+        .routes(routes!(service_events))
         .routes(routes!(get_one, delete_service, rename_service))
         .routes(routes!(get_credentials, forget_credentials))
         .routes(routes!(list_ports))
@@ -526,6 +527,17 @@ pub(crate) async fn get_service_provider(db: &sqlx::PgPool, service: &Service) -
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/events",
+    tag = "Storefront Services",
+    security(("bearer_auth" = [])),
+    responses((status = 200, description = "Server-Sent Events stream of changes to your services", content_type = "text/event-stream", body = crate::service_stream::ServiceEvent))
+)]
+pub(crate) async fn service_events(auth: AuthCustomer, State(state): State<AppState>) -> impl axum::response::IntoResponse {
+    crate::service_stream::listen(state, auth.0)
+}
+
 async fn power_action_helper(
     auth: AuthCustomer,
     state: AppState,
@@ -568,6 +580,7 @@ async fn power_action_helper(
         if engine.is_live_pelican() {
             if let Some(pid) = engine.parse_pelican_server_id(&service.provider_resource_id) {
                 engine.wings_power_action(pid, signal).await?;
+                crate::service_stream::follow(state.db.clone(), engine.clone(), pid, service.id, signal);
                 wings_state = engine.get_wings_server_state(pid).await.ok();
             } else {
                 engine

@@ -17,6 +17,7 @@ mod middleware;
 mod openapi;
 mod order_forms;
 mod notices;
+mod service_stream;
 mod sessions;
 mod support;
 mod ticket_stream;
@@ -327,6 +328,7 @@ async fn async_main() {
     tokio::spawn(alerts::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(routes::storefront::firewalls::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(forum::run_purge(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(service_stream::run(config.database_url.clone(), shutdown_rx.clone()));
     tokio::spawn(sessions::run_purge(state.db.clone(), shutdown_rx.clone()));
     tokio::spawn(discord_roles::run_sync_loop(state.clone(), shutdown_rx.clone()));
 

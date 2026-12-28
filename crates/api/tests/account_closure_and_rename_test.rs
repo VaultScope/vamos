@@ -1,6 +1,6 @@
 mod common;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, BodyDataStream};
 use axum::http::{header, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
@@ -189,4 +189,39 @@ async fn open_invoices_do_not_block_closure_and_stay_collectable() {
         .await
         .unwrap();
     assert_eq!(remaining, 0, "the customer record itself is erased");
+}
+
+/// The next event of an open stream, or none within the time.
+async fn next(body: &mut BodyDataStream, ms: u64) -> Option<Value> {
+    use tokio_stream::StreamExt;
+    let part = tokio::time::timeout(std::time::Duration::from_millis(ms), body.next()).await.ok()??;
+    let text = String::from_utf8(part.unwrap().to_vec()).unwrap();
+    serde_json::from_str(text.lines().find_map(|l| l.strip_prefix("data: "))?).ok()
+}
+
+#[tokio::test]
+async fn open_dashboards_hear_of_changes_to_their_own_services() {
+    let state = common::test_app_state().await;
+    let pool = state.db.clone();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    tokio::spawn(vaultscope_api::service_stream::run(state.config.database_url.clone(), stopped));
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (mine, my_email) = customer(&pool, "pw-owner-123").await;
+    let (other, other_email) = customer(&pool, "pw-other-123").await;
+    let svc = game_service(&pool, mine, "running").await;
+    let mut open = Vec::new();
+    for (id, email) in [(mine, &my_email), (other, &other_email)] {
+        let token = jwt::sign(&claims(id, email), &state.config.jwt_secret).unwrap();
+        let request = Request::builder().uri("/api/storefront/services/events").header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
+        let answer = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        open.push(answer.into_body().into_data_stream());
+    }
+    // What nobody sees is not reported.
+    sqlx::query("UPDATE services SET updated_at = now() WHERE id = $1").bind(svc).execute(&pool).await.unwrap();
+    assert!(next(&mut open[0], 600).await.is_none());
+    sqlx::query("UPDATE services SET name = 'Renamed' WHERE id = $1").bind(svc).execute(&pool).await.unwrap();
+    assert_eq!(next(&mut open[0], 5000).await, Some(json!({ "service": svc })));
+    assert!(next(&mut open[1], 600).await.is_none());
 }

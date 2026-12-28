@@ -17,6 +17,7 @@ pub mod middleware;
 pub mod openapi;
 pub mod order_forms;
 pub mod notices;
+pub mod service_stream;
 pub mod sessions;
 pub mod support;
 pub mod ticket_stream;
