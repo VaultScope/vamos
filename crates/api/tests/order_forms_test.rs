@@ -380,6 +380,7 @@ async fn a_trial_is_free_and_later_costs_what_was_chosen() {
     let tok = token(&state, cust, &email, false);
     let (_, form) = send(&app, &tok, "GET", &format!("/api/storefront/orders/form/{product}"), None).await;
     assert_eq!(form["fields"][1]["choices"].as_array().unwrap().len(), 1, "nothing with a one-time price: {form}");
+    assert_eq!(form["trial_days"], 7);
     let (status, body) = send(&app, &tok, "POST", "/api/storefront/orders", Some(json!({ "product_id": product, "config": { "ips": "2" } }))).await;
     assert!(status.is_success(), "{status} {body}");
     let o = order_of(&pool, cust).await;
@@ -393,6 +394,19 @@ async fn a_trial_is_free_and_later_costs_what_was_chosen() {
     vaultscope_jobs::billing::BillingRunner::new(pool.clone(), Duration::from_secs(3600)).process_renewals().await.unwrap();
     let price: Decimal = sqlx::query_scalar("SELECT price FROM services WHERE id = $1").bind(o.id).fetch_one(&pool).await.unwrap();
     assert_eq!(price, d("13.00"));
+
+    // Neither ending it nor handing it on gives them another one. The product can still be bought.
+    for change in ["UPDATE services SET status = 'terminated' WHERE id = $1", "DELETE FROM services WHERE id = $1"] {
+        if change.starts_with("DELETE") {
+            sqlx::query("UPDATE invoice_line_items SET service_id = NULL WHERE service_id = $1").bind(o.id).execute(&pool).await.unwrap();
+            drop_jobs(&pool, cust).await;
+        }
+        sqlx::query(change).bind(o.id).execute(&pool).await.unwrap();
+        let (_, form) = send(&app, &tok, "GET", &format!("/api/storefront/orders/form/{product}"), None).await;
+        assert_eq!(form["trial_days"], 0, "{form}");
+        let (status, body) = send(&app, &tok, "POST", "/api/storefront/orders", Some(json!({ "product_id": product, "config": { "ips": "2" } }))).await;
+        assert!(!status.is_success() && body.to_string().to_lowercase().contains("payment"), "it costs something now: {status} {body}");
+    }
 }
 
 #[tokio::test]

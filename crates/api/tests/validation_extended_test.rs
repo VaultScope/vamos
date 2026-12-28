@@ -27,6 +27,7 @@ fn test_validate_discount_fixed_rejects_negative() {
 #[test]
 fn test_validate_email_with_plus_addressing() {
     assert!(validate_email("user+tag@example.com").is_ok());
+    assert!(validate_email("max_mustermann@example.com").is_ok());
 }
 
 #[test]
@@ -55,8 +56,6 @@ fn test_validate_email_rejects_wildcards_whitespace_and_bad_domains() {
         "%@%.%",
         "%@example.com",
         "user%@example.com",
-        "_@example.com",
-        "user_name@example.com",
         "user@foo..com",
         "user@.example.com",
         "user@example.com.",

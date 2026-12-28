@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::error::ApiError;
-use crate::routes::auth::{check_and_mark_totp_used, decrypt_totp_secret, verify_password_constant_time, verify_totp_code};
+use crate::routes::auth::{check_and_mark_totp_used, decrypt_totp_secret, is_their_password, one_more_code, that_code_was_right, verify_totp_code};
 use crate::state::AppState;
 
 /// What proves it: a code while two-factor sign-in is on, otherwise the password.
@@ -37,16 +37,18 @@ pub async fn customer_is_there(state: &AppState, customer: Uuid, proof: &Proof) 
 
     if !second {
         let password = given(&proof.password).ok_or_else(|| ApiError::BadRequest("Confirm this with your password.".into()))?;
-        return match verify_password_constant_time(&password, hash.as_deref()).await? {
+        return match is_their_password(customer, &password, hash.as_deref()).await? {
             true => Ok(()),
             false => Err(ApiError::BadRequest("Current password is incorrect".into())),
         };
     }
 
     let code = given(&proof.code).ok_or_else(|| ApiError::BadRequest("Confirm this with a code from your authenticator app.".into()))?;
+    one_more_code(customer)?;
     if let Some(secret) = secret.and_then(|s| decrypt_totp_secret(&state.config.encryption_key_bytes(), &s).ok()) {
         if let Ok(Some(clean)) = verify_totp_code(&secret, &email, &code) {
             if check_and_mark_totp_used(state, customer, &clean).await {
+                that_code_was_right(customer);
                 return Ok(());
             }
         }
@@ -59,5 +61,6 @@ pub async fn customer_is_there(state: &AppState, customer: Uuid, proof: &Proof) 
     if used.rows_affected() == 0 {
         return Err(ApiError::BadRequest("That code is wrong or was already used.".into()));
     }
+    that_code_was_right(customer);
     Ok(())
 }

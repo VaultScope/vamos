@@ -156,7 +156,7 @@ async fn blockers(db: &mut PgConnection, service: Uuid) -> Result<Vec<String>, s
             (3, 'trial', s.is_trial),
             (4, 'invoice', EXISTS (SELECT 1 FROM invoice_line_items l JOIN invoices i ON i.id = l.invoice_id
                                    WHERE l.service_id = s.id AND i.status::text IN ('draft', 'pending', 'overdue'))),
-            (5, 'job', EXISTS (SELECT 1 FROM jobs j WHERE j.service_id = s.id AND j.status::text IN ('queued', 'running'))),
+            (5, 'job', EXISTS (SELECT 1 FROM jobs j WHERE j.service_id = s.id AND j.status::text IN ('queued', 'in_progress'))),
             (6, 'guests', EXISTS (SELECT 1 FROM ocd_guests g WHERE g.service_id = s.id)),
             (7, 'domains', EXISTS (SELECT 1 FROM ocd_domains o WHERE o.service_id = s.id AND o.domain_type = 'custom_domain')
                            OR (SELECT count(*) FROM ocd_domains o WHERE o.service_id = s.id) > 1),
@@ -379,6 +379,8 @@ pub(crate) async fn accept_transfer(auth: AuthCustomer, State(state): State<AppS
     }
 
     let mut tx = state.db.begin().await?;
+    // Orders lock the customer as well, so the limit below holds.
+    sqlx::query("SELECT 1 FROM customers WHERE id = $1 FOR UPDATE").bind(customer).execute(&mut *tx).await?;
     let one = found(&state, &auth, &mut tx, &said.code, true).await?;
     if !blockers(&mut tx, one.service_id).await?.is_empty() {
         return Err(ApiError::BadRequest("The current owner still has to settle something before you can take this service over.".into()));
@@ -388,6 +390,19 @@ pub(crate) async fn accept_transfer(auth: AuthCustomer, State(state): State<AppS
         return Err(ApiError::BadRequest("The price has changed. Enter the code again to see the new one.".into()));
     }
     let id = one.service_id;
+    let full: bool = sqlx::query_scalar(
+        "SELECT p.user_limit > 0 AND (SELECT count(*) FROM services o WHERE o.customer_id = $2 AND o.product_id = p.id AND o.status::text <> 'terminated') >= p.user_limit
+         FROM services s JOIN products p ON p.id = s.product_id WHERE s.id = $1",
+    )
+    .bind(id)
+    .bind(customer)
+    .fetch_one(&mut *tx)
+    .await?;
+    if full {
+        return Err(ApiError::BadRequest("You already have as many of this product as one account can have.".into()));
+    }
+    // What came with it goes along.
+    sqlx::query("UPDATE partner_addon_grants SET customer_id = $2 WHERE service_id = $1").bind(id).bind(customer).execute(&mut *tx).await?;
     sqlx::query("UPDATE services SET customer_id = $2, ocd_group_id = NULL, updated_at = now() WHERE id = $1").bind(id).bind(customer).execute(&mut *tx).await?;
     sqlx::query("UPDATE ocd_domains SET customer_id = $2, updated_at = now() WHERE service_id = $1").bind(id).bind(customer).execute(&mut *tx).await?;
     // Links to files and what is remembered about backups belong to the old account. The backups themselves stay where they are.

@@ -59,7 +59,7 @@ fn test_validate_email() {
     // Reject SQL wildcards, control chars, whitespace, and malformed domains
     assert!(validate_email("%@%.%").is_err());
     assert!(validate_email("user%@example.com").is_err());
-    assert!(validate_email("user_name@example.com").is_err());
+    assert!(validate_email("user_name@example.com").is_ok());
     assert!(validate_email("user@foo..com").is_err());
     assert!(validate_email("user@.example.com").is_err());
     assert!(validate_email("user@example.com.").is_err());

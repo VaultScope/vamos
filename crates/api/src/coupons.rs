@@ -160,6 +160,11 @@ pub async fn evaluate(
     lock: bool,
 ) -> Result<Evaluated, ApiError> {
     let code = normalize_code(raw_code)?;
+    // Two codes for the first order lock two coupons, so the customer is what they have in common.
+    // An order locks the customer first, too.
+    if lock {
+        sqlx::query("SELECT 1 FROM customers WHERE id = $1 FOR UPDATE").bind(customer_id).execute(&mut *conn).await?;
+    }
     let sql = if lock {
         "SELECT * FROM coupons WHERE upper(code) = $1 FOR UPDATE"
     } else {

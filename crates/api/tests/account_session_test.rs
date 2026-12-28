@@ -128,3 +128,37 @@ async fn a_token_is_not_renewed_and_a_taken_username_says_so() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(!resp.headers().get_all(header::SET_COOKIE).iter().any(|c| c.to_str().unwrap().contains("vs_session")));
 }
+
+#[tokio::test]
+async fn codes_and_passwords_can_not_be_guessed() {
+    let state = common::test_app_state().await;
+    // A router of its own for every request counts like another address for each.
+    let app = || vaultscope_api::routes::build_router(state.clone());
+    let tail = Uuid::now_v7().simple().to_string()[18..].to_string();
+    let (id, session) = customer(&state, &format!("guess_{tail}")).await;
+    sqlx::query("UPDATE customers SET two_factor_enabled = true, totp_secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP' WHERE id = $1").bind(id).execute(&state.db).await.unwrap();
+    let disable = format!("{PROFILE}/mfa/disable");
+    let attempt = |password: &'static str, code: &'static str| {
+        let (app, session, disable) = (app(), session.clone(), disable.clone());
+        async move { browser(&app, &session, "POST", &disable, json!({ "password": password, "code": code })).await.1.to_string() }
+    };
+
+    // Two wrong passwords between right ones don't add up.
+    for _ in 0..6 {
+        assert!(attempt("a wrong one", "000000").await.contains("Invalid"));
+        assert!(!attempt("the old one", "").await.contains("Too many"));
+    }
+    for n in 0..10 {
+        let said = attempt("the old one", "wrong-code").await;
+        assert!(said.contains("Invalid"), "{n}: {said}");
+    }
+    assert!(attempt("the old one", "wrong-code").await.contains("Too many wrong attempts"));
+    // Neither does signing in give another ten.
+    let (_, said, _) = browser(&app(), &session, "POST", "/api/auth/login", json!({ "email": format!("guess_{tail}@vs.test"), "password": "the old one", "audience": "storefront", "totp_code": "000000" })).await;
+    assert!(said.to_string().contains("Too many wrong attempts"), "{said}");
+
+    for _ in 0..10 {
+        assert!(attempt("a wrong one", "000000").await.contains("Invalid"));
+    }
+    assert!(attempt("the old one", "000000").await.contains("Too many wrong attempts"));
+}

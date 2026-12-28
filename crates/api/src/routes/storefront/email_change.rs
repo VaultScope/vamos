@@ -99,7 +99,7 @@ pub(crate) async fn change_email(
             .fetch_optional(&state.db)
             .await?
             .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
-    if !crate::routes::auth::verify_password_constant_time(&payload.current_password, hash.as_deref()).await? {
+    if !crate::routes::auth::is_their_password(auth.0.sub, &payload.current_password, hash.as_deref()).await? {
         return Err(ApiError::BadRequest("Current password is incorrect".into()));
     }
     if to == email.to_lowercase() {

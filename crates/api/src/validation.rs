@@ -77,7 +77,7 @@ pub fn validate_email(email: &str) -> Result<(), ApiError> {
 
     if email
         .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '_' | '\\'))
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '\\'))
     {
         return Err(ApiError::BadRequest("Invalid email format".into()));
     }

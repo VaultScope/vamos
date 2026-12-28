@@ -104,6 +104,27 @@ impl RateLimiter {
         cache.order.push_back(key);
         true
     }
+
+    /// Starts counting anew for this one.
+    pub fn forget(&self, key: &str) {
+        let mut cache = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.entries.remove(key).is_some() {
+            cache.order.retain(|k| k != key);
+        }
+    }
+}
+
+/// What requests are counted by. Whoever has an IPv6 connection has at least a whole /64 of addresses,
+/// so that counts as one.
+pub fn counted_as(ip: &str) -> String {
+    match ip.parse::<IpAddr>().map(normalize_ip) {
+        Ok(IpAddr::V6(v6)) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        Ok(v4) => v4.to_string(),
+        Err(_) => ip.to_string(),
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -337,7 +358,7 @@ pub async fn rate_limit_middleware(
 
     let ip = resolve_client_ip_with_cidrs(req.headers(), peer_ip, extra_cidrs);
 
-    if !limiter.check(&ip) {
+    if !limiter.check(&counted_as(&ip)) {
         return axum::response::IntoResponse::into_response((
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(serde_json::json!({

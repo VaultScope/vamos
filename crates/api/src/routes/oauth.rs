@@ -191,12 +191,10 @@ async fn token(State(state): State<AppState>, body: Result<Form<TokenForm>, Form
         let Some(secret) = asked.device_code.as_deref() else { return no("invalid_request") };
         apps::fetch_for_vi(&state, secret).await
     } else {
-        // A client that hears "invalid_client" registers again. That is what it should do when we
-        // no longer know it, but not when only its description can't be read right now.
-        match apps::client(&state, client_id).await {
-            Ok(Some(_)) => {}
-            Ok(None) if client_id.starts_with("https://") => return no("temporarily_unavailable"),
-            Ok(None) => return no("invalid_client"),
+        // A client that hears "invalid_client" registers again.
+        match apps::is_known(&state, client_id).await {
+            Ok(true) => {}
+            Ok(false) => return no("invalid_client"),
             Err(_) => return no("server_error"),
         }
         if asked.resource.as_deref().is_some_and(|r| !r.trim().is_empty() && !apps::is_our_mcp(r)) {

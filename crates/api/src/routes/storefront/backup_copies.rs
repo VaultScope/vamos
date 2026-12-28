@@ -18,7 +18,7 @@ use vaultscope_connectors::sftpgo::SftpGo;
 use vaultscope_db::models::Service;
 
 use super::ocd_backups::{explain, managed_server};
-use super::storage::{not_now, own_storage};
+use super::storage::{not_now, own_storage, within_reach};
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
@@ -175,8 +175,10 @@ pub(crate) async fn copy_backup_to_storage(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path((id, backup)): Path<(Uuid, Uuid)>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
     Json(body): Json<CopyBackup>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    within_reach(&api_key, body.storage_id)?;
     let (engine, srv, _, identifier) = managed_server(&state, auth.0.sub, id).await?;
     let (storage, files) = own_storage(&state, auth.0.sub, body.storage_id).await?;
     let files = files.ok_or_else(not_now)?;
@@ -216,8 +218,12 @@ pub(crate) async fn set_backup_storage(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
     Json(body): Json<SetBackupStorage>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(storage) = body.storage_id {
+        within_reach(&api_key, storage)?;
+    }
     let (_, srv, _, _) = managed_server(&state, auth.0.sub, id).await?;
     let Some(storage) = body.storage_id else {
         sqlx::query("DELETE FROM backup_targets WHERE service_id = $1").bind(id).execute(&state.db).await?;

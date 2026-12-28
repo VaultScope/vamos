@@ -45,6 +45,22 @@ pub(crate) struct OrderFormResponse {
     /// Empty if the product asks for nothing. An answer goes into the order's `config` under its `key`.
     /// Fields with `after` are asked once the order is paid, on `POST /services/{id}/details`.
     fields: Vec<crate::order_forms::Asked>,
+    /// Days that this account can try the product for free. 0 without a trial, and after the first one.
+    trial_days: i32,
+}
+
+/// Every account gets one trial, whatever became of it.
+async fn had_trial(db: impl sqlx::PgExecutor<'_>, customer: Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT had_trial OR EXISTS (SELECT 1 FROM services WHERE customer_id = $1 AND is_trial) FROM customers WHERE id = $1")
+        .bind(customer)
+        .fetch_one(db)
+        .await
+}
+
+/// Who had a trial pays for the next one from the start.
+async fn trial_days(db: &sqlx::PgPool, customer: Uuid, product: &vaultscope_db::models::Product) -> Result<i32, sqlx::Error> {
+    let days = product.trial_days.unwrap_or(0).max(0);
+    Ok(if days == 0 || product.provider == "reliablesite" || had_trial(db, customer).await? { 0 } else { days })
 }
 
 /// What a product asks for besides its plan, with the price of every choice (net).
@@ -60,7 +76,7 @@ pub(crate) struct OrderFormResponse {
     )
 )]
 pub(crate) async fn order_form(
-    _auth: AuthCustomer,
+    auth: AuthCustomer,
     State(state): State<AppState>,
     axum::extract::Path(product_id): axum::extract::Path<Uuid>,
     axum::extract::Query(query): axum::extract::Query<OrderFormQuery>,
@@ -70,11 +86,11 @@ pub(crate) async fn order_form(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound("product not found".into()))?;
-    let trial = product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0;
-    let form = crate::order_forms::load(&state, &product, query.billing_cycle.as_deref(), trial).await?;
+    let trial_days = trial_days(&state.db, auth.0.sub, &product).await?;
+    let form = crate::order_forms::load(&state, &product, query.billing_cycle.as_deref(), trial_days > 0).await?;
     // The options of a dedicated server that are asked now come with the server itself.
     let fields = form.map(|f| f.fields.into_iter().filter(|f| f.after || f.group.is_none()).collect()).unwrap_or_default();
-    Ok(Json(OrderFormResponse { fields }))
+    Ok(Json(OrderFormResponse { fields, trial_days }))
 }
 
 /// Validates a Stripe PaymentIntent ID strictly against `^pi_[A-Za-z0-9]+$`.
@@ -490,7 +506,7 @@ pub(crate) async fn create_payment_intent(
         ));
     }
 
-    let trial = product.provider != "reliablesite" && product.trial_days.unwrap_or(0) > 0;
+    let trial = trial_days(&state.db, auth.0.sub, &product).await? > 0;
     let cycle = extract_optional_string(
         payload.billing_cycle.as_deref(),
         payload.config.as_ref(),
@@ -804,7 +820,7 @@ pub(crate) async fn preview_coupon(
         .await?
         .subtotal_net
     } else {
-        if product.trial_days.unwrap_or(0) > 0 {
+        if trial_days(&state.db, auth.0.sub, &product).await? > 0 {
             return Err(ApiError::BadRequest("Codes can't be used on free trials.".into()));
         }
         product.price + product.setup_fee
@@ -1010,7 +1026,11 @@ pub(crate) async fn place_order(
         (None, None, None, None, None, None, None, None)
     };
 
-    let effective_trial_days = partner_trial_override.or(product.trial_days);
+    // A partner's offer is refused below if it is not the first one. The shop's own product costs its price then.
+    let effective_trial_days = match partner_id {
+        Some(_) => partner_trial_override.or(product.trial_days),
+        None => Some(trial_days(&state.db, auth.0.sub, &product).await?),
+    };
 
     let promo_code = extract_optional_string(
         payload.promo_code.as_deref(),
@@ -1136,8 +1156,10 @@ pub(crate) async fn place_order(
         .unwrap_or(Decimal::ZERO);
     let charged_net = (subtotal_net - coupon_discount).max(Decimal::ZERO);
     // A coupon reservation belongs to a paid PaymentIntent; never let it make a
-    // cheaper or trial order free and skip Stripe verification and mark_applied.
-    if coupon_reservation.is_some() && (has_trial || charged_net <= Decimal::ZERO) {
+    // cheaper or trial order free and skip Stripe verification and mark_applied. Nor may a payment
+    // for a large order bring the code to one that is too small for it.
+    let too_small = |c: &vaultscope_db::models::Coupon| c.min_order_net.is_some_and(|min| subtotal_net < min);
+    if coupon_reservation.as_ref().is_some_and(|r| has_trial || charged_net <= Decimal::ZERO || too_small(&r.coupon)) {
         return Err(ApiError::BadRequest(
             "This payment was started for a different order. Please start checkout again.".into(),
         ));
@@ -1160,14 +1182,7 @@ pub(crate) async fn place_order(
     // Fast-fail limit check before calling Stripe (re-verified atomically inside transaction below)
     let is_single_claim_limited = partner_limit_one_per_user.unwrap_or(true);
     if is_trial && is_single_claim_limited {
-        let existing_trials: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND is_trial = true",
-        )
-        .bind(auth.0.sub)
-        .fetch_one(&state.db)
-        .await?;
-
-        if existing_trials >= 1 {
+        if had_trial(&state.db, auth.0.sub).await? {
             return Err(ApiError::BadRequest(
                 "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
             ));
@@ -1553,14 +1568,7 @@ pub(crate) async fn place_order(
 
     // Re-check single-trial limit atomically inside transaction
     if is_trial && is_single_claim_limited {
-        let existing_trials: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM services WHERE customer_id = $1 AND is_trial = true",
-        )
-        .bind(auth.0.sub)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        if existing_trials >= 1 {
+        if had_trial(&mut *tx, auth.0.sub).await? {
             return Err(ApiError::BadRequest(
                 "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
             ));

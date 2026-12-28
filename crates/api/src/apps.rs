@@ -153,6 +153,12 @@ pub async fn register(state: &AppState, name: Option<&str>, redirect_uris: Vec<S
     Ok(client)
 }
 
+/// Whether this client asked before. Without that it holds no code and no token, so an exchange need
+/// not look for its description, which anybody could have us fetch.
+pub async fn is_known(state: &AppState, id: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app_clients WHERE id = $1)").bind(id).fetch_one(&state.db).await
+}
+
 /// `Ok(None)`: nobody knows this client.
 pub async fn client(state: &AppState, id: &str) -> Result<Option<Client>, ApiError> {
     if id.is_empty() || id.len() > 500 {

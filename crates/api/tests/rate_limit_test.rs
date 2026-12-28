@@ -72,3 +72,14 @@ fn test_concurrent_access() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn a_whole_ipv6_network_counts_as_one() {
+    use vaultscope_api::middleware::rate_limit::counted_as;
+    // Every connection gets at least a /64 and can send each request from another address in it.
+    assert_eq!(counted_as("2001:db8:1:2::1"), counted_as("2001:db8:1:2:ffff:1:2:3"));
+    assert_ne!(counted_as("2001:db8:1:2::1"), counted_as("2001:db8:1:3::1"));
+    assert_eq!(counted_as("203.0.113.7"), "203.0.113.7");
+    assert_eq!(counted_as("::ffff:203.0.113.7"), "203.0.113.7");
+    assert_eq!(counted_as("unknown"), "unknown");
+}

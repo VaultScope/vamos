@@ -853,6 +853,9 @@ impl BillingRunner {
             .bind(row.id)
             .execute(&mut *tx)
             .await?;
+            if row.is_trial {
+                sqlx::query("UPDATE customers SET had_trial = true WHERE id = $1").bind(row.customer_id).execute(&mut *tx).await?;
+            }
 
             if apply_quota_upgrade_now && !row.provider_resource_id.is_empty() {
                 // Insert a job to upgrade the quota in SFTPGo

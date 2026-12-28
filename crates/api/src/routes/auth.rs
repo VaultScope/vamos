@@ -121,6 +121,38 @@ pub(crate) fn verify_totp_code(
     }
 }
 
+/// Tries at a code or a password per account, from wherever they come.
+static TRIES: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(10, 15 * 60));
+
+/// Counts a try before it is looked at, so that many at the same time don't slip through. After ten
+/// without a right one, even the right one is refused for a while. Only somebody who already gave the
+/// right password or is signed in gets here, so nobody can lock out others with it.
+fn one_more_try(what: &str, account: Uuid) -> Result<(), ApiError> {
+    if TRIES.check(&format!("{what}:{account}")) {
+        return Ok(());
+    }
+    tracing::warn!(%account, what, "Too many wrong attempts for this account");
+    Err(ApiError::BadRequest("Too many wrong attempts. Please wait 15 minutes and try again.".into()))
+}
+
+pub(crate) fn one_more_code(account: Uuid) -> Result<(), ApiError> {
+    one_more_try("code", account)
+}
+
+pub(crate) fn that_code_was_right(account: Uuid) {
+    TRIES.forget(&format!("code:{account}"));
+}
+
+/// The password of somebody who is signed in already and confirms something with it.
+pub(crate) async fn is_their_password(account: Uuid, password: &str, stored_hash: Option<&str>) -> Result<bool, ApiError> {
+    one_more_try("password", account)?;
+    let right = verify_password_constant_time(password, stored_hash).await?;
+    if right {
+        TRIES.forget(&format!("password:{account}"));
+    }
+    Ok(right)
+}
+
 static LOCAL_TOTP_USED: LazyLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> =
     LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -437,6 +469,7 @@ pub(crate) async fn login(
             }))));
         };
 
+        one_more_code(staff_id)?;
         let mut mfa_ok = false;
         for (secret_stored, acct_email) in candidate_secrets {
             if let Ok(secret_base32) =
@@ -505,6 +538,7 @@ pub(crate) async fn login(
                 "Invalid two-factor authentication code".into(),
             ));
         }
+        that_code_was_right(staff_id);
 
         let staff = StaffLogin { id: staff_id, email, role: role_name, permissions: role_permissions, email_verified, auth_version };
         finish_staff_login(&state, &headers, peer_ip, staff, "password").await
@@ -575,6 +609,7 @@ pub(crate) async fn login(
                 .filter(|s| !s.is_empty());
 
             if let Some(raw_code) = provided_code {
+                one_more_code(customer_id)?;
                 let mut mfa_ok = false;
 
                 if let Some(ref secret_stored) = totp_secret {
@@ -635,6 +670,7 @@ pub(crate) async fn login(
                         "Invalid two-factor authentication or recovery code".into(),
                     ));
                 }
+                that_code_was_right(customer_id);
             } else {
                 return Ok((HeaderMap::new(), Json(json!({
                     "mfa_required": true,
@@ -1134,7 +1170,7 @@ pub(crate) async fn admin_mfa_disable(
                     "Current password and a valid 2FA code are required to disable two-factor authentication.".into(),
                 )
             })?;
-        let mut pw_ok = verify_password_constant_time(pw, password_hash.as_deref()).await?;
+        let mut pw_ok = is_their_password(auth.0.sub, pw, password_hash.as_deref()).await?;
         if !pw_ok && cust_pw_hash.is_some() && cust_pw_hash != password_hash.as_deref() {
             pw_ok = verify_password_constant_time(pw, cust_pw_hash).await?;
         }
@@ -1151,13 +1187,20 @@ pub(crate) async fn admin_mfa_disable(
         .ok_or_else(|| ApiError::BadRequest("No TOTP secret configured on account.".into()))?;
 
     let secret_base32 = decrypt_totp_secret(&state.config.encryption_key_bytes(), &effective_secret)?;
+    one_more_code(auth.0.sub)?;
     let Some(clean_code) = verify_totp_code(&secret_base32, &email, &payload.code)? else {
         return Err(ApiError::BadRequest(
             "Invalid 2FA code to disable two-factor authentication.".into(),
         ));
     };
+    that_code_was_right(auth.0.sub);
 
-    if !check_and_mark_totp_used(&state, auth.0.sub, &clean_code).await {
+    // The customer account has the same secret, so a code used there counts as used here.
+    let mut fresh = check_and_mark_totp_used(&state, auth.0.sub, &clean_code).await;
+    if let Some((customer, ..)) = &linked_cust {
+        fresh &= check_and_mark_totp_used(&state, *customer, &clean_code).await;
+    }
+    if !fresh {
         return Err(ApiError::BadRequest(
             "This verification code was already used. Please wait for the next 30-second code.".into(),
         ));

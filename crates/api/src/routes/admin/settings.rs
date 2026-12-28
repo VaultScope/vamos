@@ -155,33 +155,7 @@ pub fn decrypt_setting_secret(key_bytes: &[u8; 32], raw: &str) -> String {
 }
 
 fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            let is_cgnat = o[0] == 100 && (o[1] & 0b1100_0000) == 64;
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || v4.is_documentation()
-                || is_cgnat
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_ip(std::net::IpAddr::V4(mapped));
-            }
-            let segs = v6.segments();
-            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
-        }
-    }
+    super::mailboxes::is_forbidden_smtp_ip(ip)
 }
 
 pub fn validate_external_https_url(raw: &str) -> Result<(), ApiError> {

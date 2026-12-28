@@ -210,6 +210,12 @@ async fn a_limited_key_reaches_nothing_else() {
     assert_eq!(send(&app, &key, "DELETE", &format!("/api/storefront/ocd/domains/{domain}"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(send(&app, &key, "POST", &format!("/api/storefront/ocd/instances/{single}/assign-group"), Some(json!({ "group_id": null }))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(with(&app, &key, "/api/storefront/ocd/export", None).await.0, StatusCode::FORBIDDEN);
+    // A storage that is only named in the body, too.
+    let to = json!({ "storage_id": other });
+    for (method, path) in [("PUT", format!("ocd/instances/{single}/backups/storage")), ("POST", format!("ocd/instances/{single}/backups/{other}/copy"))] {
+        let (status, body) = send(&app, &key, method, &format!("/api/storefront/{path}"), Some(to.clone())).await;
+        assert_eq!((status, body.to_string().contains("doesn't cover this storage")), (StatusCode::FORBIDDEN, true), "{path}: {body}");
+    }
     let (_, own) = with(&app, &key, "/api/storefront/api-keys/self", None).await;
     assert_eq!(own["only_services"].as_array().unwrap().len(), 2, "{own}");
 

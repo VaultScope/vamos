@@ -115,6 +115,14 @@ pub(super) async fn own_storage(state: &AppState, customer: Uuid, id: Uuid) -> R
     Ok((service, server))
 }
 
+/// The storage is named in the body, where the check of the address doesn't see it.
+pub(super) fn within_reach(key: &Option<axum::Extension<crate::auth::AuthenticatedApiKey>>, storage: Uuid) -> Result<(), ApiError> {
+    match key {
+        Some(key) if !key.sees(storage) => Err(ApiError::ForbiddenMsg("This API key doesn't cover this storage.".into())),
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn not_now() -> ApiError {
     ApiError::BadRequest("The storage isn't active right now.".into())
 }

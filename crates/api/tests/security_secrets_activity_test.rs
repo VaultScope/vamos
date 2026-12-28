@@ -175,8 +175,6 @@ fn test_validate_email_rejects_sql_wildcards_and_malformed_inputs() {
         "%@%.%",
         "%@example.com",
         "user%@example.com",
-        "_@example.com",
-        "user_name@example.com",
         "user@foo..com",
         "user@.example.com",
         "user@example.com.",
@@ -197,6 +195,7 @@ fn test_validate_email_rejects_sql_wildcards_and_malformed_inputs() {
     for good in [
         "user@example.com",
         "user+tag@mail.vaultscope.net",
+        "max_mustermann@example.com",
         "admin1@test.local",
     ] {
         assert!(

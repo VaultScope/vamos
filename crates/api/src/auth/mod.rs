@@ -139,7 +139,10 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/ocd/instances/") && sub.ends_with("/env") && !is_read {
         return false;
     }
-    // Files hold passwords and the data of the customer's own users.
+    // Files hold passwords and the data of the customer's own users. A link to them is as good.
+    if sub.starts_with("/services/") && (sub.trim_end_matches('/').ends_with("/storage/files") || sub.contains("/storage/shares")) {
+        return false;
+    }
     if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/") || sub.ends_with("/command")) {
         return false;
     }
@@ -754,6 +757,10 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/server/access"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/server/rescue"));
         assert!(!is_impersonated_route_allowed(&Method::PUT, "/services/1/storage/keys/"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/storage/files"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/services/1/storage/shares"));
+        assert!(!is_impersonated_route_allowed(&Method::DELETE, "/services/1/storage/shares/2"));
+        assert!(is_impersonated_route_allowed(&Method::GET, "/services/1/storage"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/services/1/server"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/console"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/export"));

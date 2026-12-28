@@ -3,6 +3,8 @@
 //!
 //! Who may get at a server is a decision of a person, so API keys can't use any of this.
 
+use std::sync::LazyLock;
+
 use axum::extract::{Path, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -18,12 +20,14 @@ use super::ocd_backups::managed_server;
 use crate::activity::by_customer;
 use crate::auth::{is_impersonated_session, AuthCustomer};
 use crate::error::ApiError;
+use crate::middleware::rate_limit::RateLimiter;
 use crate::openapi::OkResponse;
 use crate::state::AppState;
 
 const MOST_GUESTS: i64 = 10;
 /// Each invitation sends an email to an address that anyone can type in.
 const MOST_INVITATIONS_A_DAY: i64 = 20;
+static INVITATIONS: LazyLock<RateLimiter> = LazyLock::new(|| RateLimiter::new(MOST_INVITATIONS_A_DAY as u32, 24 * 60 * 60));
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -177,7 +181,8 @@ pub(crate) async fn invite_instance_guest(
     .bind(auth.0.sub)
     .fetch_one(&state.db)
     .await?;
-    if sent >= MOST_INVITATIONS_A_DAY {
+    // The activity is written a moment later, so many at once are counted here.
+    if sent >= MOST_INVITATIONS_A_DAY || !INVITATIONS.check(&auth.0.sub.to_string()) {
         return Err(ApiError::BadRequest("You have sent many invitations today. Try again tomorrow.".into()));
     }
     let made = sqlx::query(

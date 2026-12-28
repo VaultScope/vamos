@@ -238,6 +238,8 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
+        // A proxy would look the name up again, and might get another address than the one checked.
+        .no_proxy()
         .user_agent("VaultScope-Webhooks/1.0")
 }
 

@@ -18,7 +18,7 @@ use vaultscope_db::models::{ActorType, Service, ServiceStatus};
 
 use super::backup_copies::folder;
 use super::services::get_service_provider;
-use super::storage::{explain, host, not_now, own_storage, MOST_KEYS, PORT};
+use super::storage::{explain, host, not_now, own_storage, within_reach, MOST_KEYS, PORT};
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
@@ -153,8 +153,10 @@ pub(crate) async fn set_up_server_backup(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
     Json(body): Json<SetUpServerBackup>,
 ) -> Result<impl IntoResponse, ApiError> {
+    within_reach(&api_key, body.storage_id)?;
     let service = own_server(&state, auth.0.sub, id).await?;
     if service.status != ServiceStatus::Running {
         return Err(ApiError::BadRequest("The server isn't active right now.".into()));

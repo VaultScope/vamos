@@ -140,7 +140,8 @@ pub(crate) async fn change_password(
         row.ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
 
     if stored_hash.is_some()
-        && !crate::routes::auth::verify_password_constant_time(
+        && !crate::routes::auth::is_their_password(
+            auth.0.sub,
             &payload.current_password,
             stored_hash.as_deref(),
         )
@@ -980,7 +981,7 @@ pub(crate) async fn disable_mfa(
                 )
             })?;
         let pw_valid =
-            crate::routes::auth::verify_password_constant_time(pw, Some(hash_str.as_str())).await?;
+            crate::routes::auth::is_their_password(auth.0.sub, pw, Some(hash_str.as_str())).await?;
         if !pw_valid {
             return Err(ApiError::BadRequest(
                 "Invalid account password, 2FA code, or recovery code to disable two-factor authentication.".into(),
@@ -999,6 +1000,7 @@ pub(crate) async fn disable_mfa(
             )
         })?;
 
+    crate::routes::auth::one_more_code(auth.0.sub)?;
     let mut code_authorized = false;
     let mut matched_recovery_id: Option<Uuid> = None;
 
@@ -1041,6 +1043,7 @@ pub(crate) async fn disable_mfa(
             "Invalid account password, 2FA code, or recovery code to disable two-factor authentication.".into(),
         ));
     }
+    crate::routes::auth::that_code_was_right(auth.0.sub);
 
     let mut tx = state.db.begin().await?;
 
@@ -1229,7 +1232,8 @@ pub(crate) async fn delete_own_account(
         .ok_or_else(|| ApiError::NotFound("Customer not found".into()))?;
 
     if customer.password_hash.is_some()
-        && !crate::routes::auth::verify_password_constant_time(
+        && !crate::routes::auth::is_their_password(
+            auth.0.sub,
             &password_input,
             customer.password_hash.as_deref(),
         )

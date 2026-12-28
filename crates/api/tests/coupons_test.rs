@@ -634,3 +634,61 @@ async fn renewals_keep_the_discount_for_the_promised_periods() {
     sqlx::query("DELETE FROM coupon_redemptions WHERE coupon_id = $1").bind(coupon_id).execute(&pool).await.unwrap();
     sqlx::query("DELETE FROM coupons WHERE id = $1").bind(coupon_id).execute(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_payment_for_a_large_order_does_not_bring_its_code_to_a_small_one() {
+    let state = common::test_app_state().await;
+    let pool = state.db.clone();
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let prod = product(&pool, "vps", "4.00").await;
+    let (cust, email) = customer(&pool, "minimum").await;
+    let c = code("MIN");
+    let coupon_id = insert_coupon(&pool, &c, "percentage", "10", None, None, "forever", None).await;
+    let pi = format!("pi_test{}", Uuid::now_v7().simple());
+    sqlx::query(
+        "INSERT INTO coupon_redemptions (coupon_id, customer_id, product_id, payment_intent_id, code, kind, status, discount_net, expires_at)
+         VALUES ($1, $2, $3, $4, $5, 'order', 'reserved', 1, now() + interval '30 minutes')",
+    )
+    .bind(coupon_id)
+    .bind(cust)
+    .bind(prod)
+    .bind(&pi)
+    .bind(&c)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let tok = token(&state, cust, &email, false);
+    for (min, refused) in [("4", false), ("50", true)] {
+        sqlx::query("UPDATE coupons SET min_order_net = $2 WHERE id = $1").bind(coupon_id).bind(d(min)).execute(&pool).await.unwrap();
+        let (status, body) = send(&app, &tok, "POST", "/api/storefront/orders", Some(json!({ "product_id": prod, "payment_intent_id": pi, "hostname": "cpn-test" }))).await;
+        assert!(!status.is_success(), "Stripe isn't asked in a test: {body}");
+        assert_eq!(body.to_string().contains("different order"), refused, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn two_codes_for_the_first_order_are_one_order() {
+    let state = common::test_app_state().await;
+    let pool = state.db.clone();
+    let prod = product(&pool, "odp", "20.00").await;
+    let (cust, _) = customer(&pool, "two").await;
+    let (one, two) = (code("ONE"), code("TWO"));
+    for c in [&one, &two] {
+        let id = insert_coupon(&pool, c, "fixed", "5", None, None, "once", None).await;
+        sqlx::query("UPDATE coupons SET first_order_only = true WHERE id = $1").bind(id).execute(&pool).await.unwrap();
+    }
+    let hold = |c: String| {
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let target = OrderTarget { product_id: prod, category: "odp", subtotal_net: d("20") };
+            let Ok(ev) = coupons::evaluate(&mut tx, &c, cust, &target, true).await else { return false };
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            coupons::reserve(&mut tx, &ev, cust, prod, &format!("pi_test{}", Uuid::now_v7().simple())).await.unwrap();
+            tx.commit().await.unwrap();
+            true
+        }
+    };
+    let (a, b) = tokio::join!(hold(one), hold(two));
+    assert!(a != b, "{a} {b}");
+}

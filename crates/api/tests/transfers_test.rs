@@ -147,6 +147,20 @@ async fn a_service_goes_to_whoever_has_the_code_and_agrees() {
     assert_eq!(send(&app, &taker, "POST", accept, yes(total, true)).await.0, StatusCode::BAD_REQUEST, "invoices need an address");
     sqlx::query("UPDATE customers SET address = 'Street 2' WHERE id = $1").bind(new).execute(&state.db).await.unwrap();
 
+    // One account may not have more of it than it could buy.
+    let product: Uuid = sqlx::query_scalar("UPDATE products SET user_limit = 1 WHERE id = (SELECT product_id FROM services WHERE id = $1) RETURNING id").bind(id).fetch_one(&state.db).await.unwrap();
+    let theirs = vps(&state, new).await;
+    sqlx::query("UPDATE services SET product_id = $2 WHERE id = $1").bind(theirs).bind(product).execute(&state.db).await.unwrap();
+    let (status, said) = send(&app, &taker, "POST", accept, yes(total, true)).await;
+    assert_eq!((status, said.to_string().contains("as many")), (StatusCode::BAD_REQUEST, true), "{said}");
+    sqlx::query("UPDATE services SET status = 'terminated' WHERE id = $1").bind(theirs).execute(&state.db).await.unwrap();
+    // While something is being done to it, it stays where it is.
+    let job = Uuid::now_v7();
+    sqlx::query("INSERT INTO jobs (id, task, target_api, customer_id, service_id, status) VALUES ($1, 'power_action', 'none', $2, $3, 'in_progress')").bind(job).bind(old).bind(id).execute(&state.db).await.unwrap();
+    assert_eq!(send(&app, &taker, "POST", accept, yes(total, true)).await.0, StatusCode::BAD_REQUEST);
+    sqlx::query("DELETE FROM jobs WHERE id = $1").bind(job).execute(&state.db).await.unwrap();
+    sqlx::query("INSERT INTO partner_addon_grants (customer_id, service_id, expires_at) VALUES ($1, $2, now() + interval '90 days')").bind(old).bind(id).execute(&state.db).await.unwrap();
+
     // Two clicks at the same moment.
     let (one, two) = tokio::join!(send(&app, &taker, "POST", accept, yes(total, true)), send(&app, &taker, "POST", accept, yes(total, true)));
     let mut both = [one.0, two.0];
@@ -154,6 +168,8 @@ async fn a_service_goes_to_whoever_has_the_code_and_agrees() {
     assert_eq!(both, [StatusCode::OK, StatusCode::NOT_FOUND], "{} {}", one.1, two.1);
     let owner_now: Uuid = sqlx::query_scalar("SELECT customer_id FROM services WHERE id = $1").bind(id).fetch_one(&state.db).await.unwrap();
     assert_eq!(owner_now, new);
+    let grant: Uuid = sqlx::query_scalar("SELECT customer_id FROM partner_addon_grants WHERE service_id = $1").bind(id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(grant, new, "what came with it goes along");
     let bill: Uuid = sqlx::query_scalar("SELECT customer_id FROM invoices WHERE id = $1").bind(invoice).fetch_one(&state.db).await.unwrap();
     assert_eq!(bill, old, "old invoices stay");
     let service = format!("/api/storefront/services/{id}");
