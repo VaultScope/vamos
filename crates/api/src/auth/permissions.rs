@@ -240,6 +240,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::AnyKey;
     }
 
+    // Only the customer agrees to something, maybe at a price.
+    if sub.starts_with("/tickets/") && sub.contains("/offers/") {
+        return RouteRule::Deny;
+    }
     // The command runs on the server as root.
     if sub.starts_with("/services/") && sub.ends_with("/server-backup") && !is_read {
         return RouteRule::Deny;

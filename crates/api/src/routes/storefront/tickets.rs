@@ -71,6 +71,8 @@ pub(crate) async fn list_mine(
 pub struct TicketWithMessages {
     pub ticket: Ticket,
     pub messages: Vec<TicketMessage>,
+    /// What support offered, each with the message that explains it.
+    pub(crate) offers: Vec<super::ticket_offers::TicketOffer>,
     /// The service the ticket is about, with its product category (as `GET /services/{id}`).
     pub(crate) related_service: Option<crate::routes::storefront::services::StorefrontService>,
 }
@@ -129,7 +131,9 @@ pub(crate) async fn get_one(
         None => None,
     };
 
-    Ok(Json(TicketWithMessages { ticket, messages, related_service }))
+    let offers = super::ticket_offers::offers_of(&state, id).await?;
+
+    Ok(Json(TicketWithMessages { ticket, messages, offers, related_service }))
 }
 
 #[derive(Deserialize, ToSchema)]

@@ -30,6 +30,7 @@ pub mod services;
 pub mod settings;
 pub mod staff;
 pub mod tax_rates;
+pub mod ticket_offers;
 pub mod tickets;
 
 use utoipa_axum::router::OpenApiRouter;
@@ -68,6 +69,6 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .nest("/settings", settings::routes())
         .nest("/staff", staff::routes())
         .nest("/tax-rates", tax_rates::routes())
-        .nest("/tickets", tickets::routes())
+        .nest("/tickets", tickets::routes().merge(ticket_offers::routes()))
         .nest("/mailboxes", mailboxes::routes())
 }

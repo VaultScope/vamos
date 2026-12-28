@@ -142,7 +142,8 @@ const QUERIES: &[(&str, &str)] = &[
         "SELECT COALESCE(jsonb_agg(to_jsonb(t) - 'assignee_id' - 'mailbox' || jsonb_build_object('messages',
             (SELECT COALESCE(jsonb_agg(jsonb_build_object('from', m.author_type, 'content', m.content, 'created_at', m.created_at,
                      'attachments', m.attachments) ORDER BY m.created_at), '[]')
-             FROM ticket_messages m WHERE m.ticket_id = t.id AND NOT m.internal))
+             FROM ticket_messages m WHERE m.ticket_id = t.id AND NOT m.internal),
+            'offers', (SELECT COALESCE(jsonb_agg(to_jsonb(o) - 'ticket_id' - 'message_id' ORDER BY o.created_at), '[]') FROM ticket_offers o WHERE o.ticket_id = t.id))
           ORDER BY t.created_at), '[]')
          FROM tickets t WHERE customer_id = $1",
     ),

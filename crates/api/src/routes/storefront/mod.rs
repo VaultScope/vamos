@@ -31,6 +31,7 @@ pub mod ssh_keys;
 pub mod server_backups;
 pub mod storage_shares;
 pub mod storage;
+pub mod ticket_offers;
 pub mod tickets;
 
 use axum::body::Body;
@@ -169,7 +170,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/profile", profile::routes())
         .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()).merge(server_backups::routes()))
         .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
-        .nest("/tickets", tickets::routes())
+        .nest("/tickets", tickets::routes().merge(ticket_offers::routes()))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             api_key_scope_middleware,
