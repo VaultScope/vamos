@@ -305,6 +305,70 @@ fn files() -> Router {
         .route("/api/client/servers/{server}/command", post(command))
 }
 
+/// Accounts of the panel, who is let in to the server, what was done there, and how it starts.
+fn people() -> Router {
+    let users: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let guests: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let (known, made, all) = (users.clone(), users.clone(), users);
+    let (listed, added, changed, removed) = (guests.clone(), guests.clone(), guests.clone(), guests);
+    let entry = |id: &str, event: &str, by: &str, about: Value| json!({ "object": "activity_log", "attributes": {
+        "id": id, "event": event, "is_api": false, "properties": about, "timestamp": "2026-12-20T10:00:00+00:00",
+        "relationships": { "actor": { "object": "user", "attributes": { "username": "x", "email": by } } }
+    } });
+    Router::new()
+        .route(
+            "/api/application/users/external/{id}",
+            get(move |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                match known.lock().unwrap().iter().find(|u| u["external_id"] == id.as_str()) {
+                    Some(u) => axum::Json(json!({ "object": "user", "attributes": u })).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/application/users",
+            post(move |axum::Json(b): axum::Json<Value>| async move {
+                let mut all = made.lock().unwrap();
+                let user = json!({ "id": all.len() + 2, "external_id": b["external_id"], "uuid": Uuid::now_v7(), "username": b["username"], "email": b["email"], "language": "en", "root_admin": false });
+                all.push(user.clone());
+                axum::Json(json!({ "object": "user", "attributes": user }))
+            }),
+        )
+        .route(
+            "/api/client/servers/{server}/users",
+            get(move || async move { axum::Json(json!({ "data": *listed.lock().unwrap() })) }).post(move |axum::Json(b): axum::Json<Value>| async move {
+                let uuid = all.lock().unwrap().iter().find(|u| u["email"] == b["email"]).unwrap()["uuid"].clone();
+                let guest = json!({ "object": "server_subuser", "attributes": { "uuid": uuid, "email": b["email"], "permissions": b["permissions"] } });
+                added.lock().unwrap().push(guest.clone());
+                axum::Json(guest)
+            }),
+        )
+        .route(
+            "/api/client/servers/{server}/users/{user}",
+            post(move |axum::extract::Path((_, user)): axum::extract::Path<(String, String)>, axum::Json(b): axum::Json<Value>| async move {
+                changed.lock().unwrap().iter_mut().find(|g| g["attributes"]["uuid"] == user.as_str()).unwrap()["attributes"]["permissions"] = b["permissions"].clone();
+                axum::Json(json!({}))
+            })
+            .delete(move |axum::extract::Path((_, user)): axum::extract::Path<(String, String)>| async move {
+                removed.lock().unwrap().retain(|g| g["attributes"]["uuid"] != user.as_str());
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/api/client/servers/{server}/activity",
+            get(move || async move {
+                axum::Json(json!({ "data": [
+                    entry("1", "server:console.command", "admin@panel.test", json!({ "command": "list" })),
+                    entry("2", "server:startup.edit", "admin@panel.test", json!({ "variable": "TOKEN", "old": "a-secret", "new": "b-secret" })),
+                ] }))
+            }),
+        )
+        .route(
+            "/api/application/eggs/3",
+            get(|| async { axum::Json(json!({ "object": "egg", "attributes": { "id": 3, "docker_images": { "Node.js 22": "y:nodejs_22", "Node.js 24": "y:nodejs_24" } } })) }),
+        )
+}
+
 async fn panel(ident: String) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -318,7 +382,8 @@ async fn panel(ident: String) -> String {
     let same = node.clone();
     let server = json!({ "object": "server", "attributes": {
         "id": 41, "uuid": uuid, "identifier": ident, "name": "Notes", "user": 1, "node": 1, "egg": 3,
-        "limits": { "memory": 1024, "disk": 15360, "cpu": 100 }, "feature_limits": { "backups": 3 }
+        "limits": { "memory": 1024, "disk": 15360, "cpu": 100 }, "feature_limits": { "backups": 3 },
+        "container": { "startup_command": "node {{MAIN_FILE}}", "image": "y:nodejs_24", "environment": { "MAIN_FILE": "index.js" } }
     } });
     let backup = |name: &str, done: bool| json!({ "object": "backup", "attributes": {
         "uuid": Uuid::now_v7(), "name": name, "bytes": if done { 4096 } else { 0 }, "is_successful": done,
@@ -372,7 +437,7 @@ async fn panel(ident: String) -> String {
                 axum::Json(db)
             }),
         );
-    let app = app.merge(files());
+    let app = app.merge(files()).merge(people());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("http://127.0.0.1:{port}")
 }
@@ -689,6 +754,116 @@ async fn files_are_listed_read_saved_and_deleted_by_their_owner_only() {
     ] {
         assert_eq!(send(&app, &stranger, method, &format!("{base}/{path}"), body).await.0, StatusCode::NOT_FOUND, "{method} {path}");
     }
+}
+
+#[tokio::test]
+async fn others_help_with_a_server_only_while_they_are_invited() {
+    let ident = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let state = with_panel(&ident).await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (owner, tok) = customer(&state).await;
+    let (friend, theirs) = customer(&state).await;
+    let (_, stranger) = customer(&state).await;
+    let mail: String = sqlx::query_scalar("SELECT email FROM customers WHERE id = $1").bind(friend).fetch_one(&state.db).await.unwrap();
+    let id = service(&state, owner, &format!("pelican-41:{ident}")).await;
+    let base = format!("/api/storefront/ocd/instances/{id}/guests");
+    let panel = |method: &'static str, path: String| {
+        let url = format!("{}/api/client/servers/{ident}{path}", state.config.pelican_url);
+        async move { reqwest::Client::new().request(method.parse().unwrap(), url).send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    // Only the owner invites, and only somebody else, to something.
+    for (who, body, expected) in [
+        (&stranger, json!({ "email": mail, "rights": ["console"] }), StatusCode::NOT_FOUND),
+        (&tok, json!({ "email": mail, "rights": [] }), StatusCode::BAD_REQUEST),
+        (&tok, json!({ "email": mail, "rights": ["owner"] }), StatusCode::BAD_REQUEST),
+        (&tok, json!({ "email": "nobody", "rights": ["console"] }), StatusCode::BAD_REQUEST),
+        (&tok, json!({ "email": mail.to_uppercase(), "rights": ["console", "files"] }), StatusCode::OK),
+        (&tok, json!({ "email": mail, "rights": ["console"] }), StatusCode::BAD_REQUEST),
+    ] {
+        let (status, answer) = send(&app, who, "POST", &base, Some(body.clone())).await;
+        assert_eq!(status, expected, "{body} {answer}");
+    }
+    let (_, list) = send(&app, &tok, "GET", &base, None).await;
+    assert_eq!((list[0]["email"].as_str(), &list[0]["accepted_at"]), (Some(mail.as_str()), &Value::Null));
+    let guest = list[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(panel("GET", "/users".into()).await["data"], json!([]));
+
+    // Whoever was invited sees it, and nobody else can accept it.
+    let shared = "/api/storefront/ocd/shared";
+    let (_, mine) = send(&app, &theirs, "GET", shared, None).await;
+    assert_eq!((mine[0]["id"].as_str(), mine[0]["accepted"].as_bool(), &mine[0]["panel_url"]), (Some(guest.as_str()), Some(false), &Value::Null), "{mine}");
+    assert!(mine[0].get("resource").is_none());
+    for other in [&stranger, &tok] {
+        assert_eq!(send(&app, other, "GET", shared, None).await.1, json!([]));
+        assert_eq!(send(&app, other, "POST", &format!("{shared}/{guest}"), None).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(send(&app, other, "DELETE", &format!("{shared}/{guest}"), None).await.0, StatusCode::NOT_FOUND);
+    }
+    // An address that isn't confirmed proves nothing.
+    sqlx::query("UPDATE customers SET email_verified = false WHERE id = $1").bind(friend).execute(&state.db).await.unwrap();
+    assert_eq!(send(&app, &theirs, "GET", shared, None).await.1, json!([]));
+    assert_eq!(send(&app, &theirs, "POST", &format!("{shared}/{guest}"), None).await.0, StatusCode::BAD_REQUEST);
+    sqlx::query("UPDATE customers SET email_verified = true WHERE id = $1").bind(friend).execute(&state.db).await.unwrap();
+
+    let (status, answer) = send(&app, &theirs, "POST", &format!("{shared}/{guest}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (_, mine) = send(&app, &theirs, "GET", shared, None).await;
+    assert!(mine[0]["panel_url"].as_str().unwrap().ends_with(&format!("/server/{ident}")), "{mine}");
+    let inside = panel("GET", "/users".into()).await;
+    let may = inside["data"][0]["attributes"]["permissions"].to_string();
+    assert!(may.contains("control.console") && may.contains("file.sftp") && !may.contains("user.") && !may.contains("backup."), "{may}");
+    // The server itself stays with its owner.
+    assert_eq!(send(&app, &theirs, "GET", &format!("/api/storefront/services/{id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &theirs, "GET", &base, None).await.1, json!([]));
+
+    // Less access counts in the panel at once.
+    let one = format!("{base}/{guest}");
+    assert_eq!(send(&app, &theirs, "PUT", &one, Some(json!({ "rights": ["backups"] }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "PUT", &one, Some(json!({ "rights": ["backups"] }))).await.0, StatusCode::OK);
+    let may = panel("GET", "/users".into()).await["data"][0]["attributes"]["permissions"].to_string();
+    assert!(may.contains("backup.create") && !may.contains("control.") && !may.contains("backup.delete"), "{may}");
+
+    // The log names nobody but the owner and guests, and no values of settings.
+    let (status, log) = send(&app, &tok, "GET", &format!("/api/storefront/ocd/instances/{id}/panel-activity"), None).await;
+    assert_eq!(status, StatusCode::OK, "{log}");
+    assert_eq!((log[0]["what"].as_str(), &log[0]["by"], log[1]["what"].as_str()), (Some("list"), &Value::Null, Some("TOKEN")));
+    assert!(!log.to_string().contains("secret") && !log.to_string().contains("admin@"));
+
+    assert_eq!(send(&app, &stranger, "DELETE", &one, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "DELETE", &one, None).await.0, StatusCode::OK);
+    assert_eq!(panel("GET", "/users".into()).await["data"], json!([]));
+    assert_eq!(send(&app, &theirs, "GET", shared, None).await.1, json!([]));
+
+    // Leaving works too.
+    send(&app, &tok, "POST", &base, Some(json!({ "email": mail, "rights": ["console"] }))).await;
+    let again = send(&app, &theirs, "GET", shared, None).await.1[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(send(&app, &theirs, "POST", &format!("{shared}/{again}"), None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &theirs, "DELETE", &format!("{shared}/{again}"), None).await.0, StatusCode::OK);
+    assert_eq!(panel("GET", "/users".into()).await["data"], json!([]));
+    assert_eq!(send(&app, &tok, "GET", &base, None).await.1, json!([]));
+}
+
+#[tokio::test]
+async fn only_what_the_customer_brings_can_run_in_another_version() {
+    let ident = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let state = with_panel(&ident).await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (owner, tok) = customer(&state).await;
+    let id = service(&state, owner, &format!("pelican-41:{ident}")).await;
+    let uri = format!("/api/storefront/ocd/instances/{id}/startup");
+    for (slug, command, offered) in [("nodejs", true, 2), ("forgejo", true, 0), ("postgres", false, 0)] {
+        sqlx::query("UPDATE services SET ocd_template_slug = $2 WHERE id = $1").bind(id).bind(slug).execute(&state.db).await.unwrap();
+        let (status, answer) = send(&app, &tok, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!((answer["command"].is_string(), answer["choices"].as_array().unwrap().len()), (command, offered), "{slug} {answer}");
+    }
+    let (status, _) = send(&app, &tok, "PUT", &uri, Some(json!({ "image": "y:nodejs_22" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    sqlx::query("UPDATE services SET ocd_template_slug = 'nodejs' WHERE id = $1").bind(id).execute(&state.db).await.unwrap();
+    let (status, _) = send(&app, &tok, "PUT", &uri, Some(json!({ "image": "evil:latest" }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, answer) = send(&app, &tok, "PUT", &uri, Some(json!({ "image": "y:nodejs_24" }))).await;
+    assert_eq!((status, answer["restarting"].as_bool()), (StatusCode::OK, Some(false)), "{answer}");
 }
 
 #[tokio::test]
