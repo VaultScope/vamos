@@ -136,11 +136,12 @@ pub(crate) async fn list_glances(
             .into_iter()
             .map(|(service_id, port, srv, cores, ram_mb)| {
                 let (memory_bytes, measured_at) = latest.get(&service_id).copied().unzip();
+                let newer = crate::service_stream::seen(service_id).filter(|(_, at)| measured_at.is_none_or(|m| *at > m));
                 let positive = |spec: Option<String>| spec.and_then(|n| n.trim().parse::<f64>().ok()).filter(|n| *n > 0.0);
                 Glance {
                     service_id,
-                    running: memory_bytes.map(|used| used > 0),
-                    measured_at,
+                    running: newer.map(|(runs, _)| runs).or(memory_bytes.map(|used| used > 0)),
+                    measured_at: newer.map(|(_, at)| at).or(measured_at),
                     cpu_percent: cpu.remove(&service_id).unwrap_or_default(),
                     cpu_limit_percent: positive(cores).map(|c| (c * 100.0).round() as i64),
                     memory_bytes,

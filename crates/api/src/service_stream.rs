@@ -3,11 +3,13 @@
 //! for a while after someone started or stopped it. Pages still ask by themselves now and then, so a
 //! lost connection costs time and nothing else.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::response::sse::{Event, KeepAlive, Sse};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::PgListener;
 use sqlx::PgPool;
@@ -46,6 +48,20 @@ pub(crate) struct ServiceEvent {
 
 static CHANGES: LazyLock<broadcast::Sender<Change>> = LazyLock::new(|| broadcast::channel(256).0);
 
+/// Whether a container ran when it was last seen on its way, and when that was.
+static SEEN: LazyLock<Mutex<HashMap<Uuid, (bool, DateTime<Utc>)>>> = LazyLock::new(Mutex::default);
+
+/// What is known of a container after it was started or stopped. Usage is only measured every five minutes.
+pub(crate) fn seen(service: Uuid) -> Option<(bool, DateTime<Utc>)> {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(&service).copied()
+}
+
+fn remember(service: Uuid, state: &str) {
+    let mut all = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|_, (_, at)| Utc::now() - *at < chrono::Duration::minutes(15));
+    all.insert(service, (matches!(state, "running" | "starting"), Utc::now()));
+}
+
 /// Hands the reports of the database on to the open connections. With several API processes each one
 /// hears all of them.
 pub async fn run(database_url: String, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -69,6 +85,9 @@ async fn hear(database_url: &str) -> Result<(), sqlx::Error> {
         // `None`: the connection was gone for a moment. The pages catch up by themselves.
         let Some(report) = listener.try_recv().await? else { continue };
         if let Ok(change) = serde_json::from_str::<Change>(report.payload()) {
+            if let Some(state) = &change.state {
+                remember(change.service, state);
+            }
             let _ = CHANGES.send(change);
         }
     }

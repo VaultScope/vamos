@@ -393,6 +393,7 @@ pub(crate) async fn accept_transfer(auth: AuthCustomer, State(state): State<AppS
     // Links to files and what is remembered about backups belong to the old account. The backups themselves stay where they are.
     for gone in [
         "DELETE FROM service_transfers WHERE service_id = $1",
+        "UPDATE ocd_moves SET state = 'cancelled', code_hash = NULL, finished_at = now() WHERE state = 'waiting' AND $1 = ANY (service_ids)",
         "DELETE FROM storage_shares WHERE service_id = $1",
         "DELETE FROM server_backups WHERE service_id = $1 OR storage_id = $1",
         "DELETE FROM backup_copies WHERE service_id = $1 OR storage_id = $1",

@@ -324,6 +324,7 @@ async fn async_main() {
     ocd_versions::spawn_release_refresher(state.clone());
     tokio::spawn(routes::storefront::ocd_usage::run_sampler(state.clone(), shutdown_rx.clone()));
     tokio::spawn(routes::storefront::backup_copies::run_copies(state.clone(), shutdown_rx.clone()));
+    tokio::spawn(routes::storefront::ocd_moves::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(routes::storefront::ocd_updates::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(alerts::run(state.clone(), shutdown_rx.clone()));
     tokio::spawn(routes::storefront::firewalls::run(state.clone(), shutdown_rx.clone()));

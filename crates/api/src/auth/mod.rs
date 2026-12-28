@@ -128,6 +128,8 @@ pub fn is_impersonated_route_allowed(
         return false;
     }
     if sub == "/ocd/export"
+        || sub == "/ocd/moves"
+        || sub.starts_with("/ocd/moves/")
         || sub == "/ocd/migrate"
         || sub == "/ocd/migrations"
         || sub.starts_with("/ocd/migrations/")
@@ -755,6 +757,7 @@ mod tests {
         assert!(is_impersonated_route_allowed(&Method::GET, "/services/1/server"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/services/1/console"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/export"));
+        assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/moves"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/migrate"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/migrations"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/migrations/123"));

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::ocd_engine::OcdEngine;
+use crate::ocd_engine::{OcdEngine, PelicanServerAttributes};
 use crate::{ConnectorError, ConnectorResult};
 
 const REMEMBER: Duration = Duration::from_secs(300);
@@ -194,6 +194,21 @@ impl OcdEngine {
         };
         remember(&SERVERS, &self.pelican_url, server, link.clone());
         Ok(link)
+    }
+
+    /// How the panel runs a server, and its ports, the main one first.
+    pub async fn server_with_ports(&self, server: i64) -> ConnectorResult<(PelicanServerAttributes, Vec<i32>)> {
+        let answer: Value = self.app_request_json(reqwest::Method::GET, &format!("/servers/{server}?include=allocations"), None).await?;
+        let all = answer.pointer("/attributes/relationships/allocations/data").and_then(Value::as_array).cloned().unwrap_or_default();
+        let srv: PelicanServerAttributes = serde_json::from_value(answer.get("attributes").cloned().unwrap_or_default()).map_err(|e| ConnectorError::Api(format!("server {server} can't be read: {e}")))?;
+        let mut ports: Vec<(bool, i32)> = all
+            .iter()
+            .filter_map(|a| a.get("attributes"))
+            .filter_map(|a| Some((a.get("id").and_then(Value::as_i64) != srv.allocation, i32::try_from(a.get("port")?.as_i64()?).ok()?)))
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        Ok((srv, ports.into_iter().map(|(_, port)| port).collect()))
     }
 
     /// Asks a node. A refused token was changed on the panel: it is fetched again once.

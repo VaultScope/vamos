@@ -1631,7 +1631,10 @@ pub(crate) async fn start_migration(
         ));
     }
 
-    let bundle = generate_portable_stack_bundle(&stack_name, &specs, payload.include_volumes);
+    let bundle = match super::ocd_moves::files(&state, auth.0.sub, &stack_name, &services).await? {
+        Some(files) => files,
+        None => generate_portable_stack_bundle(&stack_name, &specs, payload.include_volumes),
+    };
     let migration_logs = format!(
         "Generated a portable Docker Compose bundle for '{}' ({} app(s)). Nothing was copied or moved: download the bundle and run restore.sh on the target server.
 ",
@@ -1747,9 +1750,12 @@ pub(crate) async fn export_portable_bundle(
     let sids = params.service_id.into_iter().collect::<Vec<_>>();
     let gids = params.group_id.into_iter().collect::<Vec<_>>();
 
-    let (stack_name, _, specs) =
+    let (stack_name, services, specs) =
         resolve_customer_ocd_compose_specs(&state.db, auth.0.sub, scope, &sids, &gids).await?;
-    let bundle = generate_portable_stack_bundle(&stack_name, &specs, true);
+    let bundle = match super::ocd_moves::files(&state, auth.0.sub, &stack_name, &services).await? {
+        Some(files) => files,
+        None => generate_portable_stack_bundle(&stack_name, &specs, true),
+    };
     Ok(Json(bundle))
 }
 

@@ -287,7 +287,10 @@ pub fn build_router(state: AppState) -> Router {
     let server_backups = storefront::server_backups::public_routes()
         .layer(axum::middleware::from_fn(rate_limit_middleware))
         .layer(axum::extract::Extension(RateLimiter::new(60, 60)));
-    let mut app = router.merge(ticket_download_router).nest("/api/b", server_backups).nest("/api/s", shared_files).nest("/api/oauth", oauth::routes()).merge(oauth::metadata_routes());
+    let moves = storefront::ocd_moves::public_routes()
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(RateLimiter::new(120, 60)));
+    let mut app = router.merge(ticket_download_router).nest("/api/m", moves).nest("/api/b", server_backups).nest("/api/s", shared_files).nest("/api/oauth", oauth::routes()).merge(oauth::metadata_routes());
 
     for public_dir in ["blog", "media", "avatars", "products"] {
         let dir_path = uploads_path.join(public_dir);
