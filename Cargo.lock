@@ -5549,6 +5549,7 @@ dependencies = [
  "uuid",
  "vaultscope-common",
  "vaultscope-db",
+ "x509-cert",
 ]
 
 [[package]]

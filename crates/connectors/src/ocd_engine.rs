@@ -1985,7 +1985,7 @@ impl OcdEngine {
         // 1. Check TXT record on `_vaultscope-challenge.<domain>`
         if let Ok(resp) = self
             .client
-            .get("https://cloudflare-dns.com/dns-query")
+            .get(crate::domain_check::dns_url())
             .query(&[("name", verification_record_name), ("type", "TXT")])
             .header("Accept", "application/dns-json")
             .send()
@@ -2014,7 +2014,7 @@ impl OcdEngine {
         for qtype in ["CNAME", "A"] {
             if let Ok(resp) = self
                 .client
-                .get("https://cloudflare-dns.com/dns-query")
+                .get(crate::domain_check::dns_url())
                 .query(&[("name", domain), ("type", qtype)])
                 .header("Accept", "application/dns-json")
                 .send()

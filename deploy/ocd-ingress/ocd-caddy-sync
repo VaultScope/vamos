@@ -33,6 +33,15 @@ fi
 #   <fqdn> {
 #       reverse_proxy 176.9.0.167:<port>
 #   }
+# or, for an app behind a password,
+#   <fqdn> {
+#       basic_auth {
+#           <name> <bcrypt hash>
+#       }
+#       reverse_proxy 176.9.0.167:<port> {
+#           header_up -Authorization
+#       }
+#   }
 if ! awk -v ip="$UPSTREAM_IP" -v panel="$PANEL_HOST" '
   BEGIN { state = 0; n = 0; bad = 0 }
   function fail(msg) { print "Rejected line " NR ": " msg > "/dev/stderr"; bad = 1; exit 1 }
@@ -48,10 +57,28 @@ if ! awk -v ip="$UPSTREAM_IP" -v panel="$PANEL_HOST" '
       seen[host] = 1
       state = 1; next
     }
-    if (state == 1) {
-      if ($0 !~ ("^    reverse_proxy " ip ":[0-9]+$")) fail("expected reverse_proxy " ip ":<port>")
+    # state 1: basic_auth or reverse_proxy, 3 and 4: inside basic_auth, 5: reverse_proxy after it
+    if (state == 1 && $0 == "    basic_auth {") { state = 3; next }
+    if (state == 3) {
+      if ($0 !~ /^        [A-Za-z0-9][A-Za-z0-9._-]* [$]2[aby][$][0-9][0-9][$][A-Za-z0-9.\/]+$/ || length($1) > 32 || length($2) != 60) fail("expected \"<name> <bcrypt hash>\"")
+      state = 4; next
+    }
+    if (state == 4) {
+      if ($0 != "    }") fail("expected \"    }\"")
+      state = 5; next
+    }
+    if (state == 1 || state == 5) {
+      if ($0 !~ ("^    reverse_proxy " ip ":[0-9]+" (state == 5 ? " \\{" : "") "$")) fail("expected reverse_proxy " ip ":<port>")
       split($2, hp, ":"); port = hp[2] + 0
       if (port < 1024 || port > 65535 || port == 2019 || port == 2022 || port == 8080 || port == 9000) fail("port " port " not allowed")
+      state = (state == 5 ? 6 : 2); next
+    }
+    if (state == 6) {
+      if ($0 != "        header_up -Authorization") fail("expected header_up -Authorization")
+      state = 7; next
+    }
+    if (state == 7) {
+      if ($0 != "    }") fail("expected \"    }\"")
       state = 2; next
     }
     if (state == 2) {

@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod domain_check;
 pub mod egg_env;
 pub mod firewall;
 pub mod hetzner_cloud;

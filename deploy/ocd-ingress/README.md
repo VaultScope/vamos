@@ -19,8 +19,25 @@ The OCD node can't reach the API, so VaultScope-APP pushes the list:
   }
   ```
 
+  or, for an app that a customer put a password in front of (`basic_auth` needs Caddy 2.8 or newer),
+
+  ```
+  <domain> {
+      basic_auth {
+          <name> <bcrypt hash>
+      }
+      reverse_proxy 176.9.0.167:<port> {
+          header_up -Authorization
+      }
+  }
+  ```
+
   (no panel hostname, no ports below 1024 or of the panel/Wings), validates the full Caddy config,
   reloads Caddy and rolls back on any error. `ocd-caddy-sync --check < file` only validates.
+
+**Order when this changes:** first `ocd-caddy-sync` on OCD, then `ocd-ingress-push` on APP. The
+latter asks with `logins=true`. Until it does, the API leaves apps with a password out of the list,
+and the dashboard offers no passwords.
 
 Install on APP: copy `ocd-ingress-push` to `/usr/local/sbin/` (755), the units to
 `/etc/systemd/system/`, then `systemctl daemon-reload && systemctl enable --now ocd-ingress-push.timer`.

@@ -221,7 +221,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::Deny;
     }
     // Who else gets at a server is up to a person, and so is what others did there.
-    if starts(sub, "/ocd/shared") || (sub.starts_with("/ocd/instances/") && (sub.contains("/guests") || sub.ends_with("/panel-activity"))) {
+    if starts(sub, "/ocd/shared") || (sub.starts_with("/ocd/instances/") && (sub.contains("/guests") || sub.ends_with("/panel-activity") || sub.ends_with("/web-login"))) {
         return RouteRule::Deny;
     }
     // Checkout links are completed by a person in the browser.
@@ -516,7 +516,7 @@ mod tests {
             &full
         ));
         assert!(!is_authorized(&Method::GET, "/ocd/instances/1/databases/2/password", &full));
-        for (method, sub) in [(Method::GET, "/ocd/shared"), (Method::POST, "/ocd/shared/1"), (Method::GET, "/ocd/instances/1/guests"), (Method::PUT, "/ocd/instances/1/guests/2"), (Method::GET, "/ocd/instances/1/panel-activity")] {
+        for (method, sub) in [(Method::GET, "/ocd/shared"), (Method::POST, "/ocd/shared/1"), (Method::GET, "/ocd/instances/1/guests"), (Method::PUT, "/ocd/instances/1/guests/2"), (Method::GET, "/ocd/instances/1/panel-activity"), (Method::PUT, "/ocd/instances/1/web-login")] {
             assert!(!is_authorized(&method, sub, &full), "{sub}");
         }
         assert!(is_authorized(&Method::GET, "/ocd/instances/1/databases", &full));
