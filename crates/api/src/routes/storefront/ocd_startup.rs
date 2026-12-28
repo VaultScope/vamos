@@ -12,6 +12,7 @@ use uuid::Uuid;
 use vaultscope_connectors::ocd_engine::PelicanServerAttributes;
 
 use super::ocd_backups::managed_server;
+use super::ocd_variables::LOAD;
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
@@ -23,7 +24,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct Startup {
-    /// As the panel has it, with placeholders such as `{{SERVER_MEMORY}}`. Empty for databases, whose command holds a password.
+    /// As the panel has it, with placeholders such as `{{SERVER_MEMORY}}`, without the part that loads the customer's own variables. Empty for databases, whose command holds a password.
     command: Option<String>,
     /// The image it runs in.
     image: Option<String>,
@@ -62,8 +63,20 @@ fn choices(egg: &Value, now: Option<&str>) -> Vec<Runtime> {
     all
 }
 
-fn container<'a>(server: &'a PelicanServerAttributes, key: &str) -> Option<&'a str> {
+pub(super) fn container<'a>(server: &'a PelicanServerAttributes, key: &str) -> Option<&'a str> {
     server.container.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+/// The settings of the app as the panel has them. A change of the start has to send them along.
+pub(super) fn environment(server: &PelicanServerAttributes) -> BTreeMap<String, String> {
+    server
+        .container
+        .get("environment")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect()
 }
 
 /// How it starts, and what it can be switched to.
@@ -80,7 +93,7 @@ pub(crate) async fn get_instance_startup(auth: AuthCustomer, State(state): State
     let now = engine.get_server(server).await?;
     let image = container(&now, "image").map(str::to_string);
     let kind = kind(&state, srv.ocd_template_slug.as_deref()).await?;
-    let command = container(&now, "startup_command").filter(|_| kind != Kind::Database).map(str::to_string);
+    let command = container(&now, "startup_command").filter(|_| kind != Kind::Database).map(|c| c.strip_prefix(LOAD).unwrap_or(c).to_string());
     let choices = match kind {
         Kind::Runtime => choices(&engine.get_egg_raw_with_variables(now.egg).await?, image.as_deref()),
         _ => vec![],
@@ -137,15 +150,7 @@ pub(crate) async fn change_instance_runtime(
     if container(&now, "image") == Some(chosen.image.as_str()) {
         return Ok(Json(serde_json::json!({ "ok": true, "restarting": false })));
     }
-    let env: BTreeMap<String, String> = now
-        .container
-        .get("environment")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect();
-    engine.update_server_startup(server, None, &env, now.egg, Some(&chosen.image)).await?;
+    engine.update_server_startup(server, None, &environment(&now), now.egg, Some(&chosen.image)).await?;
     by_customer(&state, &auth.0, "services", "runtime_changed", id, format!("Switched \"{}\" to {}", srv.name, chosen.name));
     let restarting = engine.get_wings_server_state(server).await.is_ok_and(|s| s == "running");
     if restarting {

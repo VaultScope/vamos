@@ -98,7 +98,7 @@ pub(crate) struct InstanceFiles {
     unavailable: Option<&'static str>,
 }
 
-fn explain(e: PanelError, what: &str) -> ApiError {
+pub(super) fn explain(e: PanelError, what: &str) -> ApiError {
     match e {
         PanelError::NotConfigured => ApiError::BadRequest("Files aren't available for this server yet.".into()),
         PanelError::Refused => {

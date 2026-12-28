@@ -20,6 +20,7 @@ pub mod ocd_files;
 pub mod ocd_guests;
 pub mod ocd_schedules;
 pub mod ocd_startup;
+pub mod ocd_variables;
 pub mod ocd_addresses;
 pub mod ocd_moves;
 pub mod ocd_updates;
@@ -169,7 +170,7 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/meta", meta::routes())
         .nest("/notices", notices::routes())
         .nest("/sessions", sessions::routes())
-        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()).merge(backup_copies::routes()).merge(ocd_files::routes()).merge(ocd_schedules::routes()).merge(ocd_guests::routes()).merge(ocd_startup::routes()).merge(ocd_addresses::routes()).merge(ocd_updates::routes()).merge(ocd_moves::routes()))
+        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()).merge(backup_copies::routes()).merge(ocd_files::routes()).merge(ocd_schedules::routes()).merge(ocd_guests::routes()).merge(ocd_startup::routes()).merge(ocd_variables::routes()).merge(ocd_addresses::routes()).merge(ocd_updates::routes()).merge(ocd_moves::routes()))
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())
         .nest("/partners", partners::routes())

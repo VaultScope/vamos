@@ -143,7 +143,7 @@ pub fn is_impersonated_route_allowed(
     if sub.starts_with("/services/") && (sub.trim_end_matches('/').ends_with("/storage/files") || sub.contains("/storage/shares")) {
         return false;
     }
-    if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/") || sub.ends_with("/command")) {
+    if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/") || sub.ends_with("/command") || sub.ends_with("/variables")) {
         return false;
     }
     if sub.starts_with("/ocd/instances/") && (sub.ends_with("/password") || sub.ends_with("/reset-password") || sub.ends_with("/download-link")) {
@@ -775,6 +775,8 @@ mod tests {
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/backups/2/download-link"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/backups"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/files"));
+        assert!(!is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/variables"));
+        assert!(!is_impersonated_route_allowed(&Method::PUT, "/api/storefront/ocd/instances/1/variables"));
         assert!(!is_impersonated_route_allowed(&Method::GET, "/api/storefront/ocd/instances/1/files/content"));
         assert!(!is_impersonated_route_allowed(&Method::POST, "/ocd/instances/1/command"));
         assert!(is_impersonated_route_allowed(&Method::GET, "/ocd/instances/1/stats"));
