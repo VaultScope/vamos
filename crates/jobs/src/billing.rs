@@ -736,6 +736,8 @@ impl BillingRunner {
                 .execute(&mut *tx)
                 .await?;
 
+                vaultscope_db::billing::keep_address(&mut *tx, invoice_id).await?;
+
                 let line_item_id = Uuid::now_v7();
                 let desc = format!("Renewal for {}", row.name);
                 sqlx::query(
@@ -1024,6 +1026,7 @@ impl BillingRunner {
             .bind(due_date)
             .execute(&mut *tx)
             .await?;
+            vaultscope_db::billing::keep_address(&mut *tx, invoice_id).await?;
 
             sqlx::query(
                 r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)

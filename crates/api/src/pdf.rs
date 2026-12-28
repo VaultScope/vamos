@@ -46,10 +46,11 @@ pub fn generate_invoice_pdf_with_tax_id(
     content.push_str("0.8 0.8 0.8 RG 0.5 w 45 738 m 300 738 l S\n"); // Thin separator line
 
     // --- Customer Address Block ---
+    // As it was when the invoice was issued. What was missing then is taken from today; a company or
+    // VAT ID that came later doesn't belong on an old invoice.
     let snapshot = invoice.billing_snapshot.as_ref().map(|s| &s.0);
     let bill_company = snapshot
         .map(|s| s.company.as_str())
-        .filter(|v| !v.trim().is_empty())
         .unwrap_or(&customer.company);
     let bill_name = snapshot
         .map(|s| s.name.as_str())
@@ -80,7 +81,6 @@ pub fn generate_invoice_pdf_with_tax_id(
         });
     let bill_vat_id = snapshot
         .map(|s| s.vat_id.as_str())
-        .filter(|v| !v.trim().is_empty())
         .unwrap_or(&customer.vat_id);
 
     content.push_str("0.1 0.1 0.1 rg\n");

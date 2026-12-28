@@ -3497,6 +3497,7 @@ pub(crate) async fn activate_ocd_domain_addon(
         .bind(verified_pi_id.as_deref())
         .execute(&mut *tx)
         .await?;
+        vaultscope_db::billing::keep_address(&mut *tx, invoice_id).await?;
 
         sqlx::query(
             r#"INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)

@@ -393,6 +393,7 @@ pub(crate) async fn update(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound("invoice not found".into()))?;
+    vaultscope_db::billing::keep_address(&mut *tx, id).await?;
 
     tx.commit().await?;
 
@@ -497,6 +498,7 @@ pub(crate) async fn send(
     .fetch_optional(&state.db)
     .await?
     .ok_or(ApiError::NotFound("draft invoice not found".into()))?;
+    vaultscope_db::billing::keep_address(&state.db, id).await?;
 
     let _ = dispatch_invoice_email(&state, &invoice).await;
 

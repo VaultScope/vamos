@@ -2012,6 +2012,8 @@ pub(crate) async fn place_order(
             }
         })?;
 
+        vaultscope_db::billing::keep_address(&mut *tx, invoice_id).await?;
+
         let lines = crate::order_forms::invoice_lines(&product.name, plan_recurring, plan_setup, rs_quote.as_ref(), &extras);
         for (i, (description, total)) in lines.into_iter().enumerate() {
             sqlx::query(

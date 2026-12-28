@@ -924,6 +924,7 @@ async fn extra_invoice(
     .bind(format!("Options for {name}"))
     .execute(&mut **tx)
     .await?;
+    vaultscope_db::billing::keep_address(&mut **tx, id).await?;
     for (i, a) in said.iter().filter(|a| a.total() > Decimal::ZERO).enumerate() {
         sqlx::query(
             "INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, service_id, sort_order)

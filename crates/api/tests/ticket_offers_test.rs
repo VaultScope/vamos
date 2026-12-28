@@ -186,3 +186,38 @@ async fn questions_cost_nothing_and_offers_end() {
     assert_eq!(send(&app, &raw, "GET", &format!("/api/storefront/tickets/{ticket}"), None).await.0, StatusCode::OK);
     assert_eq!(send(&app, &raw, "POST", &format!("/api/storefront/tickets/{ticket}/offers/{}", made[1]), Some(json!({ "accept": false }))).await.0, StatusCode::FORBIDDEN);
 }
+
+/// The address lines of an invoice's PDF.
+async fn pdf(app: &Router, token: &str, invoice: &str) -> String {
+    let request = Request::builder().uri(format!("/api/storefront/invoices/{invoice}/pdf")).header(header::AUTHORIZATION, format!("Bearer {token}")).body(Body::empty()).unwrap();
+    let answer = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    String::from_utf8_lossy(&to_bytes(answer.into_body(), 8 << 20).await.unwrap()).into_owned()
+}
+
+#[tokio::test]
+async fn an_invoice_keeps_the_address_it_was_issued_with() {
+    let state = common::test_app_state().await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let boss = staff(&state, &["*"]).await;
+    let (id, me, _) = customer(&state).await;
+    let lives = |street: &'static str, company: &'static str| {
+        sqlx::query("UPDATE customers SET address = $2, company = $3, postal_code = '10115', city = 'Berlin', country = 'Germany' WHERE id = $1").bind(id).bind(street).bind(company).execute(&state.db)
+    };
+    lives("First Street 1", "").await.unwrap();
+    let new = json!({ "customer_id": id, "due_date": "2030-01-01", "tax_rate": "0", "line_items": [{ "description": "Setup", "quantity": 1, "unit_price": "10.00" }] });
+    let (status, draft) = send(&app, &boss, "POST", "/api/admin/invoices", Some(new)).await;
+    assert_eq!(status, StatusCode::OK, "{draft}");
+    let invoice = draft["id"].as_str().unwrap();
+
+    // A draft follows the customer, an issued invoice doesn't.
+    lives("Second Street 2", "").await.unwrap();
+    assert_eq!(send(&app, &boss, "POST", &format!("/api/admin/invoices/{invoice}/send"), None).await.0, StatusCode::OK);
+    lives("Third Street 3", "Later GmbH").await.unwrap();
+    let text = pdf(&app, &me, invoice).await;
+    assert!(text.contains("Second Street 2") && !text.contains("Third Street") && !text.contains("Later GmbH"), "{text}");
+
+    // What was missing then is filled in from today.
+    sqlx::query("UPDATE invoices SET billing_snapshot = billing_snapshot || '{\"address_line1\": \"\"}' WHERE id = $1::uuid").bind(invoice).execute(&state.db).await.unwrap();
+    assert!(pdf(&app, &me, invoice).await.contains("Third Street 3"));
+}

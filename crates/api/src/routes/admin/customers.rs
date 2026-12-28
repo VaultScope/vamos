@@ -1038,6 +1038,7 @@ pub(crate) async fn delete_customer(
     .bind(id)
     .execute(&mut *tx)
     .await?;
+    vaultscope_db::billing::keep_addresses_of(&mut *tx, id).await?;
     sqlx::query(
         "UPDATE invoices SET customer_id = NULL, updated_at = now() WHERE customer_id = $1 AND status <> 'draft'::invoice_status"
     )

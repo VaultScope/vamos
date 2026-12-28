@@ -164,6 +164,7 @@ async fn bill(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, customer: Uuid, of
     .bind(format!("Agreed in ticket {ticket}"))
     .execute(&mut **tx)
     .await?;
+    vaultscope_db::billing::keep_address(&mut **tx, id).await?;
     sqlx::query("INSERT INTO invoice_line_items (id, invoice_id, description, quantity, unit_price, total, sort_order) VALUES ($1, $2, $3, 1, $4, $4, 0)")
         .bind(Uuid::now_v7())
         .bind(id)
