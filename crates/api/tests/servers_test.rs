@@ -818,6 +818,72 @@ async fn a_storage_shows_its_use_and_opens_with_keys() {
     assert_eq!(send(&app, &tok, "GET", &path(vps, "storage"), None).await.0, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn saved_keys_and_scripts_belong_to_one_customer() {
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    const KEYS: &str = "/api/storefront/ssh-keys";
+    const SCRIPTS: &str = "/api/storefront/scripts";
+    let (state, app) = app().await;
+    let (me, tok) = customer(&state).await;
+    let (_, other) = customer(&state).await;
+
+    // Left out, the name is what stands behind the key.
+    let (status, key) = send(&app, &tok, "POST", KEYS, Some(json!({ "public_key": format!("{KEY} robin@laptop") }))).await;
+    assert_eq!((status, &key["name"]), (StatusCode::OK, &json!("robin@laptop")), "{key}");
+    for (body, why) in [
+        (json!({ "public_key": KEY, "name": "again" }), "already"),
+        (json!({ "public_key": "-----BEGIN OPENSSH PRIVATE KEY-----" }), "private key"),
+        (json!({ "public_key": "hello" }), "public SSH key"),
+    ] {
+        let (status, no) = send(&app, &tok, "POST", KEYS, Some(body)).await;
+        assert_eq!((status, no["error"].as_str().unwrap().contains(why)), (StatusCode::BAD_REQUEST, true), "{no}");
+    }
+    let one = format!("{KEYS}/{}", key["id"].as_str().unwrap());
+    assert_eq!(send(&app, &tok, "PUT", &one, Some(json!({ "name": "Laptop" }))).await.0, StatusCode::OK);
+    let (_, list) = send(&app, &tok, "GET", KEYS, None).await;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["name"]), (1, &json!("Laptop")));
+
+    let script = json!({ "name": "Docker", "content": "#cloud-config\npackages: [docker.io]\npassword: hunter2" });
+    let (status, saved) = send(&app, &tok, "POST", SCRIPTS, Some(script.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let stored: String = sqlx::query_scalar("SELECT content FROM customer_scripts WHERE customer_id = $1").bind(me).fetch_one(&state.db).await.unwrap();
+    assert!(stored.starts_with("enc:v1:"));
+    assert!(send(&app, &tok, "GET", SCRIPTS, None).await.1[0]["content"].as_str().unwrap().contains("hunter2"));
+    assert_eq!(send(&app, &tok, "POST", SCRIPTS, Some(json!({ "name": "x", "content": "packages: []" }))).await.0, StatusCode::BAD_REQUEST);
+    let two = format!("{SCRIPTS}/{}", saved["id"].as_str().unwrap());
+
+    // Nobody else finds them, and nobody else's key opens a rescue system.
+    for (path, change) in [(&one, json!({ "name": "Mine" })), (&two, script)] {
+        assert_eq!(send(&app, &other, "PUT", path, Some(change)).await.0, StatusCode::NOT_FOUND);
+        assert_eq!(send(&app, &other, "DELETE", path, None).await.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(send(&app, &other, "GET", KEYS, None).await.1, json!([]));
+    add_cloud_server("770001", json!({}));
+    let (them, theirs) = customer(&state).await;
+    let vps = service(&state, them, "hetzner_cloud", "770001").await;
+    assert_eq!(send(&app, &theirs, "POST", &path(vps, "server/rescue"), Some(json!({ "ssh_key_ids": [key["id"]] }))).await.0, StatusCode::NOT_FOUND);
+    assert!(!asked("770001").iter().any(|(line, _)| line.contains("rescue")));
+
+    // An API key reads the public keys at most. Our support doesn't read what a script says.
+    let raw = format!("vs_live_{}", Uuid::new_v4().simple());
+    sqlx::query("INSERT INTO customer_api_keys (customer_id, name, key_prefix, key_hash, scopes, channels) VALUES ($1, 'all', $2, $3, ARRAY['full'], ARRAY['api'])")
+        .bind(me)
+        .bind(&raw[..16])
+        .bind(vaultscope_api::auth::hash_api_key(&raw))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(send(&app, &raw, "GET", KEYS, None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &raw, "DELETE", &one, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, &raw, "GET", SCRIPTS, None).await.0, StatusCode::FORBIDDEN);
+    let support = token(&state, me, "srv@test.local", false, Some("impersonate:1"));
+    assert_eq!(send(&app, &support, "GET", SCRIPTS, None).await.1[0]["content"], json!(""));
+
+    assert_eq!(send(&app, &tok, "DELETE", &one, None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "DELETE", &two, None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "GET", KEYS, None).await.1, json!([]));
+}
+
 struct OnlyRobot;
 
 #[async_trait::async_trait]

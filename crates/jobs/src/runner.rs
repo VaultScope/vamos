@@ -81,6 +81,7 @@ pub fn scrub_request_payload_secrets(payload: &serde_json::Value) -> serde_json:
         obj.remove("password");
         obj.remove("root_password");
         if let Some(extra) = obj.get_mut("extra").and_then(|v| v.as_object_mut()) {
+            extra.remove("user_data");
             if let Some(cfg) = extra.get_mut("config").and_then(|v| v.as_object_mut()) {
                 if let Some(env_obj) = cfg.get_mut("env").and_then(|v| v.as_object_mut()) {
                     for val in env_obj.values_mut() {
@@ -215,6 +216,19 @@ impl JobRunner {
     }
 }
 
+/// The job with the start script of a new server in plain text, if it has one. In the database it stays encrypted.
+fn with_open_script(job: &Job, key: Option<&[u8; 32]>) -> Result<Option<Job>, vaultscope_connectors::ConnectorError> {
+    let Some(sealed) = job.request_payload.as_ref().and_then(|p| p.pointer("/extra/user_data")).and_then(|v| v.as_str()) else { return Ok(None) };
+    let script = key
+        .and_then(|key| vaultscope_common::crypto::decrypt_secret_string(key, sealed).ok())
+        .ok_or_else(|| vaultscope_connectors::ConnectorError::Api("the start script can't be decrypted".into()))?;
+    let mut opened = job.clone();
+    if let Some(payload) = opened.request_payload.as_mut() {
+        payload["extra"]["user_data"] = script.into();
+    }
+    Ok(Some(opened))
+}
+
 async fn execute_and_persist_job(
     pool: PgPool,
     connectors: Arc<dyn ConnectorRegistry>,
@@ -222,7 +236,11 @@ async fn execute_and_persist_job(
     encryption_key: Option<[u8; 32]>,
     job: Job,
 ) {
-    let result = tasks::execute(&job, &connectors).await;
+    let result = match with_open_script(&job, encryption_key.as_ref()) {
+        Ok(Some(opened)) => tasks::execute(&opened, &connectors).await,
+        Ok(None) => tasks::execute(&job, &connectors).await,
+        Err(e) => Err(e),
+    };
 
     match result {
         Ok(response) => {
@@ -616,6 +634,7 @@ mod tests {
             "hostname": "app-1",
             "password": "top-secret-password",
             "extra": {
+                "user_data": "enc:v1:00",
                 "config": {
                     "api_token": "tok_123",
                     "env": {
@@ -631,6 +650,7 @@ mod tests {
         assert_eq!(scrubbed["extra"]["config"]["env"]["DB_PASSWORD"], "[REDACTED]");
         assert_eq!(scrubbed["extra"]["config"]["env"]["PUBLIC_MODE"], "[REDACTED]");
         assert_eq!(scrubbed["hostname"], "app-1");
+        assert!(scrubbed["extra"].get("user_data").is_none());
     }
 }
 

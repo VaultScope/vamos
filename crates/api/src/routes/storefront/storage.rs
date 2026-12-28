@@ -4,10 +4,8 @@ use axum::extract::{Path, State};
 use axum::http::header;
 use axum::response::IntoResponse;
 use axum::Json;
-use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
@@ -16,6 +14,7 @@ use vaultscope_connectors::ConnectorError;
 use vaultscope_db::models::{Service, ServiceStatus};
 
 use super::services::get_service_provider;
+use super::ssh_keys;
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
@@ -61,40 +60,12 @@ pub(crate) struct StorageView {
     unavailable: Option<&'static str>,
 }
 
-/// Reads one line in the format of `~/.ssh/authorized_keys`, without options in front of the key.
 fn read_key(line: &str) -> Option<StorageKey> {
-    const KINDS: [&str; 7] = [
-        "ssh-ed25519",
-        "ssh-rsa",
-        "ecdsa-sha2-nistp256",
-        "ecdsa-sha2-nistp384",
-        "ecdsa-sha2-nistp521",
-        "sk-ssh-ed25519@openssh.com",
-        "sk-ecdsa-sha2-nistp256@openssh.com",
-    ];
-    let mut parts = line.trim().splitn(3, char::is_whitespace);
-    let (kind, body) = (parts.next()?, parts.next()?);
-    if !KINDS.contains(&kind) || body.len() > 4096 {
-        return None;
-    }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(body).ok()?;
-    // The kind stands inside the key once more, with its length in front.
-    let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
-    if bytes.get(4..4 + length)? != kind.as_bytes() || bytes.len() < 4 + length + 32 {
-        return None;
-    }
-    let comment: String = parts.next().unwrap_or("").chars().filter(|c| !c.is_control()).take(100).collect();
-    let comment = Some(comment.trim().to_string()).filter(|c| !c.is_empty());
-    let digest = base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&bytes));
-    Some(StorageKey {
-        key: match &comment {
-            Some(c) => format!("{kind} {body} {c}"),
-            None => format!("{kind} {body}"),
-        },
-        kind: kind.to_string(),
-        comment,
-        fingerprint: format!("SHA256:{digest}"),
-    })
+    ssh_keys::read_key(line).map(shown)
+}
+
+fn shown(key: ssh_keys::PublicKey) -> StorageKey {
+    StorageKey { key: key.line, kind: key.kind, comment: key.comment, fingerprint: key.fingerprint }
 }
 
 fn view(service: &Service, usage: Result<StorageUse, &'static str>) -> StorageView {
@@ -238,16 +209,9 @@ pub(crate) async fn set_storage_keys(
     Path(id): Path<Uuid>,
     Json(payload): Json<StorageKeys>,
 ) -> Result<Json<StorageView>, ApiError> {
-    if payload.keys.iter().any(|k| k.contains("PRIVATE KEY")) {
-        return Err(ApiError::BadRequest(
-            "That is a private key, which should never leave your computer. Paste the public one: the file that ends in .pub.".into(),
-        ));
-    }
     let mut keys: Vec<StorageKey> = Vec::new();
     for line in &payload.keys {
-        let key = read_key(line).ok_or_else(|| {
-            ApiError::BadRequest("That isn't a public SSH key. It is one line that begins with ssh-ed25519 or ssh-rsa.".into())
-        })?;
+        let key = shown(ssh_keys::pasted_key(line)?);
         if keys.iter().any(|k| k.fingerprint == key.fingerprint) {
             continue;
         }

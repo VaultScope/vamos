@@ -531,11 +531,7 @@ pub(crate) async fn create_payment_intent(
         product.price + product.setup_fee
     } + extras.recurring + extras.once;
 
-    let stripe_secret = state
-        .config
-        .stripe_secret_key
-        .as_deref()
-        .ok_or(ApiError::Internal("Stripe not configured".into()))?;
+    let stripe_secret = state.config.stripe_secret_key.as_deref();
 
     // Coupon: checked now to price the payment, then reserved (locked) once the payment exists.
     let promo = payload
@@ -552,7 +548,9 @@ pub(crate) async fn create_payment_intent(
     };
     let coupon_ev = if let Some(ref code) = promo {
         crate::coupons::check_rate(auth.0.sub)?;
-        release_open_reservations(&state, stripe_secret, auth.0.sub, code).await;
+        if let Some(secret) = stripe_secret {
+            release_open_reservations(&state, secret, auth.0.sub, code).await;
+        }
         let mut conn = state.db.acquire().await?;
         Some(crate::coupons::evaluate(&mut conn, code, auth.0.sub, &coupon_target, false).await?)
     } else {
@@ -564,6 +562,7 @@ pub(crate) async fn create_payment_intent(
         // Nothing to pay: the order is placed directly with the code.
         return Ok(Json(json!({ "client_secret": null, "payment_intent_id": null, "free": true })));
     }
+    let stripe_secret = stripe_secret.ok_or(ApiError::Internal("Stripe not configured".into()))?;
 
     let (_, _, _, total_cents) =
         compute_order_totals_with_rate(charged_net, tax_policy.rate_percent);
@@ -854,6 +853,9 @@ pub(crate) struct PlaceOrder {
     promo_code: Option<String>,
     #[serde(default)]
     order_notes: Option<String>,
+    /// A saved start script (`GET /scripts`). A new VPS runs it when it starts for the first time.
+    #[serde(default)]
+    script_id: Option<Uuid>,
     /// Campaign that brought the customer (sent only with analytics consent).
     #[serde(default)]
     attribution: Option<crate::analytics::Attribution>,
@@ -1034,6 +1036,20 @@ pub(crate) async fn place_order(
             ));
         }
     }
+
+    let script = match payload.script_id {
+        Some(_) if product.provider != "hetzner_cloud" => return Err(ApiError::BadRequest("Only a VPS can run a start script.".into())),
+        Some(id) => match super::ssh_keys::chosen_script(&state, auth.0.sub, id).await {
+            Ok(script) => Some(script),
+            // It was deleted while the customer paid. The server is theirs all the same.
+            Err(ApiError::NotFound(_)) if payload.payment_intent_id.is_some() => {
+                tracing::warn!("a paid order goes on without its start script {id}, which is gone");
+                None
+            }
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
 
     let pricing_policy = reliablesite_catalog::load_pricing_policy(&state.db, &state.config).await;
     let tax_policy = reliablesite_catalog::load_tax_policy(&state.db, &state.config).await;
@@ -1477,6 +1493,11 @@ pub(crate) async fn place_order(
             }
         })
     };
+
+    if let Some(script) = script {
+        let sealed = vaultscope_common::crypto::encrypt_secret_string(&state.config.encryption_key_bytes(), &script).map_err(|e| ApiError::Internal(format!("start script: {e}")))?;
+        provision_payload["extra"]["user_data"] = sealed.into();
+    }
 
     // Eggs for the order-time settings check, fetched before the transaction so no network
     // call happens while the product row is locked.

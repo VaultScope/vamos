@@ -498,3 +498,29 @@ async fn a_form_names_hides_and_prices_the_options_of_a_dedicated_server() {
     sqlx::query("DELETE FROM reliablesite_addon_groups WHERE group_id = ANY($1)").bind(vec![n, n + 1]).execute(&pool).await.unwrap();
     sqlx::query("UPDATE products SET hidden = true WHERE id = $1").bind(product).execute(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn a_new_vps_gets_the_start_script_that_was_chosen() {
+    let state = common::test_app_state().await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let pool = state.db.clone();
+    let product = vps(&pool, json!([])).await;
+    let (cust, email) = customer(&pool, "script").await;
+    let (other, their_email) = customer(&pool, "script2").await;
+    let (tok, theirs) = (token(&state, cust, &email, false), token(&state, other, &their_email, false));
+    let (_, saved) = send(&app, &tok, "POST", "/api/storefront/scripts", Some(json!({ "name": "Docker", "content": "#!/bin/bash\necho hunter2" }))).await;
+
+    let code = free_code(&pool).await;
+    let order = |script: &Value| Some(json!({ "product_id": product, "config": { "location": "hel1" }, "promo_code": code, "script_id": script }));
+    let (status, no) = send(&app, &theirs, "POST", "/api/storefront/orders", order(&saved["id"])).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{no}");
+    let (status, body) = send(&app, &tok, "POST", "/api/storefront/orders", order(&saved["id"])).await;
+    assert!(status.is_success(), "{status} {body}");
+    let o = order_of(&pool, cust).await;
+    drop_jobs(&pool, cust).await;
+    // It may hold passwords: only encrypted, and not among the settings of the service.
+    let kept = o.payload["extra"]["user_data"].as_str().unwrap();
+    let key = state.config.encryption_key_bytes();
+    assert_eq!(vaultscope_common::crypto::decrypt_secret_string(&key, kept).unwrap(), "#!/bin/bash\necho hunter2\n");
+    assert!(!format!("{}{}", o.payload, o.config).contains("hunter2"));
+}

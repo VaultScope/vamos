@@ -19,6 +19,7 @@ use vaultscope_db::webhooks::{is_known_event, EventDef, Severity, WebhookMessage
 
 use crate::auth::AuthAdmin;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::ErrorResponse;
 use crate::outbound_webhooks as out;
 use crate::state::AppState;
@@ -424,7 +425,7 @@ pub(crate) async fn test_webhook(
     auth: AuthAdmin,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    body: Option<Json<TestRequest>>,
+    Maybe(body): Maybe<TestRequest>,
 ) -> Result<Json<TestResult>, ApiError> {
     crate::require_permission!(auth, state, "webhooks.manage");
     let row: Option<(String, String, Option<String>, Vec<String>)> =
@@ -434,7 +435,7 @@ pub(crate) async fn test_webhook(
             .await?;
     let (kind, url_encrypted, secret_encrypted, events) = row.ok_or_else(|| ApiError::NotFound("Webhook not found".into()))?;
 
-    let event = match body.and_then(|b| b.0.event) {
+    let event = match body.and_then(|b| b.event) {
         Some(e) if is_known_event(e.trim()) => e.trim().to_string(),
         Some(e) => return Err(ApiError::BadRequest(format!("Unknown event '{e}'"))),
         None => events.first().cloned().unwrap_or_else(|| EVENTS[0].id.to_string()),

@@ -11,10 +11,14 @@ use crate::state::AppState;
 /// `target` is the id of the service if it is about one, so that the dashboard can name and link
 /// it. The dashboard says what happened in its own words; `detail` is for CAMOS.
 pub fn by_customer(state: &AppState, who: &Claims, category: &str, action: &str, target: impl ToString, detail: impl Into<String>) {
+    let detail: String = detail.into();
+    if crate::auth::is_impersonated_session(who) {
+        crate::support::did(state, who, &detail);
+    }
     let pool = state.db.clone();
     let (customer, email) = (who.sub, who.email.clone());
     let (api_key, support) = (crate::auth::api_key_id(who), crate::auth::is_impersonated_session(who));
-    let (category, action, target, detail) = (category.to_string(), action.to_string(), target.to_string(), detail.into());
+    let (category, action, target, detail) = (category.to_string(), action.to_string(), target.to_string(), detail);
     tokio::spawn(async move {
         let stored = sqlx::query(
             "INSERT INTO activity_log (id, actor_id, actor_type, actor_name, category, action, target, detail, api_key_id, by_support)

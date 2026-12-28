@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthAdmin;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::{ErrorResponse, OkMessageResponse};
 use crate::state::AppState;
 use vaultscope_db::models::{Customer, CustomerStatus, Role, Staff};
@@ -454,12 +455,20 @@ pub(crate) async fn update(
     Ok(Json(customer))
 }
 
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub(crate) struct OpenDashboard {
+    /// To change things for the customer. Otherwise the session can only look.
+    #[serde(default)]
+    act: bool,
+}
+
 #[utoipa::path(
     post,
     path = "/{id}/impersonate",
     tag = "Admin Customers",
     security(("bearer_auth" = []), ("csrf_token" = [])),
     params(("id" = Uuid, Path, description = "Customer ID")),
+    request_body = Option<OpenDashboard>,
     responses(
         (status = 200, description = "Short-lived Storefront impersonation session token and URL", body = serde_json::Value),
         (status = 403, description = "Forbidden", body = ErrorResponse),
@@ -470,8 +479,13 @@ pub(crate) async fn impersonate_customer(
     auth: AuthAdmin,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    Maybe(payload): Maybe<OpenDashboard>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::require_permission!(auth, state, "customers.impersonate");
+    let act = payload.is_some_and(|p| p.act);
+    if act {
+        crate::require_permission!(auth, state, "customers.manage");
+    }
 
     let row: Option<(Customer, i64)> = sqlx::query_as::<_, Customer>("SELECT * FROM customers WHERE id = $1")
         .bind(id)
@@ -508,7 +522,7 @@ pub(crate) async fn impersonate_customer(
         iat: now,
         exp: now + 900,
         auth_version: Some(auth_version),
-        jti: Some(format!("impersonate:{}:{}", auth.0.sub, Uuid::now_v7())),
+        jti: Some(crate::support::session_id(auth.0.sub, act)),
     };
 
     let token = crate::auth::jwt::sign(&claims, &state.config.jwt_secret)?;
@@ -572,8 +586,8 @@ pub(crate) async fn impersonate_customer(
         "impersonated".to_string(),
         customer.email.clone(),
         format!(
-            "Staff {} initiated storefront impersonation session for customer {} ({})",
-            auth.0.email, customer.name, customer.email
+            "Staff {} opened the dashboard of customer {} ({}) {}",
+            auth.0.email, customer.name, customer.email, if act { "to act for them" } else { "to look only" }
         ),
     );
 
@@ -1044,6 +1058,7 @@ pub(crate) async fn delete_customer(
         .await?;
 
     // Delete customer
+    let shared = crate::routes::storefront::ocd_guests::memberships(&mut tx, id).await?;
     let res = sqlx::query("DELETE FROM customers WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -1054,6 +1069,7 @@ pub(crate) async fn delete_customer(
     }
 
     tx.commit().await?;
+    crate::routes::storefront::ocd_guests::end_memberships(&state, shared);
 
     if let Some(discord_user) = discord_user {
         let st = state.clone();

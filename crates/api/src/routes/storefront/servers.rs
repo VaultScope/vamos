@@ -25,6 +25,7 @@ use super::services::get_service_provider;
 use crate::activity::by_customer;
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::{ErrorResponse, OkResponse};
 use crate::servers::{self, Kept, Machine};
 use crate::state::AppState;
@@ -737,7 +738,15 @@ pub(crate) async fn set_reverse_dns(
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct ServerLogin {
     username: &'static str,
-    password: String,
+    /// Missing where only the chosen SSH keys open it.
+    password: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub(crate) struct RescueKeys {
+    /// Saved SSH keys that open the rescue system. A dedicated server then has no password for it.
+    #[serde(default)]
+    ssh_key_ids: Vec<Uuid>,
 }
 
 /// Restarts a server into the rescue system, a small Linux that runs from memory. The installed
@@ -748,6 +757,7 @@ pub(crate) struct ServerLogin {
     tag = "Storefront Servers",
     security(("bearer_auth" = []), ("csrf_token" = [])),
     params(("id" = Uuid, Path, description = "Service ID")),
+    request_body = Option<RescueKeys>,
     responses(
         (status = 200, description = "Login of the rescue system. It is shown once.", body = ServerLogin),
         (status = 400, description = "The server is busy or has no rescue system", body = ErrorResponse),
@@ -758,11 +768,14 @@ pub(crate) async fn start_rescue(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    Maybe(payload): Maybe<RescueKeys>,
 ) -> Result<impl IntoResponse, ApiError> {
     let (service, machine) = running_server(&state, &auth, id).await?;
+    let ids = payload.map(|p| p.ssh_key_ids).unwrap_or_default();
+    let keys = super::ssh_keys::chosen_keys(&state, auth.0.sub, &ids).await?;
     let password = match &machine {
-        Machine::Cloud(api) => api.start_rescue(resource(&service)).await,
-        Machine::Robot(api) => api.start_rescue(resource(&service)).await,
+        Machine::Cloud(api) => api.start_rescue(resource(&service), &keys).await.map(Some),
+        Machine::Robot(api) => api.start_rescue(resource(&service), &keys).await,
         Machine::Elsewhere => return Err(only_by_hand()),
     }
     .map_err(|e| explain(e, "rescue system"))?;
@@ -845,7 +858,7 @@ pub(crate) async fn new_root_password(
     servers::store_password(&state, id, &password).await?;
     servers::touched(&service);
     log(&state, &auth, &service, "root_password_changed", format!("Made a new root password for \"{}\"", service.name));
-    Ok(secret(ServerLogin { username: "root", password }))
+    Ok(secret(ServerLogin { username: "root", password: Some(password) }))
 }
 
 #[derive(Debug, Serialize, ToSchema)]

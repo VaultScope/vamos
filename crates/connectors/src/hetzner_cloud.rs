@@ -151,7 +151,7 @@ impl HetznerCloud {
     }
 
     /// A key has to be stored in the project before it can go onto a server. Each is stored once.
-    async fn store_key(&self, public_key: &str) -> ConnectorResult<String> {
+    pub(crate) async fn store_key(&self, public_key: &str) -> ConnectorResult<String> {
         let body = serde_json::json!({
             "name": format!("vs-{}", uuid::Uuid::now_v7().simple()),
             "public_key": public_key,
@@ -224,6 +224,8 @@ struct CreateServerRequest {
     location: String,
     image: String,
     ssh_keys: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_data: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -261,6 +263,7 @@ impl ProvisioningProvider for HetznerCloud {
             location: params.location.clone(),
             image: image_name(&params.image),
             ssh_keys,
+            user_data: params.extra["user_data"].as_str().map(str::to_string),
         };
 
         let resp: CreateServerResponse = self

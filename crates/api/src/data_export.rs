@@ -159,6 +159,10 @@ const QUERIES: &[(&str, &str)] = &[
     ("consents.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.consented_at), '[]') FROM customer_consents c WHERE customer_id = $1"),
     ("marketing_attribution.json", "SELECT COALESCE(jsonb_agg(to_jsonb(a) ORDER BY a.created_at), '[]') FROM analytics_conversions a WHERE customer_id = $1"),
     ("sessions.json", "SELECT COALESCE(jsonb_agg(to_jsonb(s) - 'id' - 'jti' - 'customer_id' - 'auth_version' ORDER BY s.created_at), '[]') FROM customer_sessions s WHERE customer_id = $1"),
+    ("ssh_keys.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'public_key', public_key, 'fingerprint', fingerprint, 'created_at', created_at) ORDER BY created_at), '[]') FROM customer_ssh_keys WHERE customer_id = $1"),
+    // What they say may hold passwords, which this export leaves out.
+    ("start_scripts.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'created_at', created_at, 'updated_at', updated_at) ORDER BY created_at), '[]') FROM customer_scripts WHERE customer_id = $1"),
+    ("shared_access.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('service', s.name, 'service_id', g.service_id, 'yours', s.customer_id = $1, 'email', g.email, 'rights', g.rights, 'invited_at', g.created_at, 'accepted_at', g.accepted_at) ORDER BY g.created_at), '[]') FROM ocd_guests g JOIN services s ON s.id = g.service_id WHERE s.customer_id = $1 OR g.customer_id = $1"),
     ("passkeys.json", "SELECT COALESCE(jsonb_agg(jsonb_build_object('name', name, 'created_at', created_at, 'last_used_at', last_used_at) ORDER BY created_at), '[]') FROM customer_passkeys WHERE customer_id = $1"),
     ("coupon_uses.json", "SELECT COALESCE(jsonb_agg(to_jsonb(r) - 'payment_intent_id' ORDER BY r.created_at), '[]') FROM coupon_redemptions r WHERE customer_id = $1"),
     ("cancellations.json", "SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY c.created_at), '[]') FROM cancellation_requests c WHERE customer_id = $1"),
@@ -189,7 +193,7 @@ const README: &str = "VaultScope data export\n\
 This archive contains the data stored for your VaultScope account, one JSON file per area:\n\
 account, services, orders, invoices (with line items), support tickets (with messages),\n\
 forum posts, billing emails, consents, cancellations, API keys (name and permissions only), OCD domains,\n\
-groups, add-ons, own servers, your Discord link and your account activity.\n\
+groups, add-ons, own servers, shared access, SSH keys, the names of your start scripts, your Discord link and your account activity.\n\
 \n\
 For your safety, fields that hold secrets are left out: passwords, password hashes, tokens,\n\
 API key values, 2FA secrets, licence keys and similar values (also inside service settings\n\

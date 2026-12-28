@@ -757,6 +757,49 @@ async fn files_are_listed_read_saved_and_deleted_by_their_owner_only() {
 }
 
 #[tokio::test]
+async fn support_looks_without_changing_anything_and_camos_keeps_what_it_did() {
+    let state = common::test_app_state().await;
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (me, _) = customer(&state).await;
+    let mail: String = sqlx::query_scalar("SELECT email FROM customers WHERE id = $1").bind(me).fetch_one(&state.db).await.unwrap();
+    let id = service(&state, me, "").await;
+    let camos = staff(&state).await;
+    let open = |body: Option<Value>| {
+        let (app, camos) = (app.clone(), camos.clone());
+        async move {
+            let (status, answer) = send(&app, &camos, "POST", &format!("/api/admin/customers/{me}/impersonate"), body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let code = answer["impersonation_url"].as_str().unwrap().split("code=").nth(1).unwrap().to_string();
+            let (status, session) = send(&app, "", "POST", "/api/auth/impersonate/exchange", Some(json!({ "code": code }))).await;
+            assert_eq!(status, StatusCode::OK, "{session}");
+            session["token"].as_str().unwrap().to_string()
+        }
+    };
+    let (look, act) = (open(None).await, open(Some(json!({ "act": true }))).await);
+    let service = format!("/api/storefront/services/{id}");
+    for token in [&look, &look, &act] {
+        assert_eq!(send(&app, token, "GET", &service, None).await.0, StatusCode::OK);
+    }
+    let rename = Some(json!({ "name": "By support" }));
+    let (status, refused) = send(&app, &look, "PATCH", &service, rename.clone()).await;
+    assert_eq!((status, refused["error"].as_str().unwrap_or_default().contains("only for looking")), (StatusCode::FORBIDDEN, true), "{refused}");
+    assert_eq!(send(&app, &act, "PATCH", &service, rename).await.0, StatusCode::OK);
+
+    let mut kept: Vec<(String, String)> = vec![];
+    for _ in 0..50 {
+        kept = sqlx::query_as("SELECT action, detail FROM activity_log WHERE actor_type = 'staff' AND target = $1 ORDER BY action").bind(&mail).fetch_all(&state.db).await.unwrap();
+        if kept.len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
+    let count = |action: &str| kept.iter().filter(|(a, _)| a == action).count();
+    // Once for each session, however often it was opened.
+    assert_eq!((count("impersonated"), count("support_viewed"), count("support_acted")), (2, 2, 1), "{kept:?}");
+    assert!(kept.iter().any(|(a, d)| a == "support_acted" && d.contains("By support")), "{kept:?}");
+}
+
+#[tokio::test]
 async fn others_help_with_a_server_only_while_they_are_invited() {
     let ident = Uuid::new_v4().simple().to_string()[..8].to_string();
     let state = with_panel(&ident).await;

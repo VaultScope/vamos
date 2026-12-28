@@ -23,6 +23,7 @@ use vaultscope_db::models::ReliableSiteServer;
 
 use crate::auth::AuthAdmin;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::ErrorResponse;
 use crate::reliablesite_catalog;
 use crate::state::AppState;
@@ -543,7 +544,7 @@ pub(crate) async fn sync_provider(
     auth: AuthAdmin,
     State(state): State<AppState>,
     Path(provider): Path<String>,
-    payload: Option<Json<SyncPayload>>,
+    Maybe(payload): Maybe<SyncPayload>,
 ) -> Result<Json<SyncRun>, ApiError> {
     crate::require_permission!(auth, state, "products.manage");
     let provider = known_provider(&provider)?;
@@ -552,7 +553,7 @@ pub(crate) async fn sync_provider(
             "{provider} is not configured on the API server. Set its credentials in the environment and restart."
         )));
     }
-    let data_center = payload.and_then(|p| p.0.data_center);
+    let data_center = payload.and_then(|p| p.data_center);
     let run = run_sync(&state, provider, "manual", Some(auth.0.sub), data_center).await?;
     crate::activity::spawn_record(
         state.db.clone(),

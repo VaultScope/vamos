@@ -26,12 +26,13 @@ pub mod profile;
 pub mod servers;
 pub mod services;
 pub mod sessions;
+pub mod ssh_keys;
 pub mod storage;
 pub mod tickets;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header::AUTHORIZATION, Request};
+use axum::http::{header::AUTHORIZATION, Method, Request};
 use axum::middleware::Next;
 use axum::response::Response;
 use utoipa_axum::router::OpenApiRouter;
@@ -126,6 +127,12 @@ async fn api_key_scope_middleware(
                 {
                     return Err(ApiError::Forbidden);
                 }
+                if crate::support::only_looks(&claims) && !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+                    return Err(ApiError::ForbiddenMsg("This support session is only for looking. Nothing was changed.".into()));
+                }
+                if is_impersonated_session(&claims) {
+                    crate::support::looked_at(&state, &claims, req.method(), req.uri().path());
+                }
             }
         }
     }
@@ -135,6 +142,8 @@ async fn api_key_scope_middleware(
 
 pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
+        .nest("/ssh-keys", ssh_keys::keys())
+        .nest("/scripts", ssh_keys::scripts())
         .nest("/activity", activity::routes())
         .nest("/api-keys", api_keys::routes())
         .nest("/billing", billing::routes())

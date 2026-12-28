@@ -280,8 +280,13 @@ impl HetznerCloud {
 
     /// Restarts it into the rescue system, a small Linux that runs from memory, and returns the
     /// password for `root` there. The next restart after that starts the installed system again.
-    pub async fn start_rescue(&self, resource_id: &str) -> ConnectorResult<String> {
-        let answer = self.act(resource_id, "enable_rescue", &json!({ "type": "linux64" })).await?;
+    /// The keys given open it as well.
+    pub async fn start_rescue(&self, resource_id: &str, keys: &[String]) -> ConnectorResult<String> {
+        let mut ids = Vec::new();
+        for key in keys {
+            ids.extend(self.store_key(&without_comment(key)).await?.parse::<i64>().ok());
+        }
+        let answer = self.act(resource_id, "enable_rescue", &json!({ "type": "linux64", "ssh_keys": ids })).await?;
         let password = text(&answer["root_password"])
             .ok_or_else(|| ConnectorError::Api("no password for the rescue system".into()))?;
         self.finished(&answer).await?;
@@ -350,6 +355,11 @@ impl HetznerCloud {
         let answer = self.act(resource_id, "rebuild", &json!({ "image": snapshot.to_string() })).await?;
         Ok((found, text(&answer["root_password"])))
     }
+}
+
+/// The comment of a key often names a person and their computer. The provider needs neither.
+pub(crate) fn without_comment(key: &str) -> String {
+    key.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -431,6 +441,7 @@ mod tests {
                 l if l.ends_with("/actions/enable_rescue") => {
                     Json(json!({ "root_password": "rescue-pass", "action": { "id": 6, "status": "running" } })).into_response()
                 }
+                "POST /ssh_keys" => Json(json!({ "ssh_key": { "id": 88 } })).into_response(),
                 l if l.starts_with("GET /actions?id=6") => Json(json!({ "actions": [done] })).into_response(),
                 l if l.ends_with("/actions/reset_password") => {
                     Json(json!({ "root_password": "new-pass", "action": done })).into_response()
@@ -468,7 +479,7 @@ mod tests {
     async fn the_rescue_system_is_switched_on_before_the_restart() {
         let seen = Seen::default();
         let api = stand_in(seen.clone()).await;
-        assert_eq!(api.start_rescue("42").await.unwrap(), "rescue-pass");
+        assert_eq!(api.start_rescue("42", &[]).await.unwrap(), "rescue-pass");
         let asked: Vec<String> = seen.lock().unwrap().iter().map(|(line, _)| line.clone()).collect();
         assert_eq!(asked, [
             "POST /servers/42/actions/enable_rescue",
@@ -477,6 +488,17 @@ mod tests {
             "POST /servers/42/actions/reset",
         ]);
         assert_eq!(api.new_root_password("42").await.unwrap(), "new-pass");
+    }
+
+    #[tokio::test]
+    async fn the_rescue_system_knows_the_keys_that_were_chosen() {
+        let seen = Seen::default();
+        let api = stand_in(seen.clone()).await;
+        api.start_rescue("42", &["ssh-ed25519 AAAA robin@laptop".into()]).await.unwrap();
+        let seen = seen.lock().unwrap();
+        // Who owns it is nobody's business but the customer's.
+        assert_eq!((seen[0].0.as_str(), &seen[0].1["public_key"]), ("POST /ssh_keys", &json!("ssh-ed25519 AAAA")));
+        assert_eq!(seen[1], ("POST /servers/42/actions/enable_rescue".to_string(), json!({ "type": "linux64", "ssh_keys": [88] })));
     }
 
     #[tokio::test]

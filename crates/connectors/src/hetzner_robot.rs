@@ -220,20 +220,50 @@ impl HetznerRobot {
 
     /// Restarts it into the rescue system, a small Linux that runs from memory, and returns the
     /// password for `root` there. The next restart after that starts the installed system again.
-    pub async fn start_rescue(&self, resource_id: &str) -> ConnectorResult<String> {
+    /// With keys, only they open it: then there is no password.
+    pub async fn start_rescue(&self, resource_id: &str, keys: &[String]) -> ConnectorResult<Option<String>> {
         let n = Self::number(resource_id)?;
         let path = format!("/boot/{n}/rescue");
-        let mut answer = self.call(Method::GET, &path, &[]).await?;
-        if answer["rescue"]["active"].as_bool() != Some(true) {
-            answer = self.call(Method::POST, &path, &[("os", "linux")]).await?;
+        let mut prints = Vec::new();
+        for key in keys {
+            prints.push(self.store_key(&crate::hetzner_live::without_comment(key)).await?);
         }
-        let password = answer["rescue"]["password"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .ok_or_else(|| ConnectorError::Api("no password for the rescue system".into()))?;
+        let mut answer = self.call(Method::GET, &path, &[]).await?;
+        let mut active = answer["rescue"]["active"].as_bool() == Some(true);
+        if active && !prints.is_empty() {
+            // It was prepared without these keys.
+            self.call(Method::DELETE, &path, &[]).await?;
+            active = false;
+        }
+        if !active {
+            let mut form = vec![("os", "linux")];
+            form.extend(prints.iter().map(|p| ("authorized_key[]", p.as_str())));
+            answer = self.call(Method::POST, &path, &form).await?;
+        }
+        let password = answer["rescue"]["password"].as_str().filter(|p| !p.is_empty()).map(str::to_string);
+        if password.is_none() && prints.is_empty() {
+            return Err(ConnectorError::Api("no password for the rescue system".into()));
+        }
         self.reset(n, "hw").await?;
         Ok(password)
+    }
+
+    /// Robot takes only keys it has stored. Returns the fingerprint it knows this one by.
+    async fn store_key(&self, line: &str) -> ConnectorResult<String> {
+        let print = |key: &Value| key["key"]["fingerprint"].as_str().map(str::to_string);
+        let body = line.split_whitespace().nth(1).unwrap_or_default();
+        let known = match self.call(Method::GET, "/key", &[]).await {
+            Ok(all) => all.as_array().into_iter().flatten().find(|k| k["key"]["data"].as_str().and_then(|d| d.split_whitespace().nth(1)) == Some(body)).and_then(print),
+            // It answers so while none is stored.
+            Err(ConnectorError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(known) = known {
+            return Ok(known);
+        }
+        let name = format!("vs-{}", uuid::Uuid::now_v7().simple());
+        let made = self.call(Method::POST, "/key", &[("name", &name), ("data", line)]).await?;
+        print(&made).ok_or_else(|| ConnectorError::Api("no fingerprint for the SSH key".into()))
     }
 
     /// The next start leads into the installed system again.
@@ -454,6 +484,11 @@ mod tests {
                 "POST /boot/321/rescue os=linux" => {
                     Json(json!({ "rescue": { "active": true, "password": "rescue-pass" } })).into_response()
                 }
+                l if l.starts_with("POST /boot/321/rescue os=linux&authorized_key") => {
+                    Json(json!({ "rescue": { "active": true, "password": null } })).into_response()
+                }
+                "GET /key" => Json(json!([{ "key": { "name": "a", "fingerprint": "aa:01", "data": "ssh-ed25519 KNOWN" } }])).into_response(),
+                l if l.starts_with("POST /key ") => Json(json!({ "key": { "fingerprint": "bb:02" } })).into_response(),
                 "GET /boot/321/linux" => {
                     Json(json!({ "linux": { "dist": ["Debian 12 base", "Ubuntu 24.04 LTS base"], "active": false } })).into_response()
                 }
@@ -480,7 +515,7 @@ mod tests {
     async fn rescue_and_installation_begin_with_a_restart() {
         let seen = Seen::default();
         let api = stand_in(seen.clone()).await;
-        assert_eq!(api.start_rescue("321").await.unwrap(), "rescue-pass");
+        assert_eq!(api.start_rescue("321", &[]).await.unwrap().as_deref(), Some("rescue-pass"));
         assert_eq!(api.install("321", "Debian 12 base").await.unwrap().as_deref(), Some("new-pass"));
         assert_eq!(*seen.lock().unwrap(), [
             "GET /boot/321/rescue",
@@ -489,6 +524,17 @@ mod tests {
             "POST /boot/321/linux dist=Debian+12+base&lang=en",
             "POST /reset/321 type=hw",
         ]);
+    }
+
+    #[tokio::test]
+    async fn with_keys_the_rescue_system_has_no_password() {
+        let seen = Seen::default();
+        let api = stand_in(seen.clone()).await;
+        assert_eq!(api.start_rescue("321", &["ssh-ed25519 KNOWN me@home".into(), "ssh-ed25519 NEW me@work".into()]).await.unwrap(), None);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.iter().filter(|l| l.starts_with("POST /key ")).count(), 1, "{seen:?}");
+        assert!(seen.iter().any(|l| l == "POST /boot/321/rescue os=linux&authorized_key%5B%5D=aa%3A01&authorized_key%5B%5D=bb%3A02"), "{seen:?}");
+        assert!(!seen.iter().any(|l| l.contains("home") || l.contains("work")), "{seen:?}");
     }
 
     #[tokio::test]

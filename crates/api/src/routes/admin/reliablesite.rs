@@ -8,6 +8,7 @@ use vaultscope_db::models::ReliableSiteServer;
 
 use crate::auth::AuthAdmin;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::ErrorResponse;
 use crate::reliablesite_catalog::{
     self, ReliableSiteConfigGroupView, SyncSummary,
@@ -114,12 +115,12 @@ pub(crate) struct SyncInventoryPayload {
 pub(crate) async fn sync_inventory(
     auth: AuthAdmin,
     State(state): State<AppState>,
-    payload: Option<Json<SyncInventoryPayload>>,
+    Maybe(payload): Maybe<SyncInventoryPayload>,
 ) -> Result<Json<SyncSummary>, ApiError> {
     crate::require_permission!(auth, state, "products.manage");
 
     let dc = payload
-        .and_then(|p| p.0.data_center)
+        .and_then(|p| p.data_center)
         .map(|s| s.trim().to_uppercase())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "NL".to_string());

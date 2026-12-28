@@ -270,6 +270,23 @@ pub(crate) async fn remove_instance_guest(auth: AuthCustomer, State(state): Stat
     Ok(Json(OkResponse { ok: true }))
 }
 
+/// The servers of others an account has access to: the service, and the account's user in the panel.
+pub(crate) async fn memberships(db: &mut sqlx::PgConnection, customer: Uuid) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT service_id, panel_user FROM ocd_guests WHERE customer_id = $1 AND panel_user IS NOT NULL").bind(customer).fetch_all(db).await
+}
+
+/// Ends them, once the account is gone. Its panel user would otherwise keep its rights and its keys there.
+pub(crate) fn end_memberships(state: &AppState, all: Vec<(Uuid, String)>) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        for (service, user) in all {
+            if let Err(e) = dismiss(&state, service, &user).await {
+                tracing::error!(%service, panel_user = %user, error = ?e, "could not end the panel access of a deleted account, remove it in the panel");
+            }
+        }
+    });
+}
+
 /// Shuts a guest out of the panel. Also possible while the server is paused; a server that is gone has no guests.
 async fn dismiss(state: &AppState, service: Uuid, user: &str) -> Result<(), ApiError> {
     let resource: Option<String> = sqlx::query_scalar("SELECT provider_resource_id FROM services WHERE id = $1 AND status::text <> 'terminated'")

@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
+use crate::maybe::Maybe;
 use crate::openapi::{ErrorResponse, OkMessageResponse, OkResponse};
 use crate::state::AppState;
 use vaultscope_db::models::{Customer, CustomerBillingEmail, InvoiceBillingSnapshot};
@@ -1214,10 +1215,10 @@ pub(crate) struct DeleteOwnAccountPayload {
 pub(crate) async fn delete_own_account(
     auth: AuthCustomer,
     State(state): State<AppState>,
-    payload: Option<Json<DeleteOwnAccountPayload>>,
+    Maybe(payload): Maybe<DeleteOwnAccountPayload>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let customer_id = auth.0.sub;
-    let password_input = payload.and_then(|p| p.0.password).unwrap_or_default();
+    let password_input = payload.and_then(|p| p.password).unwrap_or_default();
 
     let mut tx = state.db.begin().await?;
 
@@ -1453,6 +1454,7 @@ pub(crate) async fn delete_own_account(
     .await
     .unwrap_or_default();
 
+    let shared = super::ocd_guests::memberships(&mut tx, customer_id).await?;
     sqlx::query("DELETE FROM services WHERE customer_id = $1")
         .bind(customer_id)
         .execute(&mut *tx)
@@ -1463,6 +1465,7 @@ pub(crate) async fn delete_own_account(
         .await?;
 
     tx.commit().await?;
+    super::ocd_guests::end_memberships(&state, shared);
 
     // Discord: clear linked roles, take bot roles away, revoke the token.
     {

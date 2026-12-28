@@ -199,6 +199,10 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
     if starts(sub, "/profile") && !is_read {
         return RouteRule::Deny;
     }
+    // A key on a server lets somebody in, and a script runs there as root.
+    if (starts(sub, "/ssh-keys") && !is_read) || starts(sub, "/scripts") {
+        return RouteRule::Deny;
+    }
     // Secret-revealing or out-of-band access stays interactive-only.
     if reveals_a_login(sub) {
         return RouteRule::Deny;
@@ -256,7 +260,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         if starts(sub, "/tickets") {
             return RouteRule::AnyOf(&["tickets:read"]);
         }
-        if starts(sub, "/profile") || starts(sub, "/api-keys") || starts(sub, "/activity") || starts(sub, "/notices") {
+        if starts(sub, "/profile") || starts(sub, "/ssh-keys") || starts(sub, "/api-keys") || starts(sub, "/activity") || starts(sub, "/notices") {
             return RouteRule::AnyOf(&["account:read"]);
         }
         return RouteRule::Deny;
