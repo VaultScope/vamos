@@ -158,6 +158,153 @@ async fn risky_permissions_need_the_customer_and_not_only_the_session() {
     assert_eq!(send(&app, &session, "POST", &uri, Some(allow(json!({ "code": typed })))).await.0, StatusCode::BAD_REQUEST);
 }
 
+#[tokio::test]
+async fn a_limited_key_reaches_nothing_else() {
+    let (state, app) = app().await;
+    let (id, session, _) = customer(&state).await;
+    let (stranger, _, _) = customer(&state).await;
+    let product = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO products (id, name, category, provider, target, specs, cost, price, setup_fee, stock, user_limit, billing_cycle, hidden)
+         VALUES ($1, $2, 'odp', 'ocd_engine', 'starter', '{}'::jsonb, 1, 2.49, 0, -1, 0, 'monthly', true)",
+    )
+    .bind(product).bind(format!("Reach {}", &product.simple().to_string()[20..])).execute(&state.db).await.unwrap();
+    let group: Uuid = sqlx::query_scalar("INSERT INTO ocd_groups (customer_id, name, slug, network_name, target_type) VALUES ($1, 'Dev stack', $2, 'n', 'managed') RETURNING id")
+        .bind(id).bind(format!("dev-{}", id.simple())).fetch_one(&state.db).await.unwrap();
+    let mut made = Vec::new();
+    for (owner, name, of) in [(id, "single", None), (id, "grouped", Some(group)), (id, "other", None), (stranger, "foreign", None)] {
+        let service = Uuid::now_v7();
+        sqlx::query("INSERT INTO services (id, customer_id, product_id, name, status, provider_resource_id, price, next_due, ocd_template_slug, ocd_group_id) VALUES ($1, $2, $3, $4, 'running', $5, 2.49, now() + interval '20 days', 'pocketbase', $6)")
+            .bind(service).bind(owner).bind(product).bind(name).bind(service.to_string()).bind(of).execute(&state.db).await.unwrap();
+        sqlx::query("INSERT INTO ocd_domains (id, customer_id, service_id, domain, verification_token, verification_record_name, verification_record_value) VALUES ($1, $2, $3, $4, 't', 'n', 'v')")
+            .bind(Uuid::now_v7()).bind(owner).bind(service).bind(format!("{}.vaultscope.dev", service.simple())).execute(&state.db).await.unwrap();
+        made.push(service);
+    }
+    let [single, grouped, other, foreign] = made[..] else { panic!() };
+    let new = |scopes: Value, only: Value| json!({ "name": "limited", "scopes": scopes, "only": only });
+    let keys_at = "/api/storefront/api-keys";
+    for wrong in [
+        new(json!(["services:read"]), json!({ "services": [] })),
+        new(json!(["services:read"]), json!({ "services": [foreign] })),
+        new(json!(["services:read", "billing:read"]), json!({ "services": [single] })),
+        new(json!(["full"]), json!({ "services": [single] })),
+    ] {
+        let (status, body) = send(&app, &session, "POST", keys_at, Some(wrong)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, key) = send(&app, &session, "POST", keys_at, Some(new(json!(["services:read", "services:manage", "ocd:read", "ocd:manage"]), json!({ "services": [single], "groups": [group] })))).await;
+    assert_eq!(status, StatusCode::CREATED, "{key}");
+    let key = text(&key, "token");
+    let names = |list: &Value| { let mut all: Vec<String> = list.as_array().unwrap().iter().map(|s| text(s, "name")).collect(); all.sort(); all };
+
+    assert_eq!(names(&with(&app, &key, SERVICES, None).await.1), ["grouped", "single"]);
+    assert_eq!(with(&app, &key, "/api/storefront/ocd/domains", None).await.1["domains"].as_array().unwrap().len(), 2);
+    assert_eq!(with(&app, &key, "/api/storefront/ocd/glances", None).await.1.as_array().unwrap().len(), 2);
+    assert_eq!(names(&with(&app, &key, "/api/storefront/ocd/groups", None).await.1), ["Dev stack"]);
+    for (service, expected) in [(single, StatusCode::OK), (grouped, StatusCode::OK), (other, StatusCode::FORBIDDEN), (foreign, StatusCode::FORBIDDEN)] {
+        assert_eq!(with(&app, &key, &format!("/api/storefront/services/{service}"), None).await.0, expected);
+    }
+    assert_eq!(send(&app, &key, "PATCH", &format!("/api/storefront/services/{other}"), Some(json!({ "name": "taken" }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, &key, "POST", "/api/storefront/ocd/domains", Some(json!({ "service_id": other, "domain_type": "vaultscope_subdomain", "domain": "taken" }))).await.0, StatusCode::FORBIDDEN);
+    let domain: Uuid = sqlx::query_scalar("SELECT id FROM ocd_domains WHERE service_id = $1").bind(other).fetch_one(&state.db).await.unwrap();
+    assert_eq!(send(&app, &key, "DELETE", &format!("/api/storefront/ocd/domains/{domain}"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, &key, "POST", &format!("/api/storefront/ocd/instances/{single}/assign-group"), Some(json!({ "group_id": null }))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(with(&app, &key, "/api/storefront/ocd/export", None).await.0, StatusCode::FORBIDDEN);
+    let (_, own) = with(&app, &key, "/api/storefront/api-keys/self", None).await;
+    assert_eq!(own["only_services"].as_array().unwrap().len(), 2, "{own}");
+
+    // What leaves the group is out of reach at once, and a deleted group opens nothing.
+    sqlx::query("UPDATE services SET ocd_group_id = NULL WHERE id = $1").bind(grouped).execute(&state.db).await.unwrap();
+    assert_eq!(names(&with(&app, &key, SERVICES, None).await.1), ["single"]);
+    sqlx::query("DELETE FROM ocd_groups WHERE id = $1").bind(group).execute(&state.db).await.unwrap();
+    sqlx::query("UPDATE services SET status = 'terminated' WHERE id = $1").bind(single).execute(&state.db).await.unwrap();
+    let (_, list) = send(&app, &session, "GET", keys_at, None).await;
+    assert_eq!(list[0]["only"], json!([]), "{list}");
+    assert_eq!(with(&app, &key, &format!("/api/storefront/services/{other}"), None).await.0, StatusCode::FORBIDDEN);
+
+    // The same for an app that asks.
+    let (secret, link) = vi_asks(&app, &discord_user()).await;
+    let (status, body) = send(&app, &session, "POST", &format!("{REQUEST}/allow"), Some(json!({ "asked": { "request": link }, "permissions": ["services:read"], "only": { "services": [other] } }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let vi = text(&vi_fetches(&app, &secret).await.1, "access_token");
+    assert_eq!(names(&with(&app, &vi, SERVICES, None).await.1), ["other"]);
+}
+
+#[tokio::test]
+async fn a_key_that_asks_first_waits_for_the_customer() {
+    let (state, app) = app().await;
+    let (id, session, _) = customer(&state).await;
+    let (_, stranger, _) = customer(&state).await;
+    let product = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO products (id, name, category, provider, target, specs, cost, price, setup_fee, stock, user_limit, billing_cycle, hidden)
+         VALUES ($1, $2, 'vps', 'manual', 'x', '{}'::jsonb, 1, 5, 0, -1, 0, 'monthly', true)",
+    )
+    .bind(product).bind(format!("Ask {}", &product.simple().to_string()[20..])).execute(&state.db).await.unwrap();
+    let service = Uuid::now_v7();
+    sqlx::query("INSERT INTO services (id, customer_id, product_id, name, status, provider_resource_id, price, next_due) VALUES ($1, $2, $3, 'web-prod', 'running', '', 5, now() + interval '20 days')")
+        .bind(service).bind(id).bind(product).execute(&state.db).await.unwrap();
+    let make = |ask: bool| json!({ "name": "Claude", "scopes": ["services:read", "services:manage"], "ask_first": ask });
+    let (_, key) = send(&app, &session, "POST", "/api/storefront/api-keys", Some(make(true))).await;
+    let key = text(&key, "token");
+    let cancel = format!("/api/storefront/services/{service}/cancel");
+    let list = "/api/storefront/api-keys/approvals";
+    let answer = |id: &str, what: &str| format!("{list}/{id}/{what}");
+    let cancelled = || async { sqlx::query_scalar::<_, bool>("SELECT cancel_at_period_end FROM services WHERE id = $1").bind(service).fetch_one(&state.db).await.unwrap() };
+
+    let (status, asked) = send(&app, &key, "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await;
+    assert_eq!((status, text(&asked, "code").as_str()), (StatusCode::FORBIDDEN, "approval_required"), "{asked}");
+    let first = text(&asked, "approval_id");
+    assert!(text(&asked, "approval_url").ends_with(&format!("/dashboard/api?approval={first}")));
+    // Asking again is the same question, and nothing has happened.
+    assert_eq!(text(&send(&app, &key, "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await.1, "approval_id"), first);
+    assert!(!cancelled().await);
+    let (_, waiting) = send(&app, &session, "GET", list, None).await;
+    assert_eq!(waiting.as_array().unwrap().len(), 1);
+    assert_eq!((text(&waiting[0], "action"), text(&waiting[0], "service_name"), text(&waiting[0], "key_name")), ("cancel".into(), "web-prod".into(), "Claude".into()));
+
+    // Neither the key itself nor another customer can answer or look.
+    assert_eq!(send(&app, &key, "POST", &answer(&first, "allow"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, &key, "GET", list, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(&app, &stranger, "POST", &answer(&first, "allow"), Some(json!({}))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &stranger, "GET", list, None).await.1, json!([]));
+
+    assert_eq!(send(&app, &session, "POST", &answer(&first, "allow"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &session, "POST", &answer(&first, "refuse"), Some(json!({}))).await.0, StatusCode::NOT_FOUND);
+    // The yes is for this request only, and only once.
+    let (status, other) = send(&app, &key, "POST", &cancel, Some(json!({ "mode": "immediate" }))).await;
+    assert_eq!((status, text(&other, "code").as_str()), (StatusCode::FORBIDDEN, "approval_required"), "{other}");
+    let (_, both) = send(&app, &session, "GET", list, None).await;
+    assert_eq!(text(&both[0], "action"), "cancel_now", "{both}");
+    assert!(!cancelled().await);
+    let (status, body) = send(&app, &key, "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(cancelled().await);
+    let (_, again) = send(&app, &key, "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await;
+    assert_eq!(text(&again, "code"), "approval_required");
+    assert_ne!(text(&again, "approval_id"), first);
+
+    // A yes for something that is then turned down isn't used up.
+    let odd = json!({ "mode": 5 });
+    let (_, asked) = send(&app, &key, "POST", &cancel, Some(odd.clone())).await;
+    assert_eq!(send(&app, &session, "POST", &answer(&text(&asked, "approval_id"), "allow"), Some(json!({}))).await.0, StatusCode::OK);
+    for _ in 0..2 {
+        assert_eq!(send(&app, &key, "POST", &cancel, Some(odd.clone())).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    // A no holds, and the program is told so.
+    assert_eq!(send(&app, &session, "POST", &answer(&text(&again, "approval_id"), "refuse"), Some(json!({}))).await.0, StatusCode::OK);
+    let (status, no) = send(&app, &key, "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(text(&no, "error").contains("refused"), "{no}");
+    assert!(recorded(&state, id, "approval_allowed").await && recorded(&state, id, "approval_refused").await);
+
+    // What has no consequences isn't asked about, and a key without the switch works as before.
+    assert_eq!(send(&app, &key, "POST", &format!("/api/storefront/services/{service}/uncancel"), Some(json!({}))).await.0, StatusCode::OK);
+    let (_, free) = send(&app, &session, "POST", "/api/storefront/api-keys", Some(make(false))).await;
+    assert_eq!(send(&app, &text(&free, "token"), "POST", &cancel, Some(json!({ "mode": "end_of_period" }))).await.0, StatusCode::OK);
+}
+
 /// Vi asks for a member. Returns what it keeps to itself and the code in the member's link.
 async fn vi_asks(app: &Router, user: &str) -> (String, String) {
     let (status, body) = form(app, "/api/oauth/device", &[("client_id", "vi"), ("client_secret", VI), ("scope", "services:read services:power billing:read"), ("user_id", user), ("user_name", "robin_h")]).await;

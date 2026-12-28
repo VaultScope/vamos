@@ -1,6 +1,8 @@
 pub mod confirm;
 pub mod jwt;
+pub mod approval;
 pub mod permissions;
+pub mod reach;
 
 use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
@@ -30,6 +32,22 @@ pub struct AuthenticatedApiKey {
     pub scopes: Vec<String>,
     pub channels: Vec<String>,
     pub expires_at: Option<DateTime<Utc>>,
+    /// Set for a key that counts only for a part of the account.
+    pub reach: Option<reach::Reach>,
+    /// The services that such a key reaches. Filled in once a request has passed the check.
+    pub only: Option<Vec<Uuid>>,
+    /// What has consequences waits for the customer's yes.
+    pub ask_first: bool,
+}
+
+impl AuthenticatedApiKey {
+    /// Whether this service may be in what the key gets to see.
+    pub fn sees(&self, service: Uuid) -> bool {
+        match &self.only {
+            Some(ids) => ids.contains(&service),
+            None => self.reach.is_none(),
+        }
+    }
 }
 
 /// Validates, deduplicates, and canonicalizes requested customer API key permissions
@@ -248,6 +266,9 @@ struct CustomerApiKeyAuthRow {
     key_name: String,
     scopes: Vec<String>,
     channels: Vec<String>,
+    only_services: Option<Vec<Uuid>>,
+    only_groups: Option<Vec<Uuid>>,
+    ask_first: bool,
     status: String,
     lifecycle_state: String,
     auth_version: i64,
@@ -273,6 +294,9 @@ pub async fn verify_customer_api_key_db(
                   k.name AS key_name,
                   k.scopes,
                   k.channels,
+                  k.only_services,
+                  k.only_groups,
+                  k.ask_first,
                   c.status::text AS status,
                   c.lifecycle_state,
                   c.auth_version,
@@ -346,6 +370,10 @@ pub async fn verify_customer_api_key_db(
         scopes: row.scopes,
         channels: row.channels,
         expires_at: row.expires_at,
+        reach: (row.only_services.is_some() || row.only_groups.is_some())
+            .then(|| reach::Reach { services: row.only_services.unwrap_or_default(), groups: row.only_groups.unwrap_or_default() }),
+        only: None,
+        ask_first: row.ask_first,
     })
 }
 

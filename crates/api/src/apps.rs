@@ -402,6 +402,10 @@ pub struct Yes<'a> {
     pub scopes: &'a [String],
     pub days: Option<i64>,
     pub device: Option<&'a str>,
+    /// The only services and groups it counts for.
+    pub only: Option<&'a crate::auth::reach::Reach>,
+    /// Whether it has to ask before it does something with consequences.
+    pub ask_first: bool,
 }
 
 /// The customer's yes. Returns where the browser goes next, if anywhere.
@@ -415,17 +419,21 @@ pub async fn allow(state: &AppState, asked: &Asked, yes: Yes<'_>) -> Result<Opti
         return Err(bad("25 apps are connected, which is the most. Remove one that you no longer use first."));
     }
     let days = yes.days.map(|d| d as i32);
+    let (services, groups) = (yes.only.map(|it| &it.services), yes.only.map(|it| &it.groups));
     match question.way {
         Way::Waiting(id) => {
             // Vi gets a minute more, or a yes in the last second would be lost.
             let done = sqlx::query(
-                "UPDATE app_grants SET state = 'allowed', customer_id = $2, scopes = $3, key_days = $4, expires_at = GREATEST(expires_at, now() + interval '1 minute')
+                "UPDATE app_grants SET state = 'allowed', customer_id = $2, scopes = $3, key_days = $4, only_services = $5, only_groups = $6, ask_first = $7, expires_at = GREATEST(expires_at, now() + interval '1 minute')
                  WHERE id = $1 AND state = 'waiting' AND expires_at > now()",
             )
             .bind(id)
             .bind(yes.customer)
             .bind(yes.scopes)
             .bind(days)
+            .bind(services)
+            .bind(groups)
+            .bind(yes.ask_first)
             .execute(&state.db)
             .await?;
             if done.rows_affected() == 0 {
@@ -436,8 +444,8 @@ pub async fn allow(state: &AppState, asked: &Asked, yes: Yes<'_>) -> Result<Opti
         Way::Back { uri, challenge, state: given } => {
             let code = random();
             sqlx::query(
-                "INSERT INTO app_grants (id, app, app_name, app_device, secret_hash, redirect_uri, code_challenge, state, scopes, key_days, customer_id, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'allowed', $8, $9, $10, now() + make_interval(secs => $11))",
+                "INSERT INTO app_grants (id, app, app_name, app_device, secret_hash, redirect_uri, code_challenge, state, scopes, key_days, customer_id, only_services, only_groups, ask_first, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 'allowed', $8, $9, $10, $11, $12, $13, now() + make_interval(secs => $14))",
             )
             .bind(Uuid::now_v7())
             .bind(&question.app)
@@ -449,6 +457,9 @@ pub async fn allow(state: &AppState, asked: &Asked, yes: Yes<'_>) -> Result<Opti
             .bind(yes.scopes)
             .bind(days)
             .bind(yes.customer)
+            .bind(services)
+            .bind(groups)
+            .bind(yes.ask_first)
             .bind(CODE_SECONDS as f64)
             .execute(&state.db)
             .await?;
@@ -530,6 +541,9 @@ struct Grant {
     state: String,
     scopes: Vec<String>,
     key_days: Option<i32>,
+    only_services: Option<Vec<Uuid>>,
+    only_groups: Option<Vec<Uuid>>,
+    ask_first: bool,
     customer_id: Option<Uuid>,
     key_id: Option<Uuid>,
     polled_at: Option<DateTime<Utc>>,
@@ -618,8 +632,8 @@ async fn connect(tx: &mut Transaction<'_, Postgres>, g: &Grant, secret: &str, ch
     let key = Uuid::now_v7();
     let start: String = secret.chars().take(secret.rfind('_').map_or(0, |at| at + 1) + 8).collect();
     let ends_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "INSERT INTO customer_api_keys (id, customer_id, name, key_prefix, key_hash, scopes, channels, expires_at, app, app_user_id, app_user_name, app_device)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8), $9, $10, $11, $12) RETURNING expires_at",
+        "INSERT INTO customer_api_keys (id, customer_id, name, key_prefix, key_hash, scopes, channels, expires_at, app, app_user_id, app_user_name, app_device, only_services, only_groups, ask_first)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now() + make_interval(days => $8), $9, $10, $11, $12, $13, $14, $15) RETURNING expires_at",
     )
     .bind(key)
     .bind(customer)
@@ -633,6 +647,9 @@ async fn connect(tx: &mut Transaction<'_, Postgres>, g: &Grant, secret: &str, ch
     .bind(&g.app_user_id)
     .bind(&g.app_user_name)
     .bind(&g.app_device)
+    .bind(&g.only_services)
+    .bind(&g.only_groups)
+    .bind(g.ask_first)
     .fetch_one(&mut **tx)
     .await?;
     sqlx::query("UPDATE app_grants SET state = 'used', key_id = $2 WHERE id = $1").bind(g.id).bind(key).execute(&mut **tx).await?;

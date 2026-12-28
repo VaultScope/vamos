@@ -189,7 +189,7 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::Deny;
     }
     // Whether an app may use the account is asked of a person.
-    if starts(sub, "/api-keys/request") {
+    if starts(sub, "/api-keys/request") || starts(sub, "/api-keys/approvals") {
         return RouteRule::Deny;
     }
     // Keys never mint/revoke keys or change account and security settings.

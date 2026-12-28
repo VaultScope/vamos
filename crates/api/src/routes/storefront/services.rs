@@ -21,7 +21,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_mine))
         .routes(routes!(get_one, delete_service, rename_service))
-        .routes(routes!(get_credentials))
+        .routes(routes!(get_credentials, forget_credentials))
         .routes(routes!(list_ports))
         .routes(routes!(power_start))
         .routes(routes!(power_stop))
@@ -96,11 +96,12 @@ pub(crate) async fn list_mine(
     State(state): State<AppState>,
     api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Vec<StorefrontService>>, ApiError> {
-    let services: Vec<Service> =
+    let mut services: Vec<Service> =
         sqlx::query_as("SELECT * FROM services WHERE customer_id = $1 ORDER BY created_at DESC")
             .bind(auth.0.sub)
             .fetch_all(&state.db)
             .await?;
+    services.retain(|s| api_key.as_deref().is_none_or(|key| key.sees(s.id)));
     // Category/provider of each service's product, including hidden or retired products that
     // the public catalog no longer lists, so clients can tell VPS, dedicated, OCD and storage apart.
     let product_ids: Vec<Uuid> = services.iter().map(|s| s.product_id).collect();
@@ -384,6 +385,45 @@ pub(crate) async fn get_credentials(
             password,
         }),
     ))
+}
+
+/// Deletes the stored root password of a server. The server keeps the password; only our copy is gone.
+#[utoipa::path(
+    delete,
+    path = "/{id}/credentials",
+    tag = "Storefront Services",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Service ID")),
+    responses(
+        (status = 200, description = "The stored password is deleted", body = OkResponse),
+        (status = 400, description = "Not a server", body = ErrorResponse),
+        (status = 404, description = "Service not found", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn forget_credentials(auth: AuthCustomer, State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>, ApiError> {
+    let provider: Option<String> = sqlx::query_scalar(
+        "SELECT p.provider FROM services s JOIN products p ON p.id = s.product_id WHERE s.id = $1 AND s.customer_id = $2",
+    )
+    .bind(id)
+    .bind(auth.0.sub)
+    .fetch_optional(&state.db)
+    .await?;
+    // Storage and apps need their password to work; a server doesn't.
+    match provider.as_deref() {
+        None => return Err(ApiError::NotFound("service not found".into())),
+        Some("hetzner_cloud" | "hetzner_robot" | "reliablesite" | "manual") => {}
+        Some(_) => return Err(ApiError::BadRequest("Only the stored password of a server can be deleted.".into())),
+    }
+    sqlx::query(
+        "UPDATE services SET encrypted_password = NULL, updated_at = now(),
+             config = (COALESCE(config, '{}'::jsonb) - 'password' - 'root_password') #- '{raw_response,password}' #- '{raw_response,root_password}'
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&state.db)
+    .await?;
+    by_customer(&state, &auth.0, "security", "credentials_deleted", id, "Deleted the stored password of a server");
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[utoipa::path(
@@ -885,6 +925,8 @@ pub(crate) async fn delete_service(
 
 #[derive(Deserialize, ToSchema)]
 pub(crate) struct CancelServicePayload {
+    /// `immediate` deletes it at once. Everything else, and nothing, ends it with the paid period.
+    #[serde(default)]
     mode: String,
     reason: Option<String>,
     feedback: Option<String>,

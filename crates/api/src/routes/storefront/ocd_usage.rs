@@ -69,6 +69,7 @@ pub(crate) struct Glance {
 pub(crate) async fn list_glances(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Vec<Glance>>, ApiError> {
     type Row = (Uuid, Option<i32>, Option<String>, Option<String>, Option<String>);
     let services: Vec<Row> = sqlx::query_as(
@@ -150,6 +151,7 @@ pub(crate) async fn list_glances(
             })
             .collect();
     glances.extend(vps_glances(&state, auth.0.sub).await?);
+    glances.retain(|g| api_key.as_deref().is_none_or(|key| key.sees(g.service_id)));
     Ok(Json(glances))
 }
 

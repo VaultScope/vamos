@@ -16,6 +16,7 @@ use crate::auth::{
     hash_api_key, is_api_key_session, normalize_api_key_scopes, AuthCustomer,
     AuthenticatedApiKey, CUSTOMER_API_KEY_PREFIX,
 };
+use crate::auth::reach::{self, Reach};
 use crate::auth::confirm::{customer_is_there, is_risky, Proof};
 use crate::error::ApiError;
 use crate::openapi::{DeletedResponse, ErrorResponse};
@@ -36,6 +37,9 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(current_api_key))
         .routes(routes!(app_question))
         .routes(routes!(refuse_app))
+        .routes(routes!(list_approvals))
+        .routes(routes!(allow_approval))
+        .routes(routes!(refuse_approval))
         .routes(routes!(revoke_api_key))
 }
 
@@ -55,6 +59,18 @@ pub(crate) struct ApiKeySummary {
     /// Programs that used the key through the MCP server, the last one first. The names are what
     /// the programs call themselves.
     clients: Vec<KeyClient>,
+    /// The only services and groups it counts for. `null`: the whole account.
+    only: Option<Vec<KeyPlace>>,
+    /// What can't be undone or costs money waits for a yes in the dashboard.
+    ask_first: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+pub(crate) struct KeyPlace {
+    id: Uuid,
+    /// `service` or `group`.
+    kind: String,
+    name: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -94,6 +110,8 @@ struct KeyRow {
     app_user_name: Option<String>,
     app_device: Option<String>,
     clients: sqlx::types::Json<Vec<KeyClient>>,
+    only: Option<sqlx::types::Json<Vec<KeyPlace>>>,
+    ask_first: bool,
 }
 
 impl From<KeyRow> for ApiKeySummary {
@@ -109,6 +127,8 @@ impl From<KeyRow> for ApiKeySummary {
             created_at: k.created_at,
             app: k.app.map(|app| ConnectedApp { kind: kind_of(&app), user_name: k.app_user_name, device: k.app_device, described_by: apps::described_by(&app) }),
             clients: k.clients.0,
+            only: k.only.map(|it| it.0),
+            ask_first: k.ask_first,
         }
     }
 }
@@ -126,6 +146,13 @@ pub(crate) struct CreateApiKeyPayload {
     /// (through the hosted VaultScope MCP server). Omitted = both.
     #[serde(default)]
     channels: Option<Vec<String>>,
+    /// Limits the key to single services and groups. Then it can only get `services:*` and `ocd:*`
+    /// permissions. Omitted = the whole account.
+    #[serde(default)]
+    only: Option<Reach>,
+    /// Whether deleting, cancelling, ordering and paying wait for a yes in the dashboard.
+    #[serde(default)]
+    ask_first: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -156,10 +183,13 @@ pub(crate) async fn list_api_keys(
 ) -> Result<Json<Vec<ApiKeySummary>>, ApiError> {
     // An MCP client whose tokens have all run out can't come back without a new yes, so it is gone.
     let keys = sqlx::query_as::<_, KeyRow>(
-        r#"SELECT k.id, k.name, k.key_prefix, k.scopes, k.channels, k.last_used_at, k.expires_at, k.created_at,
+        r#"SELECT k.id, k.name, k.key_prefix, k.scopes, k.channels, k.last_used_at, k.expires_at, k.created_at, k.ask_first,
                   k.app, k.app_user_name, k.app_device,
                   COALESCE((SELECT jsonb_agg(jsonb_build_object('name', c.name, 'version', c.version, 'last_seen_at', c.last_seen_at) ORDER BY c.last_seen_at DESC)
-                            FROM api_key_clients c WHERE c.key_id = k.id), '[]') AS clients
+                            FROM api_key_clients c WHERE c.key_id = k.id), '[]') AS clients,
+                  CASE WHEN k.only_services IS NOT NULL OR k.only_groups IS NOT NULL THEN COALESCE((SELECT jsonb_agg(to_jsonb(p) ORDER BY p.kind, p.name) FROM (
+                      SELECT g.id, 'group' AS kind, g.name FROM ocd_groups g WHERE g.id = ANY(k.only_groups)
+                      UNION ALL SELECT s.id, 'service', s.name FROM services s WHERE s.id = ANY(k.only_services) AND s.status <> 'terminated'::service_status) p), '[]') END AS only
            FROM customer_api_keys k
            WHERE k.customer_id = $1 AND k.revoked_at IS NULL
              AND (k.app IS NULL OR k.app = 'vi' OR EXISTS (SELECT 1 FROM app_tokens t WHERE t.key_id = k.id AND t.expires_at > now()))
@@ -215,6 +245,7 @@ pub(crate) async fn create_api_key(
 
     let scopes = normalize_api_key_scopes(payload.scopes.as_deref())?;
     let channels = normalize_channels(payload.channels.as_deref())?;
+    let only = reach::accept(&state, auth.0.sub, payload.only, &scopes).await?;
 
     let active_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM customer_api_keys WHERE customer_id = $1 AND app IS NULL AND revoked_at IS NULL",
@@ -238,8 +269,8 @@ pub(crate) async fn create_api_key(
     let key_hash = hash_api_key(&plaintext_token);
 
     let key = sqlx::query_as::<_, CustomerApiKey>(
-        r#"INSERT INTO customer_api_keys (id, customer_id, name, key_prefix, key_hash, scopes, channels, expires_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        r#"INSERT INTO customer_api_keys (id, customer_id, name, key_prefix, key_hash, scopes, channels, expires_at, only_services, only_groups, ask_first)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
            RETURNING id, customer_id, name, key_prefix, key_hash, scopes, channels, last_used_at, expires_at, revoked_at, created_at"#,
     )
     .bind(Uuid::now_v7())
@@ -250,6 +281,9 @@ pub(crate) async fn create_api_key(
     .bind(&scopes)
     .bind(&channels)
     .bind(expires_at)
+    .bind(only.as_ref().map(|it| &it.services))
+    .bind(only.as_ref().map(|it| &it.groups))
+    .bind(payload.ask_first)
     .fetch_one(&state.db)
     .await?;
 
@@ -262,10 +296,11 @@ pub(crate) async fn create_api_key(
         "api_key_created".into(),
         key_prefix.clone(),
         format!(
-            "Created API key '{}' (permissions: {}; channels: {})",
+            "Created API key '{}' (permissions: {}; channels: {}{})",
             trimmed_name,
             key.scopes.join(", "),
-            key.channels.join(", ")
+            key.channels.join(", "),
+            if only.is_some() { "; only for some services" } else { "" }
         ),
     );
 
@@ -358,6 +393,10 @@ pub(crate) struct CurrentApiKeyResponse {
     /// How this request arrived: `api`, `mcp`, or `dashboard` for a browser sign-in.
     via: String,
     expires_at: Option<DateTime<Utc>>,
+    /// The only services this key reaches. `null`: the whole account.
+    only_services: Option<Vec<Uuid>>,
+    /// Deleting, cancelling, ordering and paying wait for a yes in the dashboard.
+    ask_first: bool,
 }
 
 #[utoipa::path(
@@ -391,6 +430,8 @@ pub(crate) async fn current_api_key(
             types: vec!["api".into()],
             via: "dashboard".into(),
             expires_at: None,
+            only_services: None,
+            ask_first: false,
         }));
     };
     Ok(Json(CurrentApiKeyResponse {
@@ -407,7 +448,86 @@ pub(crate) async fn current_api_key(
             "api".into()
         },
         expires_at: k.expires_at,
+        only_services: k.only,
+        ask_first: k.ask_first,
     }))
+}
+
+#[derive(Serialize, ToSchema, sqlx::FromRow)]
+pub(crate) struct Approval {
+    id: Uuid,
+    /// The key or app that wants to do it.
+    key_name: String,
+    /// `cancel`, `delete`, `reinstall`, `order`, `pay`, `delete_domain` and so on.
+    action: String,
+    service_id: Option<Uuid>,
+    service_name: Option<String>,
+    /// What it is about, such as the domain, the invoice or the product. May be empty.
+    subject: String,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/approvals",
+    tag = "Storefront API Keys",
+    security(("bearer_auth" = [])),
+    responses((status = 200, description = "What keys and apps want to do and may not without a yes, the oldest first", body = Vec<Approval>))
+)]
+pub(crate) async fn list_approvals(auth: AuthCustomer, State(state): State<AppState>) -> Result<Json<Vec<Approval>>, ApiError> {
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT a.id, k.name AS key_name, a.action, a.service_id, s.name AS service_name, a.subject, a.created_at, a.expires_at
+             FROM key_approvals a JOIN customer_api_keys k ON k.id = a.key_id LEFT JOIN services s ON s.id = a.service_id
+             WHERE a.customer_id = $1 AND a.state = 'waiting' AND a.expires_at > now() AND k.revoked_at IS NULL
+             ORDER BY a.created_at",
+        )
+        .bind(auth.0.sub)
+        .fetch_all(&state.db)
+        .await?,
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/approvals/{id}/allow",
+    tag = "Storefront API Keys",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Approval ID")),
+    responses(
+        (status = 200, description = "The same request goes through once in the next 15 minutes", body = crate::openapi::OkResponse),
+        (status = 404, description = "It is no longer waiting", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn allow_approval(auth: AuthCustomer, State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>, ApiError> {
+    answer_approval(&auth, &state, id, true).await
+}
+
+#[utoipa::path(
+    post,
+    path = "/approvals/{id}/refuse",
+    tag = "Storefront API Keys",
+    security(("bearer_auth" = []), ("csrf_token" = [])),
+    params(("id" = Uuid, Path, description = "Approval ID")),
+    responses(
+        (status = 200, description = "The request stays refused", body = crate::openapi::OkResponse),
+        (status = 404, description = "It is no longer waiting", body = ErrorResponse)
+    )
+)]
+pub(crate) async fn refuse_approval(auth: AuthCustomer, State(state): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<serde_json::Value>, ApiError> {
+    answer_approval(&auth, &state, id, false).await
+}
+
+async fn answer_approval(auth: &AuthCustomer, state: &AppState, id: Uuid, yes: bool) -> Result<Json<serde_json::Value>, ApiError> {
+    // Only a person may answer, and only the customer.
+    if is_api_key_session(&auth.0) || crate::auth::is_impersonated_session(&auth.0) {
+        return Err(ApiError::Forbidden);
+    }
+    let (name, action) = crate::auth::approval::answer(state, auth.0.sub, id, yes).await?;
+    let (done, word) = if yes { ("approval_allowed", "Allowed") } else { ("approval_refused", "Refused") };
+    activity::by_customer(state, &auth.0, "security", done, &name, format!("{word} a request of {name} ({action})"));
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -480,6 +600,12 @@ pub(crate) struct AllowPayload {
     /// Needed for `services:manage`, `orders:create` and `billing:pay`.
     #[serde(default)]
     confirm: Proof,
+    /// Limits the app to single services and groups. Omitted: the whole account.
+    #[serde(default)]
+    only: Option<Reach>,
+    /// Whether deleting, cancelling, ordering and paying wait for a yes in the dashboard.
+    #[serde(default)]
+    ask_first: bool,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -515,11 +641,12 @@ pub(crate) async fn allow_app(auth: AuthCustomer, State(state): State<AppState>,
     let mut scopes = payload.permissions;
     scopes.sort();
     scopes.dedup();
+    let only = reach::accept(&state, auth.0.sub, payload.only, &scopes).await?;
     if is_risky(&scopes) {
         customer_is_there(&state, auth.0.sub, &payload.confirm).await?;
     }
     let device = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(crate::device::system);
-    let go_to = apps::allow(&state, &payload.asked, apps::Yes { customer: auth.0.sub, scopes: &scopes, days: payload.expires_in_days, device }).await?;
+    let go_to = apps::allow(&state, &payload.asked, apps::Yes { customer: auth.0.sub, scopes: &scopes, days: payload.expires_in_days, device, only: only.as_ref(), ask_first: payload.ask_first }).await?;
     Ok(Json(AppAnswered { go_to }))
 }
 

@@ -68,7 +68,7 @@ async fn api_key_scope_middleware(
         }
     };
 
-    if let Some(v) = verified {
+    if let Some(mut v) = verified {
         let via_mcp = permissions::is_mcp_gateway_request(
             req.headers()
                 .get(permissions::MCP_GATEWAY_HEADER)
@@ -90,6 +90,19 @@ async fn api_key_scope_middleware(
             return Err(ApiError::ForbiddenMsg(
                 "This API key does not have the permission required for this request.".into(),
             ));
+        }
+        if let Some(reach) = &v.reach {
+            v.only = Some(crate::auth::reach::check(&state, v.claims.sub, reach, req.method(), req.uri().path()).await?);
+            req.extensions_mut().insert(v.clone());
+        }
+        let (checked, yes) = crate::auth::approval::check(&state, &v, req).await?;
+        req = checked;
+        if let Some(yes) = yes {
+            let answer = next.run(req).await;
+            if answer.status().is_client_error() {
+                crate::auth::approval::give_back(&state, yes).await;
+            }
+            return Ok(answer);
         }
     } else {
         let session_tok = req

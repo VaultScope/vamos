@@ -788,12 +788,15 @@ pub(crate) async fn list_groups(
             !crate::auth::permissions::expand_grants(&key.scopes).contains("ocd:manage")
         });
 
-    let services: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+    let mut services: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "SELECT id, ocd_group_id FROM services WHERE customer_id = $1 AND status != 'terminated'::service_status",
     )
     .bind(auth.0.sub)
     .fetch_all(&state.db)
     .await?;
+    // A key for some services sees only its own groups.
+    let own = api_key.as_ref().and_then(|key| key.reach.as_ref()).map(|reach| reach.groups.clone());
+    services.retain(|(id, _)| api_key.as_deref().is_none_or(|key| key.sees(*id)));
 
     let nodes: Vec<OcdTargetNode> = sqlx::query_as(
         "SELECT * FROM ocd_target_nodes WHERE customer_id = $1",
@@ -804,6 +807,7 @@ pub(crate) async fn list_groups(
 
     let out = groups
         .into_iter()
+        .filter(|g| own.as_ref().is_none_or(|ids| ids.contains(&g.id)))
         .map(|mut g| {
             if should_redact_env {
                 crate::auth::permissions::redact_ocd_group_shared_env(&mut g.shared_env);
@@ -3036,6 +3040,7 @@ pub(crate) async fn list_ocd_domains(
     auth: AuthCustomer,
     State(state): State<AppState>,
     Query(params): Query<DomainListParams>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
 ) -> Result<Json<Value>, ApiError> {
     let mut all_domains: Vec<OcdDomain> = sqlx::query_as(
         r#"SELECT d.*
@@ -3089,6 +3094,9 @@ pub(crate) async fn list_ocd_domains(
         Some(sid) => all_domains.into_iter().filter(|d| d.service_id == sid).collect(),
         None => all_domains,
     };
+    // The contract is about the whole account, and none of the business of a key for some services.
+    let (addon, partner_grant) = if api_key.as_deref().is_some_and(|key| key.reach.is_some()) { (None, None) } else { (addon, partner_grant) };
+    let filtered_domains: Vec<OcdDomain> = filtered_domains.into_iter().filter(|d| api_key.as_deref().is_none_or(|key| key.sees(d.service_id))).collect();
 
     Ok(Json(json!({
         "domains": filtered_domains,
@@ -3590,8 +3598,12 @@ fn validate_fqdn(raw: &str) -> Result<String, ApiError> {
 pub(crate) async fn create_ocd_domain(
     auth: AuthCustomer,
     State(state): State<AppState>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
     Json(payload): Json<CreateOcdDomainPayload>,
 ) -> Result<Json<OcdDomain>, ApiError> {
+    if api_key.as_deref().is_some_and(|key| !key.sees(payload.service_id)) {
+        return Err(ApiError::ForbiddenMsg("This API key only counts for some of your services, and this isn't one of them.".into()));
+    }
     // 1. Verify the target service belongs to this customer, is an OCD product, and is actively running
     let (srv, _product) = require_running_ocd_service(&state.db, payload.service_id, auth.0.sub).await?;
     let game = game_route_for_service(&state.db, &srv).await?;

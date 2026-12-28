@@ -558,6 +558,29 @@ async fn rescue_and_root_password_let_the_owner_in_and_nobody_else() {
 }
 
 #[tokio::test]
+async fn the_stored_password_can_be_deleted_for_good() {
+    let (state, app) = app().await;
+    let (owner, session) = customer(&state).await;
+    let (_, stranger) = customer(&state).await;
+    let id = service(&state, owner, "reliablesite", "ds-forget").await;
+    let storage = service(&state, owner, "sftpgo", "box-forget").await;
+    let kept = vaultscope_common::crypto::encrypt_secret_string(&state.config.encryption_key_bytes(), "first-password").unwrap();
+    for one in [id, storage] {
+        sqlx::query("UPDATE services SET encrypted_password = $2, config = '{\"password\":\"old\",\"raw_response\":{\"root_password\":\"old\",\"id\":7}}' WHERE id = $1").bind(one).bind(&kept).execute(&state.db).await.unwrap();
+    }
+    let uri = |id: Uuid| format!("/api/storefront/services/{id}/credentials");
+    assert_eq!(send(&app, &session, "GET", &uri(id), None).await.1["password"], "first-password");
+    assert_eq!(send(&app, &stranger, "DELETE", &uri(id), None).await.0, StatusCode::NOT_FOUND);
+    // Storage needs its password.
+    assert_eq!(send(&app, &session, "DELETE", &uri(storage), None).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, &session, "DELETE", &uri(id), None).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &session, "GET", &uri(id), None).await.1["password"], Value::Null);
+    let config: Value = sqlx::query_scalar("SELECT config FROM services WHERE id = $1").bind(id).fetch_one(&state.db).await.unwrap();
+    assert_eq!(config, json!({ "raw_response": { "id": 7 } }));
+    assert!(recorded(&state, id, "credentials_deleted").await);
+}
+
+#[tokio::test]
 async fn names_and_iso_images_are_checked_before_they_are_sent() {
     let (state, app) = app().await;
     let (me, tok) = customer(&state).await;
