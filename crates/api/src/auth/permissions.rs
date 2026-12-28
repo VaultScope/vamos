@@ -240,6 +240,11 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         return RouteRule::AnyKey;
     }
 
+    // The names of files, and links that open them.
+    if sub.starts_with("/services/") && (sub.ends_with("/storage/files") || sub.contains("/storage/shares")) {
+        return RouteRule::AnyOf(&["services:manage"]);
+    }
+
     if is_read {
         if starts(sub, "/services") {
             return RouteRule::AnyOf(&["services:read"]);
@@ -479,6 +484,11 @@ mod tests {
         assert!(is_authorized(&Method::PUT, "/services/1/server/reverse-dns", &full));
         assert!(is_authorized(&Method::DELETE, "/services/1/server/snapshots/7", &full));
         assert!(is_authorized(&Method::GET, "/services/1/server", &full));
+        for (method, part) in [(Method::GET, "files"), (Method::GET, "shares"), (Method::POST, "shares"), (Method::DELETE, "shares/2")] {
+            let sub = format!("/services/1/storage/{part}");
+            assert!(is_authorized(&method, &sub, &g(&["services:manage"])), "{part}");
+            assert!(!is_authorized(&method, &sub, &g(&["services:read", "services:power"])), "{part}");
+        }
         assert!(!is_authorized(&Method::POST, "/api-keys", &full));
         assert!(!is_authorized(&Method::PUT, "/profile", &full));
         assert!(!is_authorized(&Method::GET, "/orders/checkouts/1", &full));

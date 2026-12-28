@@ -96,7 +96,7 @@ fn view(service: &Service, usage: Result<StorageUse, &'static str>) -> StorageVi
 }
 
 /// The customer's own storage, and the file server it is on.
-async fn own_storage(state: &AppState, customer: Uuid, id: Uuid) -> Result<(Service, Option<SftpGo>), ApiError> {
+pub(super) async fn own_storage(state: &AppState, customer: Uuid, id: Uuid) -> Result<(Service, Option<SftpGo>), ApiError> {
     let service: Service = sqlx::query_as("SELECT * FROM services WHERE id = $1 AND customer_id = $2")
         .bind(id)
         .bind(customer)
@@ -111,11 +111,11 @@ async fn own_storage(state: &AppState, customer: Uuid, id: Uuid) -> Result<(Serv
     Ok((service, server))
 }
 
-fn not_now() -> ApiError {
+pub(super) fn not_now() -> ApiError {
     ApiError::BadRequest("The storage isn't active right now.".into())
 }
 
-fn explain(e: ConnectorError) -> ApiError {
+pub(super) fn explain(e: ConnectorError) -> ApiError {
     tracing::warn!("the file server refused: {e}");
     ApiError::Connector(e)
 }

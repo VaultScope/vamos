@@ -159,6 +159,12 @@ async fn a_notice_reaches_whom_it_is_for() {
     assert_eq!(titles(seen(&app, &server, &of).await), ["For all"]);
     assert_eq!(titles(seen(&app, &nobody, &of).await), ["For all"]);
 
+    // Which service it is about. A notice for everybody is about none.
+    let (_, hit) = send(&app, &vps, "GET", &format!("{MINE}/services"), None).await;
+    let about = |id: &str| hit[0]["notices"].as_array().unwrap().iter().any(|n| n == id);
+    assert_eq!((hit.as_array().unwrap().len(), about(&cloud), about(&all), about(&elsewhere)), (1, true, false, false), "{hit}");
+    assert_eq!(hit[0]["down_since"], Value::Null);
+
     // Ended: still in the list, no longer current. Deleted: gone.
     assert_eq!(send(&app, &writer, "POST", &format!("{ADMIN}/{all}/end"), None).await.0, StatusCode::OK);
     assert_eq!(send(&app, &writer, "POST", &format!("{ADMIN}/{all}/end"), None).await.0, StatusCode::NOT_FOUND);

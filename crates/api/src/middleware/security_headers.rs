@@ -33,6 +33,11 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     headers.insert(X_XSS_PROTECTION.clone(), HeaderValue::from_static("0"));
 
     let is_docs = path == "/api/docs" || path.starts_with("/api/docs/");
+    // These bring their own, stricter where it matters: other sites may show them.
+    let is_shared_file = path.starts_with("/api/s/");
+    if is_shared_file {
+        headers.remove(X_FRAME_OPTIONS);
+    }
     let is_uploads = path == "/uploads"
         || path.starts_with("/uploads/")
         || path == "/api/uploads"
@@ -47,7 +52,7 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; sandbox"),
         );
-    } else if !is_docs {
+    } else if !is_docs && !(is_shared_file && headers.contains_key(CONTENT_SECURITY_POLICY)) {
         headers.insert(
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),

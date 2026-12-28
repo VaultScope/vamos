@@ -10,12 +10,12 @@ use uuid::Uuid;
 
 use crate::auth::AuthCustomer;
 use crate::error::ApiError;
-use crate::notices::{targets, Notice, KEPT_DAYS};
+use crate::notices::{down_since, targets, Notice, KEPT_DAYS};
 use crate::openapi::{ErrorResponse, OkResponse};
 use crate::state::AppState;
 
 pub fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(list)).routes(routes!(hide, show))
+    OpenApiRouter::new().routes(routes!(list)).routes(routes!(hide, show)).routes(routes!(affected))
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -94,6 +94,48 @@ pub(crate) async fn list(auth: AuthCustomer, State(state): State<AppState>) -> R
             })
             .collect(),
     ))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(crate) struct Affected {
+    service_id: Uuid,
+    /// The notices that apply now and are about this service. Those for everybody are left out.
+    notices: Vec<Uuid>,
+    /// The machine that it runs on hasn't answered since then.
+    down_since: Option<DateTime<Utc>>,
+}
+
+/// Services with maintenance or an outage right now.
+#[utoipa::path(
+    get,
+    path = "/services",
+    tag = "Notices",
+    security(("bearer_auth" = [])),
+    responses((status = 200, description = "One entry per affected service, none if everything is fine", body = [Affected]))
+)]
+pub(crate) async fn affected(
+    auth: AuthCustomer,
+    State(state): State<AppState>,
+    api_key: Option<axum::Extension<crate::auth::AuthenticatedApiKey>>,
+) -> Result<Json<Vec<Affected>>, ApiError> {
+    let notices: Vec<Notice> = sqlx::query_as(
+        "SELECT * FROM notices WHERE starts_at <= now() AND (ends_at IS NULL OR ends_at > now()) ORDER BY starts_at DESC, id DESC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let now = Utc::now();
+    let mut list: Vec<Affected> = targets(&state.db, Some(auth.0.sub))
+        .await?
+        .iter()
+        .map(|t| Affected {
+            service_id: t.service_id,
+            notices: notices.iter().filter(|n| !n.is_for_everybody() && n.is_about(t)).map(|n| n.id).collect(),
+            down_since: down_since(&t.nodes, now),
+        })
+        .filter(|a| !a.notices.is_empty() || a.down_since.is_some())
+        .collect();
+    list.retain(|a| api_key.as_deref().is_none_or(|key| key.sees(a.service_id)));
+    Ok(Json(list))
 }
 
 #[utoipa::path(

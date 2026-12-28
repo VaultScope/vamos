@@ -413,9 +413,9 @@ pub async fn sample_once(state: &AppState) -> Result<usize, ApiError> {
     }
 
     // The panel's short identifier is the start of the id the node uses.
-    let usage: HashMap<String, _> = engine
-        .usage_of_all_servers()
-        .await?
+    let (all, silent) = engine.usage_of_all_servers().await?;
+    crate::notices::note_silent(&silent, Utc::now());
+    let usage: HashMap<String, _> = all
         .into_iter()
         .map(|(uuid, usage)| (uuid.chars().take(8).collect(), usage))
         .collect();

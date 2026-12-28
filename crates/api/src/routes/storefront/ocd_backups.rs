@@ -11,6 +11,7 @@ use vaultscope_connectors::ocd_engine::OcdEngine;
 use vaultscope_connectors::ocd_live::{PanelError, DailyBackup, ServerBackup};
 use vaultscope_db::models::Service;
 
+use super::backup_copies::{copies_of, target_of, BackupCopy, BackupTarget};
 use super::ocd::{require_running_ocd_service, spawn_start_when_done};
 use super::ocd_usage::managed_server_id;
 use crate::activity::by_customer;
@@ -41,6 +42,8 @@ pub(crate) struct InstanceBackup {
     automatic: bool,
     created_at: String,
     completed_at: Option<String>,
+    /// Its copy in an SFTP storage.
+    copy: Option<BackupCopy>,
 }
 
 impl From<ServerBackup> for InstanceBackup {
@@ -58,6 +61,7 @@ impl From<ServerBackup> for InstanceBackup {
             automatic: b.is_scheduled,
             created_at: b.created_at,
             completed_at: b.completed_at,
+            copy: None,
         }
     }
 }
@@ -70,6 +74,8 @@ pub(crate) struct InstanceBackups {
     limit: i64,
     /// The backup it makes of itself every night.
     daily: Daily,
+    /// The SFTP storage every new backup is copied to.
+    storage: Option<BackupTarget>,
     /// Why there are none to manage: `own_server` (it runs on a server of the customer),
     /// `not_set_up` (the platform has no access to backups) or `unreachable` (try again).
     unavailable: Option<&'static str>,
@@ -95,7 +101,7 @@ fn nightly_minute(service: Uuid) -> u32 {
     120 + (service.as_u128() % 180) as u32
 }
 
-fn explain(e: PanelError, what: &str) -> ApiError {
+pub(super) fn explain(e: PanelError, what: &str) -> ApiError {
     match e {
         PanelError::NotConfigured => ApiError::BadRequest("Backups aren't available for this server yet.".into()),
         PanelError::Refused => {
@@ -154,7 +160,7 @@ pub(crate) async fn list_instance_backups(
     Path(id): Path<Uuid>,
 ) -> Result<Json<InstanceBackups>, ApiError> {
     let none = |why| {
-        Ok(Json(InstanceBackups { backups: vec![], limit: 0, daily: Daily::default(), unavailable: Some(why) }))
+        Ok(Json(InstanceBackups { backups: vec![], limit: 0, daily: Daily::default(), storage: None, unavailable: Some(why) }))
     };
     let (srv, _) = require_running_ocd_service(&state.db, id, auth.0.sub).await?;
     let engine = state.config.ocd_engine_connector(Some(&state.db)).await;
@@ -167,11 +173,13 @@ pub(crate) async fn list_instance_backups(
     let (engine, srv, server, identifier) = managed_server(&state, auth.0.sub, id).await?;
     let (list, link, daily) =
         tokio::join!(engine.list_backups(&identifier), engine.server_link(server), engine.daily_backup(&identifier));
+    let mut copies = copies_of(&state, srv.id).await?;
     match (list, link) {
         (Ok(list), Ok(link)) => Ok(Json(InstanceBackups {
-            backups: list.into_iter().map(Into::into).collect(),
+            backups: list.into_iter().map(|b| InstanceBackup { copy: copies.remove(&b.uuid), ..b.into() }).collect(),
             limit: link.backup_limit,
             daily: daily.unwrap_or_default().into(),
+            storage: target_of(&state, srv.id).await?,
             unavailable: None,
         })),
         (Err(PanelError::Refused), _) => {

@@ -12,6 +12,7 @@ pub mod invoices;
 pub mod meta;
 pub mod notices;
 pub mod ocd;
+pub mod backup_copies;
 pub mod ocd_backups;
 pub mod ocd_files;
 pub mod ocd_guests;
@@ -27,6 +28,7 @@ pub mod servers;
 pub mod services;
 pub mod sessions;
 pub mod ssh_keys;
+pub mod storage_shares;
 pub mod storage;
 pub mod tickets;
 
@@ -158,13 +160,13 @@ pub fn routes(state: &AppState) -> OpenApiRouter<AppState> {
         .nest("/meta", meta::routes())
         .nest("/notices", notices::routes())
         .nest("/sessions", sessions::routes())
-        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()).merge(ocd_files::routes()).merge(ocd_schedules::routes()).merge(ocd_guests::routes()).merge(ocd_startup::routes()))
+        .nest("/ocd", ocd::routes().merge(ocd_usage::routes()).merge(ocd_backups::routes()).merge(backup_copies::routes()).merge(ocd_files::routes()).merge(ocd_schedules::routes()).merge(ocd_guests::routes()).merge(ocd_startup::routes()))
         .nest("/options", options::routes())
         .nest("/orders", orders::routes())
         .nest("/partners", partners::routes())
         .nest("/ps", partners::routes())
         .nest("/profile", profile::routes())
-        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()))
+        .nest("/services", services::routes().merge(servers::routes()).merge(storage::routes()).merge(storage_shares::routes()))
         .nest("/sso/ocd", crate::routes::ocd_sso::storefront_routes())
         .nest("/tickets", tickets::routes())
         .layer(axum::middleware::from_fn_with_state(

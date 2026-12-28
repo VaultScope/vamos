@@ -238,10 +238,9 @@ impl OcdEngine {
         }
     }
 
-    /// What every server on every node uses, by the server's full id. A node that doesn't answer
-    /// is left out.
-    pub async fn usage_of_all_servers(&self) -> ConnectorResult<Vec<(String, ServerUsage)>> {
-        let mut out = Vec::new();
+    /// What every server on every node uses, by the server's full id, and the nodes that didn't answer.
+    pub async fn usage_of_all_servers(&self) -> ConnectorResult<(Vec<(String, ServerUsage)>, Vec<i64>)> {
+        let (mut out, mut silent) = (Vec::new(), Vec::new());
         for node in self.list_nodes().await?.iter().filter_map(|n| n.get("id").and_then(Value::as_i64)) {
             match self.ask_node(node, "/api/servers").await {
                 Ok(answer) => {
@@ -251,10 +250,13 @@ impl OcdEngine {
                         }
                     }
                 }
-                Err(e) => tracing::warn!("Usage of node {} is not available: {}", node, e),
+                Err(e) => {
+                    tracing::warn!("Usage of node {} is not available: {}", node, e);
+                    silent.push(node);
+                }
             }
         }
-        Ok(out)
+        Ok((out, silent))
     }
 
     /// Backups need a client API key that belongs to an administrator of the panel.
@@ -590,7 +592,7 @@ mod tests {
         }
         assert_eq!(seen.panel.load(Ordering::SeqCst), 1);
         assert_eq!(seen.node.load(Ordering::SeqCst), 3);
-        let all = engine.usage_of_all_servers().await.unwrap();
+        let (all, _) = engine.usage_of_all_servers().await.unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].0, SERVER);
     }

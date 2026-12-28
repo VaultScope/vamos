@@ -148,6 +148,25 @@ fn files(path: &str, method: &str, body: Value) -> Response {
     if path == "/api/v2/token" {
         return Json(json!({ "access_token": "t" })).into_response();
     }
+    // What is done as a user: one folder with a video and a page, and shares of them.
+    match (method, path.split('?').next().unwrap_or("")) {
+        ("POST", "/api/v2/apikeys") => return Json(json!({ "key": "kid.secret" })).into_response(),
+        ("DELETE", p) if p.starts_with("/api/v2/apikeys/") || p.starts_with("/api/v2/user/shares/") => return Json(json!({})).into_response(),
+        ("GET", "/api/v2/user/dirs") => {
+            return match path.split("path=").nth(1) {
+                Some("%2F") => Json(json!([{ "name": "clips", "mode": 2_147_484_159_i64 }])).into_response(),
+                Some("%2Fclips") => Json(json!([{ "name": "clip ä.mp4", "mode": 420, "size": 10 }, { "name": "page.html", "mode": 420, "size": 4 }])).into_response(),
+                _ => error(StatusCode::NOT_FOUND, "not_found"),
+            }
+        }
+        ("POST", "/api/v2/user/shares") => {
+            let page = body["paths"][0].as_str().unwrap().ends_with(".html");
+            return (StatusCode::CREATED, [("x-object-id", if page { "page" } else { "clip" })], Json(json!({}))).into_response();
+        }
+        ("GET", "/api/v2/shares/clip") => return ([("content-type", "video/mp4"), ("accept-ranges", "bytes")], "0123456789").into_response(),
+        ("GET", "/api/v2/shares/page") => return ([("content-type", "text/html; charset=utf-8")], "<h1>").into_response(),
+        _ => {}
+    }
     let mut all = outside().lock().unwrap();
     let name = path.trim_start_matches("/api/v2/users/").split('?').next().unwrap_or("").to_string();
     match (method, all.users.get(&name)) {
@@ -816,6 +835,76 @@ async fn a_storage_shows_its_use_and_opens_with_keys() {
     // A VPS is no storage.
     let vps = service(&state, me, "hetzner_cloud", "760001").await;
     assert_eq!(send(&app, &tok, "GET", &path(vps, "storage"), None).await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Opens a public link the way a browser or a chat does: without an account.
+async fn open(app: &Router, url: &str) -> (StatusCode, axum::http::HeaderMap, String) {
+    let uri = &url[url.find("/api/s/").unwrap()..];
+    let resp = app.clone().oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let body = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (status, headers, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn a_file_is_shared_until_its_link_ends() {
+    let (state, app) = app().await;
+    let (me, tok) = customer(&state).await;
+    let (_, other) = customer(&state).await;
+    let user = format!("vs_{}", &me.simple().to_string()[20..]);
+    outside().lock().unwrap().users.insert(user.clone(), json!({ "username": user, "status": 1 }));
+    let box_ = service(&state, me, "sftpgo", &user).await;
+    let (files, shares) = (path(box_, "storage/files"), path(box_, "storage/shares"));
+
+    let (status, top) = send(&app, &tok, "GET", &files, None).await;
+    assert_eq!((status, &top[0]["name"], &top[0]["folder"]), (StatusCode::OK, &json!("clips"), &json!(true)), "{top}");
+    assert_eq!(outside().lock().unwrap().users[&user]["filters"]["allow_api_key_auth"], true);
+    assert_eq!(send(&app, &tok, "GET", &format!("{files}?path=/nope"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "GET", &format!("{files}?path=/../x"), None).await.0, StatusCode::BAD_REQUEST);
+
+    for (wrong, why) in [
+        (json!({ "path": "/clips/none.mp4" }), StatusCode::NOT_FOUND),
+        (json!({ "path": "/" }), StatusCode::BAD_REQUEST),
+        (json!({ "path": "/clips/page.html", "expires_at": "2020-01-01T00:00:00Z" }), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(send(&app, &tok, "POST", &shares, Some(wrong.clone())).await.0, why, "{wrong}");
+    }
+    let tomorrow = Utc::now() + Duration::days(1);
+    let (status, clip) = send(&app, &tok, "POST", &shares, Some(json!({ "path": "/clips/clip ä.mp4", "expires_at": tomorrow }))).await;
+    assert_eq!((status, &clip["expired"], &clip["folder"]), (StatusCode::OK, &json!(false), &json!(false)), "{clip}");
+    let url = clip["url"].as_str().unwrap().to_string();
+    assert!(url.ends_with("/clip%20%C3%A4.mp4"), "{url}");
+
+    let (status, head, body) = open(&app, &url).await;
+    assert_eq!((status, body.as_str(), &head["content-type"]), (StatusCode::OK, "0123456789", &"video/mp4".parse().unwrap()));
+    assert_eq!(head["content-disposition"], "inline; filename=\"clip _.mp4\"; filename*=UTF-8''clip%20%C3%A4.mp4");
+    // Chrome plays no video in a sandbox.
+    assert!(!head["content-security-policy"].to_str().unwrap().contains("sandbox") && !head.contains_key("x-frame-options"), "{head:?}");
+
+    // A page of a customer is never shown under our address.
+    let (_, page) = send(&app, &tok, "POST", &shares, Some(json!({ "path": "/clips/page.html" }))).await;
+    let (_, head, _) = open(&app, page["url"].as_str().unwrap()).await;
+    assert!(head["content-disposition"].to_str().unwrap().starts_with("attachment;"), "{head:?}");
+    assert!(head["content-security-policy"].to_str().unwrap().ends_with("sandbox"), "{head:?}");
+
+    let (_, list) = send(&app, &tok, "GET", &shares, None).await;
+    assert_eq!((list.as_array().unwrap().len(), &list[0]["expires_at"], &list[1]["opened"]), (2, &Value::Null, &json!(1)), "{list}");
+    assert_eq!(send(&app, &other, "GET", &shares, None).await.0, StatusCode::NOT_FOUND);
+    let one = format!("{shares}/{}", clip["id"].as_str().unwrap());
+    assert_eq!(send(&app, &other, "DELETE", &one, None).await.0, StatusCode::NOT_FOUND);
+
+    // It ends by itself, with the service, and when it is deleted.
+    let set = |sql: &'static str| sqlx::query(sql).bind(box_).execute(&state.db);
+    set("UPDATE storage_shares SET expires_at = now() WHERE service_id = $1 AND expires_at IS NOT NULL").await.unwrap();
+    assert_eq!(open(&app, &url).await.0, StatusCode::NOT_FOUND);
+    set("UPDATE storage_shares SET expires_at = NULL WHERE service_id = $1").await.unwrap();
+    set("UPDATE services SET status = 'suspended' WHERE id = $1").await.unwrap();
+    assert_eq!(open(&app, &url).await.0, StatusCode::NOT_FOUND);
+    set("UPDATE services SET status = 'running' WHERE id = $1").await.unwrap();
+    assert_eq!(open(&app, &url).await.0, StatusCode::OK);
+    assert_eq!(send(&app, &tok, "DELETE", &one, None).await.0, StatusCode::OK);
+    assert_eq!(open(&app, &url).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "DELETE", &one, None).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

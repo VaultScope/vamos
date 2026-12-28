@@ -1,6 +1,10 @@
 //! Notices: what CAMOS tells customers in their dashboard, and who gets to see which one.
+//! Also which nodes don't answer, so that the pages of the services on them can say so.
 
-use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::sync::RwLock;
+
+use chrono::{DateTime, Duration, Utc};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -35,6 +39,7 @@ pub struct Notice {
 /// What decides whether a notice is for the owner of a service.
 #[derive(Debug, Clone, FromRow)]
 pub struct Target {
+    pub service_id: Uuid,
     pub customer_id: Uuid,
     pub category: String,
     /// As the plan words it, see [`place`].
@@ -80,8 +85,15 @@ pub fn fits(categories: &[String], places: &[String], nodes: &[i64], t: &Target)
 impl Notice {
     /// Whether it is for someone with these services. A notice for everybody needs none.
     pub fn is_for(&self, services: &[Target]) -> bool {
-        (self.categories.is_empty() && self.places.is_empty() && self.nodes.is_empty())
-            || services.iter().any(|t| fits(&self.categories, &self.places, &self.nodes, t))
+        self.is_for_everybody() || services.iter().any(|t| self.is_about(t))
+    }
+
+    pub fn is_for_everybody(&self) -> bool {
+        self.categories.is_empty() && self.places.is_empty() && self.nodes.is_empty()
+    }
+
+    pub fn is_about(&self, service: &Target) -> bool {
+        fits(&self.categories, &self.places, &self.nodes, service)
     }
 
     pub fn is_on(&self, now: DateTime<Utc>) -> bool {
@@ -92,7 +104,7 @@ impl Notice {
 /// The services that aren't over, of one customer or of all.
 pub async fn targets(db: &PgPool, customer: Option<Uuid>) -> Result<Vec<Target>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT s.customer_id, p.category,
+        "SELECT s.id AS service_id, s.customer_id, p.category,
                 COALESCE(NULLIF(s.config->>'location', ''), NULLIF(p.specs->>'location', ''), p.specs->>'datacenter') AS location,
                 ARRAY(SELECT DISTINCT sp.node_id::bigint FROM service_ports sp WHERE sp.service_id = s.id) AS nodes
          FROM services s
@@ -106,12 +118,32 @@ pub async fn targets(db: &PgPool, customer: Option<Uuid>) -> Result<Vec<Target>,
     .await
 }
 
+/// Nodes that didn't answer when their use was last measured, and since when.
+static SILENT: RwLock<Option<HashMap<i64, DateTime<Utc>>>> = RwLock::new(None);
+
+/// One missed answer can be a restart of the node's service. The next measurement is five minutes later.
+const DOWN_AFTER: Duration = Duration::minutes(4);
+
+/// Remembers which nodes didn't answer just now. All others are fine again.
+pub fn note_silent(nodes: &[i64], now: DateTime<Utc>) {
+    let mut silent = SILENT.write().unwrap_or_else(|e| e.into_inner());
+    let known = silent.take().unwrap_or_default();
+    *silent = Some(nodes.iter().map(|n| (*n, known.get(n).copied().unwrap_or(now))).collect());
+}
+
+/// Since when one of these nodes hasn't answered. None while it does, or if it only just stopped.
+pub fn down_since(nodes: &[i64], now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let silent = SILENT.read().unwrap_or_else(|e| e.into_inner());
+    let since = nodes.iter().filter_map(|n| silent.as_ref()?.get(n).copied()).min()?;
+    (now - since >= DOWN_AFTER).then_some(since)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn target(category: &str, location: Option<&str>, nodes: &[i64]) -> Target {
-        Target { customer_id: Uuid::nil(), category: category.into(), location: location.map(Into::into), nodes: nodes.to_vec() }
+        Target { service_id: Uuid::nil(), customer_id: Uuid::nil(), category: category.into(), location: location.map(Into::into), nodes: nodes.to_vec() }
     }
     fn list(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
@@ -127,6 +159,19 @@ mod tests {
         assert_eq!(place("nbg1-dc3"), "Nuremberg");
         assert_eq!(place("New York, US"), "New York");
         assert_eq!(category("Storage"), category("sftp"));
+    }
+
+    #[test]
+    fn a_node_is_down_once_it_missed_two_measurements() {
+        let start = Utc::now();
+        let later = |minutes| start + Duration::minutes(minutes);
+        note_silent(&[9001], start);
+        assert_eq!(down_since(&[9001], later(1)), None);
+        note_silent(&[9001, 9002], later(5));
+        assert_eq!(down_since(&[1, 9001], later(5)), Some(start));
+        assert_eq!(down_since(&[9002], later(5)), None);
+        note_silent(&[], later(10));
+        assert_eq!(down_since(&[9001, 9002], later(20)), None);
     }
 
     #[test]

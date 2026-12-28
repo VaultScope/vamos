@@ -424,6 +424,11 @@ async fn panel(ident: String) -> String {
             get(move || async move { axum::Json(json!({ "data": [first], "meta": { "pagination": { "total_pages": 1 } } })) })
                 .post(move || async move { axum::Json(new) }),
         )
+        .route(
+            "/api/client/servers/{server}/backups/{backup}/download",
+            get(move || async move { axum::Json(json!({ "attributes": { "url": format!("http://127.0.0.1:{port}/a-backup?token=t") } })) }),
+        )
+        .route("/a-backup", get(|| async { "all files" }))
         .route("/api/client/servers/{server}/backups/{backup}/restore", post(|| async { StatusCode::NO_CONTENT }))
         .route("/api/application/servers/41/databases", get(|| async { axum::Json(json!({ "object": "list", "data": [database()] })) }))
         .route(
@@ -632,7 +637,7 @@ async fn without_a_panel_there_is_nothing_to_show_and_no_error() {
     let (status, stats) = send(&app, &tok, "GET", &format!("{base}/stats"), None).await;
     assert_eq!((status, stats), (StatusCode::OK, json!({ "live": null, "unavailable": "own_server" })));
     let (status, list) = send(&app, &tok, "GET", &format!("{base}/backups"), None).await;
-    assert_eq!((status, list), (StatusCode::OK, json!({ "backups": [], "limit": 0, "daily": { "on": false, "next_at": null }, "unavailable": "own_server" })));
+    assert_eq!((status, list), (StatusCode::OK, json!({ "backups": [], "limit": 0, "daily": { "on": false, "next_at": null }, "storage": null, "unavailable": "own_server" })));
     let (status, day) = send(&app, &tok, "GET", &format!("{base}/usage?range=day"), None).await;
     assert_eq!((status, &day["points"]), (StatusCode::OK, &json!([])));
 }
@@ -1121,4 +1126,132 @@ async fn activity_says_who_did_what_and_can_be_searched() {
 
     assert_eq!(send(&app, &tok, "GET", "/api/storefront/activity?area=nothing", None).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(activity(&app, &stranger, "", 1).await["items"][0]["action"], "Account Initialized");
+}
+
+/// A file server that remembers what it was given: path and content.
+async fn file_server(quota: i64) -> (String, Arc<std::sync::Mutex<Vec<(String, String)>>>) {
+    let files: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
+    let (put, gone) = (files.clone(), files.clone());
+    type Asked = axum::extract::Query<std::collections::HashMap<String, String>>;
+    let app = Router::new()
+        .route("/api/v2/token", get(|| async { axum::Json(json!({ "access_token": "t" })) }))
+        .route(
+            "/api/v2/users/{user}",
+            get(move || async move { axum::Json(json!({ "username": "vs_box", "status": 1, "quota_size": quota, "used_quota_size": 0, "filters": { "allow_api_key_auth": true } })) }),
+        )
+        .route("/api/v2/apikeys", post(|| async { axum::Json(json!({ "key": "kid.secret" })) }))
+        .route("/api/v2/apikeys/kid", axum::routing::delete(|| async { axum::Json(json!({})) }))
+        .route("/api/v2/user/files/upload", post(move |q: Asked, body: String| async move { put.lock().unwrap().push((q["path"].clone(), body)) }))
+        .route("/api/v2/user/files", axum::routing::delete(move |q: Asked| async move { gone.lock().unwrap().retain(|f| f.0 != q["path"]) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (address, files)
+}
+
+#[tokio::test]
+async fn backups_are_copied_to_a_storage_of_the_same_customer() {
+    let mut state = common::test_app_state().await;
+    let ident = Uuid::new_v4().simple().to_string()[..8].to_string();
+    let (address, files) = file_server(1_000_000).await;
+    let mut config = common::test_config();
+    config.pelican_url = panel(ident.clone()).await;
+    config.pelican_app_api_key = Some("app".into());
+    config.pelican_client_api_key = Some("client".into());
+    config.sftpgo_url = Some(address);
+    config.sftpgo_user = Some("admin".into());
+    config.sftpgo_pass = Some("pass".into());
+    state.config = Arc::new(config);
+    sqlx::query("DELETE FROM settings WHERE key LIKE 'pelican%'").execute(&state.db).await.unwrap();
+    // Other tests may have left some.
+    sqlx::query("DELETE FROM backup_targets").execute(&state.db).await.unwrap();
+    let app = vaultscope_api::routes::build_router(state.clone());
+    let (owner, tok) = customer(&state).await;
+    let (stranger, other) = customer(&state).await;
+    let id = service(&state, owner, &format!("pelican-41:{ident}")).await;
+    let storage = |of: Uuid| {
+        let db = state.db.clone();
+        async move {
+            let product: Uuid = sqlx::query_scalar("INSERT INTO products (id, name, category, provider, target, specs, cost, price, setup_fee, stock, user_limit, billing_cycle, hidden) VALUES ($1, 'Storage', 'storage', 'sftpgo', '', '{}'::jsonb, 1, 1, 0, -1, 0, 'monthly', true) RETURNING id")
+                .bind(Uuid::now_v7())
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            sqlx::query_scalar::<_, Uuid>("INSERT INTO services (id, customer_id, product_id, name, status, provider_resource_id, price, next_due) VALUES ($1, $2, $3, 'Box', 'running', 'vs_box', 1, now() + interval '20 days') RETURNING id")
+                .bind(Uuid::now_v7())
+                .bind(of)
+                .bind(product)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+        }
+    };
+    let (mine, theirs) = (storage(owner).await, storage(stranger).await);
+    let base = format!("/api/storefront/ocd/instances/{id}/backups");
+    let list = || async { send(&app, &tok, "GET", &base, None).await.1 };
+    let first = list().await["backups"][0]["id"].as_str().unwrap().to_string();
+    let copy = format!("{base}/{first}/copy");
+    let settled = || async {
+        for _ in 0..50 {
+            let now = list().await["backups"][0]["copy"].clone();
+            if now["state"] != "running" {
+                return now;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the copy never ended")
+    };
+
+    // Only one's own backups, and only into one's own storage.
+    assert_eq!(send(&app, &tok, "POST", &copy, Some(json!({ "storage_id": theirs }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &other, "POST", &copy, Some(json!({ "storage_id": theirs }))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(send(&app, &tok, "POST", &copy, Some(json!({ "storage_id": id }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, &tok, "PUT", &format!("{base}/storage"), Some(json!({ "storage_id": theirs }))).await.0, StatusCode::NOT_FOUND);
+    assert!(files.lock().unwrap().is_empty());
+
+    let (status, answer) = send(&app, &tok, "POST", &copy, Some(json!({ "storage_id": mine }))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let done = settled().await;
+    assert_eq!((&done["state"], &done["storage_id"]), (&json!("done"), &json!(mine)), "{done}");
+    // 10:00 UTC, in German time.
+    assert!(done["path"].as_str().unwrap().ends_with("/2026-12-01_11-00-00.tar.gz"), "{done}");
+    assert_eq!(*files.lock().unwrap(), [(done["path"].as_str().unwrap().to_string(), "all files".to_string())]);
+
+    // Every new one by itself: not one from before, and each only once.
+    let auto = format!("{base}/storage");
+    assert_eq!(send(&app, &tok, "PUT", &auto, Some(json!({ "storage_id": mine, "keep": 0 }))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(send(&app, &tok, "PUT", &auto, Some(json!({ "storage_id": mine, "keep": 1 }))).await.0, StatusCode::OK);
+    assert_eq!(list().await["storage"], json!({ "storage_id": mine, "keep": 1 }));
+    let run = || vaultscope_api::routes::storefront::backup_copies::copy_new_backups(&state);
+    let set = |sql: &'static str| sqlx::query(sql).bind(id).execute(&state.db);
+    set("DELETE FROM backup_copies WHERE service_id = $1").await.unwrap();
+    files.lock().unwrap().clear();
+    assert_eq!(run().await.unwrap(), 0);
+    set("UPDATE backup_targets SET since = '2026-11-01' WHERE service_id = $1").await.unwrap();
+    assert_eq!((run().await.unwrap(), run().await.unwrap()), (1, 0));
+    // One too many: the older copy goes.
+    sqlx::query("INSERT INTO backup_copies (service_id, backup_id, storage_id, path, automatic, state, started_at) VALUES ($1, $2, $3, '/backups/old', true, 'done', '2026-11-01')")
+        .bind(id)
+        .bind(Uuid::now_v7())
+        .bind(mine)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    files.lock().unwrap().push(("/backups/old".into(), "old".into()));
+    assert_eq!(run().await.unwrap(), 0);
+    assert_eq!(files.lock().unwrap().iter().map(|f| f.1.as_str()).collect::<Vec<_>>(), ["all files"]);
+
+    assert_eq!(send(&app, &tok, "PUT", &auto, Some(json!({ "storage_id": null }))).await.0, StatusCode::OK);
+    assert_eq!(list().await["storage"], Value::Null);
+
+    // No room.
+    let (small, kept) = file_server(10).await;
+    let mut config = (*state.config).clone();
+    config.sftpgo_url = Some(small);
+    let mut full = state.clone();
+    full.config = Arc::new(config);
+    let tight = vaultscope_api::routes::build_router(full);
+    assert_eq!(send(&tight, &tok, "POST", &copy, Some(json!({ "storage_id": mine }))).await.0, StatusCode::OK);
+    assert_eq!(settled().await["problem"], "full");
+    assert!(kept.lock().unwrap().is_empty());
 }

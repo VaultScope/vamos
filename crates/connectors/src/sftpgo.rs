@@ -36,8 +36,51 @@ fn read_storage(user: &serde_json::Value) -> StorageUse {
     }
 }
 
+/// One file or folder in a storage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub folder: bool,
+    pub size: i64,
+    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+fn read_entries(list: &serde_json::Value) -> Vec<Entry> {
+    // Go's file mode: this bit is set for folders, and one of the others for everything that is no file.
+    const FOLDER: i64 = 1 << 31;
+    const NO_FILE: i64 = 2_401_763_328;
+    let mut entries: Vec<Entry> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let mode = e["mode"].as_i64().unwrap_or(0);
+            let folder = mode & FOLDER != 0;
+            (folder || mode & NO_FILE == 0).then_some(())?;
+            Some(Entry {
+                name: e["name"].as_str()?.to_string(),
+                folder,
+                size: e["size"].as_i64().unwrap_or(0),
+                modified: e["last_modified"].as_str().and_then(|t| t.parse().ok()),
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| (!e.folder, e.name.to_lowercase()));
+    entries
+}
+
+/// An API key that acts as one user, for as long as one task takes.
+struct Borrowed {
+    id: String,
+    key: String,
+}
+
 pub struct SftpGo {
     client: Client,
+    /// Without a limit on how long a file may take.
+    transfer: Client,
+    /// For sending files: nothing is answered until all of it has arrived.
+    send: Client,
     base_url: String,
     admin_user: String,
     admin_pass: String,
@@ -50,8 +93,22 @@ impl SftpGo {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| Client::new());
+        let transfer = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
+        let send = Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(6 * 3600))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
             client,
+            transfer,
+            send,
             base_url,
             admin_user,
             admin_pass,
@@ -137,6 +194,153 @@ impl SftpGo {
         let path = format!("/api/v2/users/{}", validate_resource_id(resource_id)?);
         self.request::<serde_json::Value>(reqwest::Method::PUT, &path, Some(&user)).await?;
         Ok(read_storage(&user))
+    }
+
+    /// Files belong to a user, so an administrator can't reach them without acting as that user.
+    /// This needs no password, which the customer may have changed.
+    async fn borrow(&self, resource_id: &str) -> ConnectorResult<Borrowed> {
+        let resource_id = validate_resource_id(resource_id)?;
+        let mut user = self.user(resource_id).await?;
+        if user.pointer("/filters/allow_api_key_auth") != Some(&json!(true)) {
+            if !user["filters"].is_object() {
+                user["filters"] = json!({});
+            }
+            user["filters"]["allow_api_key_auth"] = json!(true);
+            self.request::<serde_json::Value>(reqwest::Method::PUT, &format!("/api/v2/users/{resource_id}"), Some(&user)).await?;
+        }
+        let until = (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp_millis();
+        let wanted = json!({ "name": "VaultScope", "scope": 2, "user": resource_id, "expires_at": until });
+        let made: serde_json::Value = self.request(reqwest::Method::POST, "/api/v2/apikeys", Some(&wanted)).await?;
+        let key = made["key"].as_str().unwrap_or_default().to_string();
+        let id = key.split('.').next().unwrap_or_default().to_string();
+        validate_resource_id(&id)?;
+        Ok(Borrowed { id, key })
+    }
+
+    async fn give_back(&self, key: Borrowed) {
+        let path = format!("/api/v2/apikeys/{}", key.id);
+        if let Err(e) = self.request::<serde_json::Value>(reqwest::Method::DELETE, &path, None::<&()>).await {
+            tracing::warn!("a borrowed key of the file server was not deleted, it expires in ten minutes: {e}");
+        }
+    }
+
+    fn as_user(&self, key: &Borrowed, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client.request(method, format!("{}{}", self.base_url.trim_end_matches('/'), path)).header("X-SFTPGO-API-KEY", &key.key)
+    }
+
+    async fn entries(&self, key: &Borrowed, folder: &str) -> ConnectorResult<Vec<Entry>> {
+        let resp = self.as_user(key, reqwest::Method::GET, "/api/v2/user/dirs").query(&[("path", folder)]).send().await?;
+        Ok(read_entries(&accepted(resp, folder).await?.json().await?))
+    }
+
+    /// What is in a folder: folders first, by name.
+    pub async fn list(&self, resource_id: &str, folder: &str) -> ConnectorResult<Vec<Entry>> {
+        let key = self.borrow(resource_id).await?;
+        let entries = self.entries(&key, folder).await;
+        self.give_back(key).await;
+        entries
+    }
+
+    /// Lets anybody who knows the returned number read a file or folder, for good if `until` is None.
+    pub async fn share(&self, resource_id: &str, path: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> ConnectorResult<(String, Entry)> {
+        let key = self.borrow(resource_id).await?;
+        let made = self.share_as(&key, path, until).await;
+        self.give_back(key).await;
+        made
+    }
+
+    async fn share_as(&self, key: &Borrowed, path: &str, until: Option<chrono::DateTime<chrono::Utc>>) -> ConnectorResult<(String, Entry)> {
+        let missing = || ConnectorError::NotFound(path.to_string());
+        // The file server also shares what doesn't exist.
+        let (folder, name) = path.rsplit_once('/').ok_or_else(missing)?;
+        let folder = if folder.is_empty() { "/" } else { folder };
+        let entry = self.entries(key, folder).await?.into_iter().find(|e| e.name == name).ok_or_else(missing)?;
+        let wanted = json!({ "name": name, "scope": 1, "paths": [path], "expires_at": until.map_or(0, |t| t.timestamp_millis()) });
+        let resp = self.as_user(key, reqwest::Method::POST, "/api/v2/user/shares").json(&wanted).send().await?;
+        let resp = accepted(resp, path).await?;
+        let number = resp.headers().get("x-object-id").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        validate_resource_id(&number)?;
+        Ok((number, entry))
+    }
+
+    /// The link stops working. One that is gone already is fine.
+    pub async fn unshare(&self, resource_id: &str, share: &str) -> ConnectorResult<()> {
+        let share = validate_resource_id(share)?;
+        let key = self.borrow(resource_id).await?;
+        let gone = async {
+            let resp = self.as_user(&key, reqwest::Method::DELETE, &format!("/api/v2/user/shares/{share}")).send().await?;
+            accepted(resp, share).await.map(|_| ())
+        }
+        .await;
+        self.give_back(key).await;
+        match gone {
+            Err(ConnectorError::NotFound(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// Fetches `url` right into a file of the storage, without keeping it here. The folders above it are made.
+    pub async fn fetch_into(&self, resource_id: &str, path: &str, url: &str) -> ConnectorResult<()> {
+        let source = accepted(self.transfer.get(url).send().await?, "the source").await?;
+        let length = source.content_length();
+        let key = self.borrow(resource_id).await?;
+        let sent = async {
+            let mut req = self
+                .send
+                .post(format!("{}/api/v2/user/files/upload", self.base_url.trim_end_matches('/')))
+                .header("X-SFTPGO-API-KEY", &key.key)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .query(&[("path", path), ("mkdir_parents", "true")]);
+            if let Some(length) = length {
+                req = req.header(reqwest::header::CONTENT_LENGTH, length);
+            }
+            let resp = req.body(reqwest::Body::wrap_stream(source.bytes_stream())).send().await?;
+            accepted(resp, path).await.map(|_| ())
+        }
+        .await;
+        if sent.is_err() {
+            // Half a file would look like a whole one.
+            let _ = self.as_user(&key, reqwest::Method::DELETE, "/api/v2/user/files").query(&[("path", path)]).send().await;
+        }
+        self.give_back(key).await;
+        sent
+    }
+
+    /// Deletes one file. One that is gone already is fine.
+    pub async fn remove_file(&self, resource_id: &str, path: &str) -> ConnectorResult<()> {
+        let key = self.borrow(resource_id).await?;
+        let gone = async {
+            let resp = self.as_user(&key, reqwest::Method::DELETE, "/api/v2/user/files").query(&[("path", path)]).send().await?;
+            accepted(resp, path).await.map(|_| ())
+        }
+        .await;
+        self.give_back(key).await;
+        match gone {
+            Err(ConnectorError::NotFound(_)) => Ok(()),
+            other => other,
+        }
+    }
+
+    /// The content of a share, a folder as a zip file. `range` is passed on, so that videos can be skipped through.
+    pub async fn open_share(&self, share: &str, folder: bool, method: reqwest::Method, range: Option<&str>) -> ConnectorResult<reqwest::Response> {
+        let url = format!("{}/api/v2/shares/{}?compress={folder}", self.base_url.trim_end_matches('/'), validate_resource_id(share)?);
+        let mut req = self.transfer.request(method, url);
+        if let Some(range) = range.filter(|_| !folder) {
+            req = req.header(reqwest::header::RANGE, range);
+        }
+        let resp = req.send().await?;
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Ok(resp);
+        }
+        accepted(resp, share).await
+    }
+}
+
+async fn accepted(resp: reqwest::Response, what: &str) -> ConnectorResult<reqwest::Response> {
+    match resp.status() {
+        s if s.is_success() => Ok(resp),
+        reqwest::StatusCode::NOT_FOUND => Err(ConnectorError::NotFound(what.to_string())),
+        s => Err(ConnectorError::Api(format!("Status {s}: {}", resp.text().await.unwrap_or_default()))),
     }
 }
 
@@ -317,6 +521,18 @@ impl ProvisioningProvider for SftpGo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_come_first_and_links_are_left_out() {
+        let list = json!([
+            { "name": "b.mp4", "mode": 438, "size": 7, "last_modified": "2026-12-28T05:33:31Z" },
+            { "name": "a.txt", "mode": 420 },
+            { "name": "Clips", "mode": 2_147_484_159_i64 },
+            { "name": "link", "mode": 134_218_239 },
+        ]);
+        let names: Vec<_> = read_entries(&list).into_iter().map(|e| (e.name, e.folder, e.size)).collect();
+        assert_eq!(names, [("Clips".into(), true, 0), ("a.txt".into(), false, 0), ("b.mp4".into(), false, 7)]);
+    }
 
     #[test]
     fn test_sftpgo_username_generation_safe_and_unique() {

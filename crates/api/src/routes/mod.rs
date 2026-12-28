@@ -280,7 +280,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(axum::middleware::from_fn(rate_limit_middleware))
         .layer(axum::extract::Extension(ticket_download_limiter));
-    let mut app = router.merge(ticket_download_router).nest("/api/oauth", oauth::routes()).merge(oauth::metadata_routes());
+    // A player asks for a video in many small parts.
+    let shared_files = storefront::storage_shares::public_routes()
+        .layer(axum::middleware::from_fn(rate_limit_middleware))
+        .layer(axum::extract::Extension(RateLimiter::new(1200, 60)));
+    let mut app = router.merge(ticket_download_router).nest("/api/s", shared_files).nest("/api/oauth", oauth::routes()).merge(oauth::metadata_routes());
 
     for public_dir in ["blog", "media", "avatars", "products"] {
         let dir_path = uploads_path.join(public_dir);
