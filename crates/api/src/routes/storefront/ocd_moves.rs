@@ -205,7 +205,7 @@ fn compose(project: &str, all: &[Container]) -> String {
         let _ = writeln!(y, "  {0}:\n    container_name: {0}\n    image: {1}\n    restart: unless-stopped\n    user: \"{USER}\"\n    working_dir: /home/container\n    stdin_open: true\n    tty: true\n    security_opt:\n      - no-new-privileges:true\n    tmpfs:\n      - /tmp\n    volumes:\n      - ./{0}:/home/container:Z", c.name, quoted(&c.image));
         if c.memory_mb > 0 {
             // As on the platform: a little more than what the app itself is told.
-            let room = match c.memory_mb { ..=2048 => 115, ..=4096 => 110, _ => 105 };
+            let room = match c.memory_mb { ..=2048 => 115, 2049..=4096 => 110, _ => 105 };
             let _ = writeln!(y, "    mem_limit: {}m", c.memory_mb * room / 100);
         }
         if c.cpu_percent > 0 {

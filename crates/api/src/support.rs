@@ -59,7 +59,8 @@ fn area(path: &str) -> Option<String> {
 }
 
 /// What was looked at in the running sessions, so that each thing is kept once per session. By session: when it ends, and what.
-static SEEN: LazyLock<Mutex<HashMap<String, (i64, HashSet<String>)>>> = LazyLock::new(Mutex::default);
+type Seen = HashMap<String, (i64, HashSet<String>)>;
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 /// Keeps what a member of staff opens in a customer's account.
 pub fn looked_at(state: &AppState, claims: &Claims, method: &Method, path: &str) {

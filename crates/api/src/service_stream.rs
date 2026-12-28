@@ -48,8 +48,9 @@ pub(crate) struct ServiceEvent {
 
 static CHANGES: LazyLock<broadcast::Sender<Change>> = LazyLock::new(|| broadcast::channel(256).0);
 
-/// Whether a container ran when it was last seen on its way, and when that was.
-static SEEN: LazyLock<Mutex<HashMap<Uuid, (bool, DateTime<Utc>)>>> = LazyLock::new(Mutex::default);
+/// By service: whether its container ran when it was last seen on its way, and when that was.
+type Seen = HashMap<Uuid, (bool, DateTime<Utc>)>;
+static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Mutex::default);
 
 /// What is known of a container after it was started or stopped. Usage is only measured every five minutes.
 pub(crate) fn seen(service: Uuid) -> Option<(bool, DateTime<Utc>)> {

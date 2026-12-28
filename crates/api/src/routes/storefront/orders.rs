@@ -1181,12 +1181,10 @@ pub(crate) async fn place_order(
 
     // Fast-fail limit check before calling Stripe (re-verified atomically inside transaction below)
     let is_single_claim_limited = partner_limit_one_per_user.unwrap_or(true);
-    if is_trial && is_single_claim_limited {
-        if had_trial(&state.db, auth.0.sub).await? {
-            return Err(ApiError::BadRequest(
-                "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
-            ));
-        }
+    if is_trial && is_single_claim_limited && had_trial(&state.db, auth.0.sub).await? {
+        return Err(ApiError::BadRequest(
+            "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
+        ));
     }
 
     // API keys cannot confirm a card payment. For paid orders they get a checkout
@@ -1567,12 +1565,10 @@ pub(crate) async fn place_order(
     }
 
     // Re-check single-trial limit atomically inside transaction
-    if is_trial && is_single_claim_limited {
-        if had_trial(&mut *tx, auth.0.sub).await? {
-            return Err(ApiError::BadRequest(
-                "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
-            ));
-        }
+    if is_trial && is_single_claim_limited && had_trial(&mut *tx, auth.0.sub).await? {
+        return Err(ApiError::BadRequest(
+            "This partner campaign can only be claimed once per user. You have already claimed a promotional trial.".into(),
+        ));
     }
 
     if let Some(pid) = partner_id {
