@@ -53,10 +53,13 @@ pub(crate) async fn mark_read(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     crate::require_permission!(auth, state, "notifications.manage");
-    sqlx::query("UPDATE notifications SET read = true WHERE id = $1")
+    let done = sqlx::query("UPDATE notifications SET read = true WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::NotFound("Notification not found".into()));
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -74,9 +77,12 @@ pub(crate) async fn resolve(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     crate::require_permission!(auth, state, "notifications.manage");
-    sqlx::query("UPDATE notifications SET resolved = true, read = true WHERE id = $1")
+    let done = sqlx::query("UPDATE notifications SET resolved = true, read = true WHERE id = $1")
         .bind(id)
         .execute(&state.db)
         .await?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::NotFound("Notification not found".into()));
+    }
     Ok(Json(json!({ "ok": true })))
 }

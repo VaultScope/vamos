@@ -117,7 +117,7 @@ pub struct ServerBackup {
 
 /// The name of the schedule that makes the daily backup. Schedules a customer made in the panel
 /// have other names and are never touched.
-const DAILY: &str = "VaultScope daily backup";
+pub(crate) const DAILY: &str = "VaultScope daily backup";
 
 /// The backup a server makes of itself once a day.
 #[derive(Debug, Clone, PartialEq)]
@@ -262,7 +262,7 @@ impl OcdEngine {
         self.is_live_pelican() && self.pelican_client_api_key.is_some()
     }
 
-    async fn ask_client_api(
+    pub(crate) async fn ask_client_api(
         &self,
         method: Method,
         server_identifier: &str,

@@ -1169,7 +1169,7 @@ pub async fn sync_datacenter_to_db_with_policy(
     let sync_data = rs
         .fetch_datacenter_catalog(data_center)
         .await
-        .map_err(|e| ApiError::Internal(format!("ReliableSite Inventory sync failed: {e}")))?;
+        .map_err(ApiError::Connector)?;
 
     let mut tx = db.begin().await?;
     let price_before = crate::pricing_changes::snapshot(&mut *tx, crate::pricing_changes::Scope::Provider("reliablesite")).await;

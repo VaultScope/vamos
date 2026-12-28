@@ -38,10 +38,10 @@ impl IntoResponse for ApiError {
                     "internal server error".to_string(),
                 )
             }
-            ApiError::Database(_) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "database error".to_string(),
-            ),
+            ApiError::Database(e) => match refused_input(e) {
+                Some(why) => (StatusCode::BAD_REQUEST, why.to_string()),
+                None => (StatusCode::INTERNAL_SERVER_ERROR, "database error".to_string()),
+            },
             ApiError::Connector(e) => match e {
                 vaultscope_connectors::ConnectorError::Request(req_err) => {
                     tracing::error!("connector HTTP request error: {}", req_err);
@@ -62,6 +62,18 @@ impl IntoResponse for ApiError {
 
         let body = json!({ "error": message });
         (status, Json(body)).into_response()
+    }
+}
+
+/// What the database refused because of what was sent, not because anything is broken here.
+fn refused_input(e: &sqlx::Error) -> Option<&'static str> {
+    match e.as_database_error()?.code()?.as_ref() {
+        "22021" | "22P05" => Some("One entry contains invalid control characters"),
+        "22001" => Some("One entry is too long"),
+        "22003" => Some("One number is out of range"),
+        "23505" => Some("An entry with these details already exists"),
+        "23503" => Some("This refers to something that doesn't exist, or is still in use elsewhere"),
+        _ => None,
     }
 }
 

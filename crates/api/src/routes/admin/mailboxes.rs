@@ -309,7 +309,10 @@ pub(crate) async fn create(
         .map_err(|e| ApiError::Internal(format!("Failed to encrypt mailbox password: {e}")))?
     };
 
-    // If this is set to default, maybe we should unset other defaults, but simple implementation is fine for now
+    let mut tx = state.db.begin().await?;
+    if is_default {
+        only_default(&mut tx).await?;
+    }
     let mailbox: Mailbox = sqlx::query_as(
         "INSERT INTO mailboxes (name, host, port, user_name, password, is_default)
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
@@ -320,9 +323,15 @@ pub(crate) async fn create(
     .bind(payload.user_name)
     .bind(encrypted_password)
     .bind(is_default)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(Json(mailbox))
+}
+
+/// Makes room for a new default mailbox: there is only ever one.
+async fn only_default(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE mailboxes SET is_default = false WHERE is_default = true").execute(tx).await.map(|_| ())
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -404,6 +413,10 @@ pub(crate) async fn update(
         None => None,
     };
 
+    let mut tx = state.db.begin().await?;
+    if payload.is_default == Some(true) {
+        only_default(&mut tx).await?;
+    }
     let res = sqlx::query(
         r#"UPDATE mailboxes
            SET name = COALESCE($1, name),
@@ -421,12 +434,13 @@ pub(crate) async fn update(
     .bind(encrypted_password.as_deref())
     .bind(payload.is_default)
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
 
     if res.rows_affected() == 0 {
         return Err(ApiError::NotFound("mailbox not found".into()));
     }
+    tx.commit().await?;
 
     Ok(Json(json!({ "ok": true })))
 }

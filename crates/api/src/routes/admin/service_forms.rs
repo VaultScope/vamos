@@ -233,6 +233,9 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateServiceForm>,
 ) -> Result<Json<ServiceForm>, ApiError> {
     crate::require_permission!(auth, state, "forms.manage");
+    if let Some(name) = &payload.name {
+        validate_required_string(name, "Name")?;
+    }
     if let Some(fields) = &payload.fields {
         crate::order_forms::check_fields(fields).map_err(ApiError::BadRequest)?;
     }

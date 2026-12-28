@@ -239,8 +239,8 @@ pub fn route_rule(method: &Method, storefront_subpath: &str) -> RouteRule {
         if sub == "/ocd/export" || starts(sub, "/ocd/migrations") {
             return RouteRule::AnyOf(&["ocd:manage"]);
         }
-        // Files hold the same secrets as the environment.
-        if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/")) {
+        // Files hold the same secrets as the environment, and so can the commands of schedules.
+        if sub.starts_with("/ocd/instances/") && (sub.ends_with("/files") || sub.contains("/files/") || sub.ends_with("/schedules")) {
             return RouteRule::AnyOf(&["ocd:manage"]);
         }
         if starts(sub, "/ocd") {
@@ -432,6 +432,7 @@ mod tests {
         assert!(is_authorized(&Method::GET, "/api-keys", &read));
         assert!(!is_authorized(&Method::GET, "/ocd/export", &read));
         assert!(!is_authorized(&Method::GET, "/ocd/instances/1/files", &read));
+        assert!(!is_authorized(&Method::GET, "/ocd/instances/1/schedules", &read));
         assert!(!is_authorized(&Method::GET, "/ocd/instances/1/files/content", &read));
         assert!(!is_authorized(&Method::POST, "/services/1/start", &read));
         assert!(!is_authorized(&Method::POST, "/orders", &read));

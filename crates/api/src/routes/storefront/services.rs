@@ -1088,50 +1088,12 @@ pub(crate) async fn uncancel_service(
 }
 
 async fn send_cancellation_email(state: &AppState, email_to: &str, service_name: &str, effective_date: &str) {
-    let Some(smtp_host) = state.config.smtp_relay_host() else {
-        tracing::info!(to = %email_to, service = %service_name, "SMTP_HOST not configured; skipping cancellation email");
-        return;
-    };
-    let smtp_user = state.config.smtp_username.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());
-    let smtp_pass = state.config.smtp_password.clone().unwrap_or_default();
-    let smtp_from = state.config.smtp_from.clone().unwrap_or_else(|| "system@vaultscope.de".to_string());
-
-    let subject = crate::mailer::sanitize_email_header(&format!("Cancellation Confirmation: {}", service_name));
+    let subject = format!("Cancellation Confirmation: {service_name}");
     let body = format!(
         "Hello,\n\nWe have received your cancellation request for '{}'.\n\nEffective cancellation: {}\n\nIf this was done in error or you have any questions, you can undo this directly in your dashboard or contact our support team.\n\nBest regards,\nVaultScope Team",
         service_name, effective_date
     );
-
-    if let (Ok(from_addr), Ok(to_addr)) = (smtp_from.parse(), email_to.parse()) {
-        if let Ok(email) = lettre::Message::builder()
-            .from(from_addr)
-            .to(to_addr)
-            .subject(subject.clone())
-            .body(body)
-        {
-            let creds = lettre::transport::smtp::authentication::Credentials::new(smtp_user, smtp_pass);
-            let sent = if let Ok(mailer) = lettre::SmtpTransport::relay(&smtp_host) {
-                let mailer = mailer.credentials(creds).build();
-                tokio::task::spawn_blocking(move || lettre::Transport::send(&mailer, &email))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .is_some()
-            } else {
-                false
-            };
-            let status = if sent { "sent" } else { "failed" };
-            let _ = sqlx::query(
-                "INSERT INTO email_log (id, recipient, subject, status, sent_at) VALUES ($1, $2, $3, $4, now())",
-            )
-            .bind(Uuid::now_v7())
-            .bind(email_to)
-            .bind(&subject)
-            .bind(status)
-            .execute(&state.db)
-            .await;
-        }
-    }
+    crate::mailer::send_email(state, email_to, &subject, &body, None).await;
 }
 
 fn log_console(state: &AppState, auth: &AuthCustomer, service: &Service) {

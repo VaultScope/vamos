@@ -87,6 +87,10 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateTemplate>,
 ) -> Result<Json<Value>, ApiError> {
     crate::require_permission!(auth, state, "templates.manage");
+    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM email_templates WHERE id = $1)").bind(id).fetch_one(&state.db).await?;
+    if !known {
+        return Err(ApiError::NotFound("Template not found".into()));
+    }
     if let Some(subject) = &payload.subject {
         sqlx::query("UPDATE email_templates SET subject = $1, updated_at = now() WHERE id = $2")
             .bind(subject)

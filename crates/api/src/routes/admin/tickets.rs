@@ -225,6 +225,10 @@ pub(crate) async fn update(
     Json(payload): Json<UpdateTicket>,
 ) -> Result<Json<Ticket>, ApiError> {
     crate::require_permission!(auth, state, "tickets.reply");
+    if let Some(subject) = &payload.subject {
+        validate_required_string(subject, "Subject")?;
+        validate_string_length(subject, "Subject", MAX_SHORT_STRING_LENGTH)?;
+    }
     // Only a change *to* closed notifies the customer, not re-saving an already closed ticket.
     let closing = matches!(payload.status, Some(TicketStatus::Closed));
     let was_closed = if closing {

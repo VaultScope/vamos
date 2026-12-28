@@ -379,6 +379,7 @@ pub(crate) async fn update(
     let invoice: Invoice = sqlx::query_as(
         r#"UPDATE invoices
            SET status = COALESCE($1::invoice_status, status),
+               paid_at = CASE WHEN $1::invoice_status = 'paid' THEN COALESCE(paid_at, now()) ELSE paid_at END,
                due_date = COALESCE($2, due_date),
                notes = COALESCE($3, notes),
                updated_at = now()
@@ -395,6 +396,11 @@ pub(crate) async fn update(
 
     tx.commit().await?;
 
+    // The same follows as from "mark paid": what the invoice was for is set up or switched back on.
+    if invoice.status == InvoiceStatus::Paid && existing.status != InvoiceStatus::Paid {
+        crate::payments::spawn_after_invoice_paid(&state, invoice.id, "Marked paid by staff");
+        crate::mailer::spawn_invoice_paid_notification(state.clone(), invoice.id);
+    }
     Ok(Json(invoice))
 }
 

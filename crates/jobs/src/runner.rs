@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use vaultscope_connectors::ProvisioningProvider;
+use vaultscope_connectors::{ConnectorError, ProvisioningProvider};
 use vaultscope_db::models::Job;
 
 use crate::tasks;
@@ -510,7 +510,19 @@ async fn execute_and_persist_job(
             let error_msg = e.to_string();
             warn!(job_id = %job.id, error = %error_msg, "job failed");
 
-            if job.attempts >= job.max_attempts {
+            if waits_for_lock(&e, Utc::now() - job.created_at) {
+                // Not the job's fault, so this attempt doesn't count.
+                if let Err(db_err) = sqlx::query(
+                    "UPDATE jobs SET status = 'queued', attempts = attempts - 1, scheduled_at = now() + interval '15 seconds', error = $1 WHERE id = $2",
+                )
+                .bind(&error_msg)
+                .bind(job.id)
+                .execute(&pool)
+                .await
+                {
+                    error!("Failed to put off job {}: {}", job.id, db_err);
+                }
+            } else if job.attempts >= job.max_attempts {
                 let scrubbed_request = job.request_payload.as_ref().map(scrub_request_payload_secrets);
                 if let Err(db_err) = sqlx::query(
                     "UPDATE jobs SET status = 'failed', completed_at = now(), error = $1, request_payload = $2 WHERE id = $3",
@@ -547,6 +559,23 @@ async fn execute_and_persist_job(
             }
         }
     }
+}
+
+/// Hetzner locks a server while it makes a snapshot or restores one, which can take minutes. A job
+/// that meets such a lock waits for up to half an hour instead of failing after three quick tries.
+fn waits_for_lock(e: &ConnectorError, age: chrono::Duration) -> bool {
+    age < chrono::Duration::minutes(30) && vaultscope_connectors::hetzner_live::error_code(e).as_deref() == Some("locked")
+}
+
+#[cfg(test)]
+#[test]
+fn a_locked_server_is_waited_for_but_not_forever() {
+    let locked = ConnectorError::Api(r#"423 Locked: {"error":{"code":"locked","message":"server is locked"}}"#.into());
+    let other = ConnectorError::Api(r#"422 Unprocessable: {"error":{"code":"invalid_input","message":"no"}}"#.into());
+    assert!(waits_for_lock(&locked, chrono::Duration::minutes(5)));
+    assert!(!waits_for_lock(&locked, chrono::Duration::minutes(31)));
+    assert!(!waits_for_lock(&other, chrono::Duration::zero()));
+    assert!(!waits_for_lock(&ConnectorError::RateLimited, chrono::Duration::zero()));
 }
 
 /// Queues `service.provisioned` / `service.provision_failed` for outgoing webhooks.

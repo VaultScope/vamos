@@ -120,6 +120,10 @@ pub(crate) async fn cancel_job(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Job>, ApiError> {
     crate::require_permission!(auth, state, "jobs.manage");
+    let known: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM jobs WHERE id = $1)").bind(id).fetch_one(&state.db).await?;
+    if !known {
+        return Err(ApiError::NotFound("job not found".into()));
+    }
     let job: Job = sqlx::query_as(
         r#"UPDATE jobs
            SET status = 'cancelled'::job_status,

@@ -150,6 +150,7 @@ pub(crate) async fn send_test(
     let subject = payload.subject.trim();
     let body = payload.body.trim();
 
+    crate::validation::validate_email(to)?;
     let _ = crate::mailer::send_email(&state, to, subject, body, None).await;
 
     let log: EmailLog = sqlx::query_as(
